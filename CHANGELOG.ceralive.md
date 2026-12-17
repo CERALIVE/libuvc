@@ -65,6 +65,22 @@ the upstream history, see `changelog.txt`.
 
 ### Fixed
 
+- **No frames after closing a camera and opening one again on the same context.**
+  When libuvc owns the libusb context, closing the last device sets
+  `ctx->kill_handler_thread` to stop the event thread, and nothing cleared it
+  again. The thread the next `uvc_open()` started therefore returned at once.
+  Opening, negotiating and `uvc_start_streaming()` all still reported success,
+  but no transfer could complete, so no frame arrived, and stopping that stream
+  had to run into its bounded wait and quarantine the device.
+
+  `uvc_start_handler_thread()` now clears the flag before it creates the thread.
+  It is only called when no event thread is running: a context with a
+  quarantined device keeps its first thread and never gets here. Upstream has the
+  same defect (libuvc/libuvc#227), and the fix is the one Damijan Skvarc proposed
+  there in libuvc/libuvc#224. `libuvc.event_thread.reopen_services_events` starts
+  and stops the event thread through three opens and closes on one context and
+  requires it to handle events each time.
+
 - **The reattach helper deadlocked at birth in any host that also registers a
   `pthread_atfork()` handler.** glibc's `fork()` runs every fork handler
   registered anywhere in the process, in the child, on every call — it does not
