@@ -108,6 +108,15 @@ the upstream history, see `changelog.txt`.
   start is refused before an altsetting is selected or a transfer allocated.
   `uvc_find_frame_desc()` still returns the first match on any interface.
 
+- **No frames after closing a camera and opening one again on the same context.**
+  When libuvc owned the USB context, closing the last device left the stop
+  flag set. The next event thread exited immediately, so streaming could
+  start without delivering a frame. Upstream tracked this in libuvc/libuvc#227.
+  Paul Golmann fixed it here using Damijan Skvarc's idea from libuvc/libuvc#224:
+  clear the flag before starting a new thread. A quarantined device keeps its
+  existing thread. `libuvc.event_thread.reopen_services_events` checks event
+  handling across three starts and closes with synthetic handles on one context.
+
 - **The reattach helper deadlocked at birth in any host that also registers a
   `pthread_atfork()` handler.** glibc's `fork()` runs every fork handler
   registered anywhere in the process, in the child, on every call — it does not

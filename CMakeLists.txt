@@ -187,6 +187,7 @@ if(BUILD_TESTING)
   add_executable(uvc_frame_assertions tests/frame_assertions.c)
   add_executable(uvc_teardown_assertions tests/teardown_assertions.c)
   add_executable(uvc_status_race_assertions tests/status_race_assertions.c)
+  add_executable(uvc_event_thread_assertions tests/event_thread_assertions.c)
 
   set(UVC_TEST_TARGETS
     uvc_descriptor_assertions
@@ -194,7 +195,8 @@ if(BUILD_TESTING)
     uvc_transfer_assertions
     uvc_frame_assertions
     uvc_teardown_assertions
-    uvc_status_race_assertions)
+    uvc_status_race_assertions
+    uvc_event_thread_assertions)
 
   # The backstop is Linux-only and can be configured out, so its cases only
   # exist when it does.
@@ -234,6 +236,8 @@ if(BUILD_TESTING)
   # bounded drain to really sleep so the event thread really interleaves with it.
   set_property(TARGET uvc_status_race_assertions APPEND_STRING
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_submit_transfer -Wl,--wrap=libusb_cancel_transfer -Wl,--wrap=libusb_release_interface -Wl,--wrap=libusb_attach_kernel_driver -Wl,--wrap=libusb_set_interface_alt_setting -Wl,--wrap=libusb_close -Wl,--wrap=libusb_unref_device")
+  set_property(TARGET uvc_event_thread_assertions APPEND_STRING
+    PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_handle_events_completed -Wl,--wrap=libusb_close -Wl,--wrap=libusb_unref_device")
 
   foreach(case_name
       h264
@@ -330,6 +334,11 @@ if(BUILD_TESTING)
   # multiplies that; a hang here means the drain deadlocked, not that it is slow.
   set_tests_properties(libuvc.race.close_races_status_callback
     PROPERTIES TIMEOUT 180)
+
+  add_test(NAME libuvc.event_thread.reopen_services_events
+    COMMAND uvc_event_thread_assertions --case reopen_services_events)
+  set_tests_properties(libuvc.event_thread.reopen_services_events
+    PROPERTIES TIMEOUT 30)
 endif()
 
 if(BUILD_EXAMPLE)
