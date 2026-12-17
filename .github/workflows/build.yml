@@ -143,8 +143,9 @@ jobs:
               "libuvc.reattach.claim_failure_after_detach_reattaches",
               "libuvc.reattach.failed_reattach_after_failed_claim_stays_armed",
               "libuvc.reattach.detach_failure_leaves_nothing_armed",
-              "libuvc.race.close_races_status_callback"
-            ] | sort) and (.tests | length == 37)
+              "libuvc.race.close_races_status_callback",
+              "libuvc.event_thread.reopen_services_events"
+            ] | sort) and (.tests | length == 38)
           ' "$result_dir/inventory.json" \
             2>&1 | tee "$result_dir/inventory-check.log"
 
@@ -197,7 +198,7 @@ jobs:
           # The guard's own cases go with it; everything that predates it must
           # still pass, so a rollback is a real rollback and not a smaller gate.
           ctest --test-dir build-noguard --show-only=json-v1 \
-            | jq -e '(.tests | length == 27)
+            | jq -e '(.tests | length == 28)
                      and ([.tests[].name] | map(startswith("libuvc.reattach.")) | any | not)'
           ctest --test-dir build-noguard --output-on-failure
           echo "PASS: guard OFF variant builds and keeps the pre-guard suite green"
