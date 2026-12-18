@@ -276,12 +276,25 @@ struct uvc_stream_handle {
 
   /** if true, stream is running (streaming video to host) */
   uint8_t running;
+  uint8_t quarantined; /* Closed with outstanding transfers, even if they later drain. */
   /** Current control block */
   struct uvc_stream_ctrl cur_ctrl;
 
   /* listeners may only access hold*, and only when holding a
    * lock on cb_mutex (probably signaled with cb_cond) */
   uint8_t fid;
+  uint8_t fid_valid; /* fid came with a failed payload of this attempt; data counts via got_bytes. */
+  uint8_t loss_unplaced; /* An unnamed loss since the last readable header. */
+  uint8_t bulk_unaligned; /* The next bulk payload start is unknown. */
+  uint8_t fail_next; /* A loss charged to the next picture that gets image data. */
+  uint8_t image_seen; /* This picture had image data, or a payload that may have held some. */
+  uint8_t mid_picture; /* The last readable header did not end its picture. */
+  uint8_t streamed; /* An isochronous start let the camera begin before. */
+  uint8_t restarted; /* No readable header since the last start. */
+  uint8_t short_header_logged;
+  uint8_t lost; /* Too many bytes without a published picture; read it under cb_mutex. */
+  uint8_t loss_unpolled; /* No poll has returned the last loss; read it under cb_mutex. */
+  uint64_t silent_bytes; /* Received since the last published picture. */
   uint32_t seq, hold_seq;
   uint32_t pts, hold_pts;
   uint32_t last_scr, hold_last_scr;

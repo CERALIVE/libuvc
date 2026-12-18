@@ -218,7 +218,9 @@ if(BUILD_TESTING)
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_control_transfer -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/02-link.map")
   set_property(TARGET uvc_transfer_assertions APPEND_STRING
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_submit_transfer -Wl,--wrap=libusb_free_transfer -Wl,--wrap=free")
-  foreach(seam malloc calloc realloc free pthread_create pthread_join pthread_cond_wait
+  foreach(seam fprintf malloc calloc realloc free pthread_create pthread_join pthread_cond_wait
+      pthread_cond_timedwait pthread_cond_broadcast pthread_mutex_lock pthread_mutex_unlock
+      clock_gettime libusb_cancel_transfer
       pthread_mutex_init pthread_cond_init libusb_control_transfer
       libusb_alloc_transfer libusb_free_transfer libusb_submit_transfer
       libusb_detach_kernel_driver libusb_claim_interface
@@ -261,7 +263,12 @@ if(BUILD_TESTING)
       COMMAND uvc_transfer_assertions --case ${case_name})
   endforeach()
   foreach(case_name raw compressed metadata image wait_image meta_failure callback
-      open_buffers sync transfer buffer thread submission bounds)
+      open_buffers sync transfer buffer thread submission bounds
+      boundaries wire_bounds error_eof error_fid iso_damage iso_orders bulk_orders damage_callback
+      delayed_callback damage_poll damage_delayed damage_stop retry_regressions
+      bulk_timeouts iso_timeouts restart late_completion bulk_rest spec_bulk spec_iso
+      bulk_sync header_fields stream_lost restart_inside header_warning live_bulk live_iso
+      live_model cost_bulk cost_iso)
     add_test(NAME libuvc.frame.${case_name}
       COMMAND uvc_frame_assertions --case ${case_name})
     set_tests_properties(libuvc.frame.${case_name} PROPERTIES TIMEOUT 5)

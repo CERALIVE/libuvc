@@ -708,13 +708,31 @@ uvc_error_t uvc_probe_still_ctrl(
   return res;
 }
 
-/** @internal
- * @brief Swap the working buffer with the presented buffer and notify consumers
- */
+static void reset_assembly(uvc_stream_handle_t *strmh) {
+  strmh->got_bytes = 0;
+  strmh->meta_got_bytes = 0;
+  strmh->last_scr = 0;
+  strmh->pts = 0;
+  strmh->frame_had_errors = 0;
+  strmh->fid_valid = 0;
+  strmh->image_seen = 0;
+}
+
+/* A damaged attempt consumes a sequence number, not the last good hold.
+ * Pollers and spurious wakeups can see a swap even without a broadcast.
+ * Both outcomes take cb_mutex, which orders the caller's running check
+ * after a stop that holds it. */
 void _uvc_swap_buffers(uvc_stream_handle_t *strmh) {
   uint8_t *tmp_buf;
 
   pthread_mutex_lock(&strmh->cb_mutex);
+
+  if (strmh->frame_had_errors) {
+    pthread_mutex_unlock(&strmh->cb_mutex);
+    strmh->seq++;
+    reset_assembly(strmh);
+    return;
+  }
 
   (void)clock_gettime(CLOCK_MONOTONIC, &strmh->capture_time_finished);
 
@@ -733,39 +751,161 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh) {
   strmh->meta_outbuf = tmp_buf;
   strmh->meta_hold_bytes = strmh->meta_got_bytes;
 
-  /* suppress the whole frame if any of its payloads/packets reported an error */
-  if (!strmh->frame_had_errors)
-    pthread_cond_broadcast(&strmh->cb_cond);
-  strmh->frame_had_errors = 0;
+  strmh->silent_bytes = strmh->lost = 0; /* Only a published picture ends a loss. */
+  pthread_cond_broadcast(&strmh->cb_cond);
   pthread_mutex_unlock(&strmh->cb_mutex);
 
   strmh->seq++;
-  strmh->got_bytes = 0;
-  strmh->meta_got_bytes = 0;
-  strmh->last_scr = 0;
-  strmh->pts = 0;
+  reset_assembly(strmh);
 }
 
+/* Bytes are being dropped: the next payload start is unknown, or a picture
+ * failed and may never end, or losses keep coming. Report the stream lost,
+ * once, when too many that may hold image data came since the last published
+ * picture. Good payloads count too, but alone they never report. A loss can cost several pictures, and UVC lets any of them end
+ * in a full payload, which shows no start, so allow for eight of the maximum
+ * size. Allow for the longest header too, 255 bytes, but at most half a
+ * payload: the headers seen so far don't bound the next ones. That is a
+ * budget, not proof: the stream may still recover. Pollers read both fields
+ * under cb_mutex. lost lasts until a picture is published, and loss_unpolled
+ * until a poll has returned it, so a loss that ends first is not missed. */
+static void count_silence(uvc_stream_handle_t *strmh, size_t bytes) {
+  uint64_t payload = strmh->cur_ctrl.dwMaxPayloadTransferSize;
+  uint64_t header = payload < 510 ? payload / 2 : 255, image;
+
+  if (header < 12)
+    header = 12; /* with PTS and SCR */
+  image = payload > header ? payload - header : 1;
+  strmh->silent_bytes += bytes;
+  if (strmh->lost || strmh->silent_bytes <
+      8 * payload * (1 + (strmh->cur_ctrl.dwMaxVideoFrameSize - 1) / image))
+    return;
+  fprintf(stderr, "libuvc: stream lost: %llu bytes without a whole picture; "
+          "close and reopen the stream\n", (unsigned long long)strmh->silent_bytes);
+  pthread_mutex_lock(&strmh->cb_mutex);
+  strmh->lost = strmh->loss_unpolled = 1;
+  pthread_cond_broadcast(&strmh->cb_cond);
+  pthread_mutex_unlock(&strmh->cb_mutex);
+}
+
+static void finish_assembly(uvc_stream_handle_t *strmh) {
+  if (strmh->got_bytes || strmh->frame_had_errors)
+    _uvc_swap_buffers(strmh);
+  else
+    reset_assembly(strmh); /* Don't carry an empty header's metadata forward. */
+}
+
+/* The picture gets its first image data, or its first payload that may have
+ * held some. A loss charged to the next picture is paid here, so an empty
+ * EOF never pays it. */
+static void open_picture(uvc_stream_handle_t *strmh) {
+  if (strmh->image_seen)
+    return;
+  strmh->image_seen = 1;
+  strmh->frame_had_errors |= strmh->fail_next;
+  strmh->fail_next = 0;
+}
+
+/* The first payload after a start goes on with the picture the last stop
+ * interrupted, if any: its start is gone, so it fails. Its size shows no end
+ * either: the camera may go on with it or begin again. */
+static void resume_picture(uvc_stream_handle_t *strmh, int same_fid) {
+  if (strmh->restarted && strmh->mid_picture && same_fid)
+    strmh->frame_had_errors = strmh->fid_valid = 1;
+  strmh->restarted = 0;
+}
+
+/* A readable header arrived. A changed FID closes an attempt that has image
+ * data or a failed payload. Header-only packets and unnamed losses don't
+ * open one: at a changed FID their timing and metadata are dropped, but such
+ * a loss stays pending for the next picture with content. An unnamed loss
+ * since the last readable header may also have been the first payload of
+ * the picture this FID starts, so it fails that picture too. */
+static void enter_fid(uvc_stream_handle_t *strmh, uint8_t header_info) {
+  resume_picture(strmh, strmh->fid == (header_info & UVC_STREAM_FID));
+  if (strmh->fid != (header_info & UVC_STREAM_FID)) {
+    uint8_t pending = strmh->loss_unplaced;
+
+    if (strmh->fid_valid || strmh->got_bytes) {
+      finish_assembly(strmh);
+    } else {
+      pending |= strmh->frame_had_errors;
+      reset_assembly(strmh);
+    }
+    strmh->frame_had_errors = pending;
+  }
+  strmh->fid = header_info & UVC_STREAM_FID;
+  strmh->loss_unplaced = 0;
+  strmh->mid_picture = !(header_info & UVC_STREAM_EOF);
+}
+
+/* A loss no header names: it fails the picture in progress, or the next one
+ * when none is open, and the next one again if a FID change follows. */
+static void lose_unnamed(uvc_stream_handle_t *strmh) {
+  strmh->frame_had_errors = 1;
+  strmh->loss_unplaced = 1;
+}
+
+/* The payload with these header flags failed: close the picture before it
+ * at a changed FID, then fail the picture it names. An EOF ends that one.
+ * has_image is 0 only if the payload is known to hold no image data. */
+static void fail_payload(uvc_stream_handle_t *strmh, uint8_t header_info, int has_image) {
+  enter_fid(strmh, header_info);
+  if (has_image)
+    open_picture(strmh);
+  strmh->frame_had_errors = 1;
+  strmh->fid_valid = 1;
+  if (header_info & UVC_STREAM_EOF)
+    finish_assembly(strmh);
+}
+
+/* Bytes of the optional PTS (4) and SCR (6, with the SOF counter) fields
+ * the flags declare after the two required header bytes. */
+static size_t header_fields(uint8_t header_info) {
+  return (header_info & UVC_STREAM_PTS ? 4 : 0) + (header_info & UVC_STREAM_SCR ? 6 : 0);
+}
+
+/* How the transport delivered one unit: a bulk payload or an isochronous
+ * packet. */
+enum unit_arrival {
+  UNIT_COMPLETE, /* received whole */
+  UNIT_CUT,      /* cut short: at most its header flags can be read */
+  UNIT_FAILED    /* failed, untrusted or never reported */
+};
+
 /** @internal
- * @brief Process a payload transfer
- * 
- * Processes stream, places frames into buffer, signals listeners
- * (such as user callback thread and any polling thread) on new frame
+ * @brief Receive one unit: a bulk payload or one isochronous packet
  *
- * @param payload Contents of the payload transfer, either a packet (isochronous) or a full
- * transfer (bulk mode)
- * @param payload_len Length of the payload transfer
+ * A picture is published only if every unit that belongs to it arrives
+ * complete and valid. Any other unit is a loss and keeps none of its bytes.
+ * The loss fails the picture its header flags name, after any FID change
+ * they show, if those flags arrived. Otherwise it fails the picture in
+ * progress or, when none is open, the next one with content or the next
+ * EOF; it also fails the picture a FID change starts before any header
+ * shows the open one continued. A loss never touches the held frame.
+ *
+ * @param payload Contents of the unit
+ * @param payload_len Number of bytes that arrived
+ * @param arrival How the transport delivered it
  */
-void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t payload_len) {
+static void receive_unit(uvc_stream_handle_t *strmh, uint8_t *payload,
+                         size_t payload_len, enum unit_arrival arrival) {
   size_t header_len;
   uint8_t header_info;
   size_t data_len;
+  int raw = 0;
 
   /* magic numbers for identifying header packets from some iSight cameras */
   static uint8_t isight_tag[] = {
     0x11, 0x22, 0x33, 0x44,
     0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xfa, 0xce
   };
+
+  if (arrival == UNIT_FAILED) {
+    lose_unnamed(strmh);
+    count_silence(strmh, payload_len);
+    return;
+  }
 
   /* ignore empty payload transfers */
   if (payload_len == 0)
@@ -783,21 +923,40 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
       (payload_len < 14 || memcmp(isight_tag, payload + 2, sizeof(isight_tag))) &&
       (payload_len < 15 || memcmp(isight_tag, payload + 3, sizeof(isight_tag)))) {
     /* The payload transfer doesn't have any iSight magic, so it's all image data */
+    raw = 1;
     header_len = 0;
-    data_len = payload_len;
   } else {
     header_len = payload[0];
-
-    if (header_len > payload_len) {
-      UVC_DEBUG("bogus packet: actual_len=%zd, header_len=%zd\n", payload_len, header_len);
-      return;
-    }
-
-    if (strmh->devh->is_isight)
-      data_len = 0;
-    else
-      data_len = payload_len - header_len;
   }
+
+  if (arrival == UNIT_CUT || header_len > payload_len || (!raw && header_len < 2) ||
+      (!strmh->devh->is_isight && header_len < 2 + header_fields(payload[1]))) {
+    /* Cut short, or a header longer than the payload, shorter than its two
+     * required bytes or too short for the PTS and SCR fields its flags
+     * declare: once the flag byte arrived under a valid length it still
+     * names the picture; anything else names none. */
+    UVC_DEBUG("lost payload: actual_len=%zd, header_len=%zd", payload_len, header_len);
+    if (arrival == UNIT_COMPLETE && header_len >= 2 && header_len <= payload_len &&
+        !strmh->short_header_logged) {
+      strmh->short_header_logged = 1;
+      fprintf(stderr, "libuvc: dropping payloads whose header is shorter than its flags "
+              "declare: bHeaderLength %zu, bmHeaderInfo 0x%02x\n", header_len, payload[1]);
+    }
+    if (header_len >= 2 && payload_len >= 2)
+      fail_payload(strmh, payload[1], 1);
+    else
+      lose_unnamed(strmh);
+    count_silence(strmh, payload_len);
+    return;
+  }
+
+  if (raw) {
+    resume_picture(strmh, 1);
+    data_len = payload_len;
+  } else if (strmh->devh->is_isight)
+    data_len = 0;
+  else
+    data_len = payload_len - header_len;
 
   if (header_len < 2) {
     header_info = 0;
@@ -806,21 +965,13 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
     size_t variable_offset = 2;
 
     header_info = payload[1];
-
-    if (header_info & 0x40) {
+    if (header_info & UVC_STREAM_ERR) {
       UVC_DEBUG("bad packet: error bit set");
-      strmh->frame_had_errors = 1;
+      fail_payload(strmh, header_info, data_len > 0);
+      count_silence(strmh, data_len > 0 ? payload_len : 0);
       return;
     }
-
-    if (strmh->fid != (header_info & 1) && strmh->got_bytes != 0) {
-      /* The frame ID bit was flipped, but we have image data sitting
-         around from prior transfers. This means the camera didn't send
-         an EOF for the last transfer of the previous frame. */
-      _uvc_swap_buffers(strmh);
-    }
-
-    strmh->fid = header_info & 1;
+    enter_fid(strmh, header_info);
 
     if (header_info & (1 << 2)) {
       /* guard the 4-byte read: some cameras set the flag but truncate the header */
@@ -856,15 +1007,111 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
   }
 
   if (data_len > 0) {
+    open_picture(strmh);
+    strmh->silent_bytes += payload_len;
     if (strmh->got_bytes + data_len > strmh->cur_ctrl.dwMaxVideoFrameSize)
       data_len = strmh->cur_ctrl.dwMaxVideoFrameSize - strmh->got_bytes; /* Avoid overflow. */
     memcpy(strmh->outbuf + strmh->got_bytes, payload + header_len, data_len);
     strmh->got_bytes += data_len;
-    if (header_info & (1 << 1) || strmh->got_bytes == strmh->cur_ctrl.dwMaxVideoFrameSize) {
-      /* The EOF bit is set, so publish the complete frame */
-      _uvc_swap_buffers(strmh);
-    }
   }
+  /* A picture of the maximum size is complete. A damaged one may be two with
+   * the same FID, joined by a loss longer than a picture: its size shows no
+   * end, so it waits for an EOF or a FID change. */
+  if ((header_info & UVC_STREAM_EOF) || (!strmh->frame_had_errors &&
+      strmh->got_bytes == strmh->cur_ctrl.dwMaxVideoFrameSize)) {
+    finish_assembly(strmh);
+    strmh->mid_picture = 0;
+  }
+  if (strmh->frame_had_errors)
+    count_silence(strmh, 0);
+}
+
+void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t payload_len) {
+  receive_unit(strmh, payload, payload_len, UNIT_COMPLETE);
+}
+
+/* The next bulk payload start is unknown: a request ended early after
+ * receiving bytes, or overflowed, when its length can't be trusted. The open
+ * picture fails. The rest of the cut payload is charged to the next picture,
+ * whether or not it comes. */
+static void lose_position(uvc_stream_handle_t *strmh) {
+  if (strmh->fid_valid || strmh->got_bytes)
+    strmh->frame_had_errors = 1;
+  strmh->fail_next = 1;
+  strmh->bulk_unaligned = 1;
+}
+
+/* Each bulk request asks for the negotiated payload size, and the device
+ * ends a payload with a short packet or at that size, so a request that
+ * completes on a payload start carries exactly one payload. A timeout or a
+ * cancellation that received bytes cut that payload: its flags still name
+ * the picture, and filling the whole request leaves no rest. One that
+ * received nothing lost nothing. Stall and overflow data are not trusted.
+ * Once the next payload start is unknown, the rest of the cut payload may
+ * follow, may share a request with the next payload, or may never come, so
+ * nothing is parsed until a completed request ends short: that ends a
+ * payload whatever came before. */
+static void receive_bulk(uvc_stream_handle_t *strmh, struct libusb_transfer *transfer) {
+  size_t len = transfer->actual_length;
+  int filled = transfer->actual_length >= transfer->length;
+  int overflow = transfer->status == LIBUSB_TRANSFER_OVERFLOW;
+
+  if (strmh->bulk_unaligned) {
+    if (transfer->status == LIBUSB_TRANSFER_COMPLETED && !filled)
+      strmh->bulk_unaligned = 0;
+    count_silence(strmh, overflow ? (size_t)transfer->length : len);
+  } else if (transfer->status == LIBUSB_TRANSFER_COMPLETED) {
+    receive_unit(strmh, transfer->buffer, len, UNIT_COMPLETE);
+  } else if (transfer->status == LIBUSB_TRANSFER_TIMED_OUT ||
+             transfer->status == LIBUSB_TRANSFER_CANCELLED) {
+    receive_unit(strmh, transfer->buffer, len, UNIT_CUT);
+    if (len && !filled)
+      lose_position(strmh);
+  } else if (len || overflow) {
+    lose_position(strmh);
+    count_silence(strmh, overflow ? (size_t)transfer->length : len);
+  } else {
+    receive_unit(strmh, NULL, 0, UNIT_FAILED);
+  }
+}
+
+/* Each isochronous packet is one payload, received in wire order so that a
+ * failure counts before a later packet can end the picture. Only a packet
+ * reported complete is whole: a timed-out or cancelled one with bytes was
+ * cut short, and any other status, empty or not, is a loss. The device does
+ * not wait, so a transfer that ended early also lost what followed. */
+static void receive_iso(uvc_stream_handle_t *strmh, struct libusb_transfer *transfer) {
+  int packet_id;
+
+  for (packet_id = 0; packet_id < transfer->num_iso_packets; ++packet_id) {
+    struct libusb_iso_packet_descriptor *pkt = transfer->iso_packet_desc + packet_id;
+    enum unit_arrival arrival = UNIT_FAILED;
+
+    if (pkt->status == LIBUSB_TRANSFER_COMPLETED)
+      arrival = UNIT_COMPLETE;
+    else if (pkt->actual_length && (pkt->status == LIBUSB_TRANSFER_TIMED_OUT ||
+                                    pkt->status == LIBUSB_TRANSFER_CANCELLED))
+      arrival = UNIT_CUT;
+    else {
+      UVC_DEBUG("bad packet (isochronous transfer); status: %d", pkt->status);
+    }
+    receive_unit(strmh, libusb_get_iso_packet_buffer_simple(transfer, packet_id),
+                 pkt->actual_length, arrival);
+  }
+  if (transfer->status != LIBUSB_TRANSFER_COMPLETED)
+    receive_unit(strmh, NULL, 0, UNIT_FAILED);
+}
+
+/* Isochronous results are cleared before every submission: a packet the
+ * backend never reports must read as failed, not as an earlier payload. */
+static int submit_stream_transfer(struct libusb_transfer *transfer) {
+  int packet_id;
+
+  for (packet_id = 0; packet_id < transfer->num_iso_packets; ++packet_id) {
+    transfer->iso_packet_desc[packet_id].status = LIBUSB_TRANSFER_ERROR;
+    transfer->iso_packet_desc[packet_id].actual_length = 0;
+  }
+  return libusb_submit_transfer(transfer);
 }
 
 /** @internal
@@ -882,37 +1129,25 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
 
   switch (transfer->status) {
   case LIBUSB_TRANSFER_COMPLETED:
-    if (transfer->num_iso_packets == 0) {
-      /* This is a bulk mode transfer, so it just has one payload transfer */
-      _uvc_process_payload(strmh, transfer->buffer, transfer->actual_length);
-    } else {
-      /* This is an isochronous mode transfer, so each packet has a payload transfer */
-      int packet_id;
-
-      for (packet_id = 0; packet_id < transfer->num_iso_packets; ++packet_id) {
-        uint8_t *pktbuf;
-        struct libusb_iso_packet_descriptor *pkt;
-
-        pkt = transfer->iso_packet_desc + packet_id;
-
-        if (pkt->status != 0) {
-          UVC_DEBUG("bad packet (isochronous transfer); status: %d", pkt->status);
-          strmh->frame_had_errors = 1;
-          continue;
-        }
-
-        pktbuf = libusb_get_iso_packet_buffer_simple(transfer, packet_id);
-
-        _uvc_process_payload(strmh, pktbuf, pkt->actual_length);
-
-      }
-    }
+  case LIBUSB_TRANSFER_TIMED_OUT:
+  case LIBUSB_TRANSFER_STALL:
+  case LIBUSB_TRANSFER_OVERFLOW:
+    if (transfer->status != LIBUSB_TRANSFER_COMPLETED)
+      UVC_DEBUG("retrying transfer, status = %d", transfer->status);
+    if (transfer->num_iso_packets == 0)
+      receive_bulk(strmh, transfer);
+    else
+      receive_iso(strmh, transfer);
     break;
   case LIBUSB_TRANSFER_CANCELLED: 
   case LIBUSB_TRANSFER_ERROR:
   case LIBUSB_TRANSFER_NO_DEVICE: {
     int i;
     UVC_DEBUG("not retrying transfer, status = %d", transfer->status);
+    if (transfer->num_iso_packets)
+      receive_unit(strmh, NULL, 0, UNIT_FAILED); /* Its packets go with the slot. */
+    else
+      receive_bulk(strmh, transfer);
     pthread_mutex_lock(&strmh->cb_mutex);
 
     /* Mark transfer as deleted. */
@@ -936,16 +1171,11 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
 
     break;
   }
-  case LIBUSB_TRANSFER_TIMED_OUT:
-  case LIBUSB_TRANSFER_STALL:
-  case LIBUSB_TRANSFER_OVERFLOW:
-    UVC_DEBUG("retrying transfer, status = %d", transfer->status);
-    break;
   }
   
   if ( resubmit ) {
     if ( strmh->running ) {
-      int libusbRet = libusb_submit_transfer(transfer);
+      int libusbRet = submit_stream_transfer(transfer);
       if (libusbRet < 0)
       {
         int i;
@@ -1218,7 +1448,7 @@ uvc_error_t uvc_stream_start(
 
   UVC_ENTER();
 
-  if (strmh->running || stream_has_transfers(strmh)) {
+  if (strmh->running || strmh->quarantined || stream_has_transfers(strmh)) {
     UVC_EXIT(UVC_ERROR_BUSY);
     return UVC_ERROR_BUSY;
   }
@@ -1226,11 +1456,26 @@ uvc_error_t uvc_stream_start(
   if (!ctrl->dwMaxPayloadTransferSize || ctrl->dwMaxPayloadTransferSize > INT_MAX)
     return UVC_ERROR_INVALID_MODE;
 
-  strmh->running = 1;
+  /* Stopping the host does not stop the camera. A bulk camera waits for
+   * requests and goes on where it was, so drop the unfinished picture's bytes
+   * but keep the position in the stream and every loss not yet paid. */
+  strmh->fail_next |= strmh->loss_unplaced ||
+      (strmh->frame_had_errors && !strmh->fid_valid && !strmh->got_bytes);
+  strmh->loss_unplaced = 0;
+  strmh->restarted = 1;
+  uint8_t image_seen = strmh->image_seen; /* of the unfinished picture */
+  reset_assembly(strmh);
+  strmh->image_seen = image_seen;
   strmh->seq = 1;
-  strmh->fid = 0;
-  strmh->pts = 0;
-  strmh->last_scr = 0;
+  strmh->silent_bytes = 0;
+  pthread_mutex_lock(&strmh->cb_mutex); /* Pollers read the held frame under it. */
+  strmh->hold_seq = strmh->last_polled_seq = 0;
+  strmh->hold_bytes = strmh->meta_hold_bytes = 0;
+  strmh->hold_pts = strmh->hold_last_scr = 0;
+  strmh->capture_time_finished = (struct timespec){0};
+  strmh->lost = strmh->loss_unpolled = 0; /* A restart ends the loss. */
+  pthread_mutex_unlock(&strmh->cb_mutex);
+  strmh->running = 1;
 
   if (strmh->devh->transfer_buffer_count != 0) {
     num_transfer_bufs = strmh->devh->transfer_buffer_count;
@@ -1342,6 +1587,12 @@ uvc_error_t uvc_stream_start(
     }
 
     alt_selected = 1;
+    /* An isochronous camera did not wait: the next picture may have begun
+     * during the pause. It begins once the interface is selected, even if
+     * the rest of this start fails. */
+    strmh->fail_next |= strmh->streamed;
+    strmh->streamed = 1;
+    strmh->mid_picture = strmh->image_seen = 0;
   } else {
     total_transfer_size = ctrl->dwMaxPayloadTransferSize;
   }
@@ -1381,7 +1632,7 @@ uvc_error_t uvc_stream_start(
 
   for (transfer_id = 0; transfer_id < num_transfer_bufs;
       transfer_id++) {
-    ret = libusb_submit_transfer(strmh->transfers[transfer_id]);
+    ret = submit_stream_transfer(strmh->transfers[transfer_id]);
     if (ret != UVC_SUCCESS) {
       UVC_DEBUG("libusb_submit_transfer failed: %d",ret);
       break;
@@ -1573,6 +1824,8 @@ uvc_error_t _uvc_populate_frame(uvc_stream_handle_t *strmh) {
  * @param devh UVC device
  * @param[out] frame Location to store pointer to captured frame (NULL on error)
  * @param timeout_us >0: Wait at most N microseconds; 0: Wait indefinitely; -1: return immediately
+ * @return UVC_ERROR_IO without waiting if no new frame is held and the stream
+ *         is lost, or was since the last poll: close and reopen it.
  */
 uvc_error_t uvc_stream_get_frame(uvc_stream_handle_t *strmh,
 			  uvc_frame_t **frame,
@@ -1591,7 +1844,8 @@ uvc_error_t uvc_stream_get_frame(uvc_stream_handle_t *strmh,
 
   pthread_mutex_lock(&strmh->cb_mutex);
 
-  if (strmh->last_polled_seq >= strmh->hold_seq && timeout_us != -1) {
+  if (strmh->last_polled_seq >= strmh->hold_seq && !strmh->lost && !strmh->loss_unpolled &&
+      timeout_us != -1) {
     if (timeout_us == 0) {
       pthread_cond_wait(&strmh->cb_cond, &strmh->cb_mutex);
     } else {
@@ -1634,6 +1888,9 @@ uvc_error_t uvc_stream_get_frame(uvc_stream_handle_t *strmh,
     strmh->last_polled_seq = strmh->hold_seq;
     if (result == UVC_SUCCESS)
       *frame = &strmh->frame;
+  } else if (strmh->lost || strmh->loss_unpolled) {
+    strmh->loss_unpolled = 0;
+    result = UVC_ERROR_IO;
   }
 
   pthread_mutex_unlock(&strmh->cb_mutex);
@@ -1786,6 +2043,7 @@ void uvc_stream_close(uvc_stream_handle_t *strmh) {
      * that uvc_close() would still free via uvc_free_devh(). Flag the device
      * handle so uvc_close() quarantines it too and that late deref lands on live
      * memory. */
+    strmh->quarantined = 1;
     strmh->devh->has_quarantined_stream = 1;
     UVC_DEBUG("stream stop timed out with transfers still in flight; "
               "quarantining stream handle %p (intentional bounded leak) to avoid "

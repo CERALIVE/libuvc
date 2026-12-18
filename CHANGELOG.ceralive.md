@@ -15,6 +15,17 @@ the upstream history, see `changelog.txt`.
 
 ## Unreleased
 
+### Changed
+
+- **A stream that stops delivering frames says so.** Once payloads are dropped,
+  and the bytes of eight maximum-size frames pass without a published one, the
+  library warns once on stderr, and `uvc_stream_get_frame()` returns
+  `UVC_ERROR_IO` until a frame is published. Close and reopen the stream to
+  recover. Frame callbacks are unchanged: they are only called with a frame, so
+  they see silence.
+- **A restart of the same stream handle never delivers the end of a frame whose
+  start it missed.** Stopping the host does not stop the camera.
+
 ### Added
 
 - **A kernel-driver reattach that survives an exit running no user code.**
