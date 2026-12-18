@@ -85,16 +85,19 @@ Linux CTest suite. Configure, build, inspect, and run its static build with:
       -DBUILD_TESTING=ON
     cmake --build build/regression --parallel
     ctest --test-dir build/regression --show-only=json-v1 \
-      | jq -e '.tests | length == 37'
-    ctest --test-dir build/regression --output-on-failure
+      | jq -e '.tests | length == 51'
+    ctest --test-dir build/regression --output-on-failure --no-tests=error
 
-The 37 cases are grouped as descriptor (11: `h264`, `h265`,
+The 51 cases are grouped as descriptor (11: `h264`, `h265`,
 `truncated_format`, `truncated_frame`, `degenerate_h26x`,
 `scanner_vc_header_short`, `scanner_vc_oversized`, `scanner_vc_zero`,
 `scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`),
 negotiation (5: `h264`, `h265`, `near_match`, `probe_set_error`,
 `probe_get_error`), transfer (3: `terminal_statuses`, `retry_success`,
-`retry_failure`), teardown (8: `status_xfer_stops_before_control_release`,
+`retry_failure`), frame (14: `raw`, `compressed`, `metadata`, `image`,
+`wait_image`, `meta_failure`, `callback`, `open_buffers`, `sync`, `transfer`,
+`buffer`, `thread`, `submission`, `bounds`),
+teardown (8: `status_xfer_stops_before_control_release`,
 `every_claimed_interface_released_control_last`,
 `no_status_endpoint_unchanged`, `sparse_interfaces_control_released_last`,
 `high_index_interfaces_released`, `cancel_not_found_still_drains`,
@@ -108,7 +111,7 @@ reattach (9: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 (1: `close_races_status_callback`).
 
 The ten guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
-`-DLIBUVC_REATTACH_GUARD=OFF` the suite is the 27 cases that predate it, and CI
+`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 41 guard-independent cases, and CI
 runs that configuration too so a rollback stays a real rollback. Four of the
 reattach cases really do `SIGKILL` a forked victim process — that is the point,
 since the defect is defined by cleanup code never running. One of those four
@@ -144,7 +147,7 @@ the teardown races live in `src/device.c` and run on the libusb event thread:
 `libuvc.race.close_races_status_callback` is the case this exists for: it drives
 `uvc_close()` against a real libusb event thread, and only an instrumented run
 can see a missing happens-before edge between them. Keep the `-R` filter — the
-descriptor, negotiation and transfer suites `--wrap` `free()`, which a sanitized
+transfer and frame suites `--wrap` `free()`, which a sanitized
 build replaces, so including them reports a mismatched allocator rather than
 anything about this code. A dedicated CI job runs exactly this.
 

@@ -49,12 +49,12 @@ Hardware-independent suite and guard-off rollback:
 ```bash
 cmake -S . -B build/regression -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Debug -DCMAKE_BUILD_TARGET=Static -DBUILD_SHARED_LIBS=OFF -DBUILD_EXAMPLE=OFF -DBUILD_TEST=OFF -DBUILD_TESTING=ON
 cmake --build build/regression --parallel
-ctest --test-dir build/regression --show-only=json-v1 | jq -e '.tests | length == 37'
-ctest --test-dir build/regression --output-on-failure
+ctest --test-dir build/regression --show-only=json-v1 | jq -e '.tests | length == 51'
+ctest --test-dir build/regression --output-on-failure --no-tests=error
 cmake -S . -B build-noguard -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Debug -DCMAKE_BUILD_TARGET=Static -DBUILD_SHARED_LIBS=OFF -DBUILD_EXAMPLE=OFF -DBUILD_TEST=OFF -DBUILD_TESTING=ON -DLIBUVC_REATTACH_GUARD=OFF
 cmake --build build-noguard --parallel
-ctest --test-dir build-noguard --show-only=json-v1 | jq -e '(.tests | length == 27) and ([.tests[].name] | map(startswith("libuvc.reattach.")) | any | not)'
-ctest --test-dir build-noguard --output-on-failure
+ctest --test-dir build-noguard --show-only=json-v1 | jq -e '(.tests | length == 41) and ([.tests[].name] | map(startswith("libuvc.reattach.")) | any | not)'
+ctest --test-dir build-noguard --output-on-failure --no-tests=error
 ```
 
 ThreadSanitizer: follow [README sanitized builds](README.md#sanitized-builds)

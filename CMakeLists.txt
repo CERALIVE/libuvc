@@ -184,6 +184,7 @@ if(BUILD_TESTING)
   add_executable(uvc_descriptor_assertions tests/descriptor_assertions.c)
   add_executable(uvc_negotiation_assertions tests/negotiation_assertions.c)
   add_executable(uvc_transfer_assertions tests/transfer_assertions.c)
+  add_executable(uvc_frame_assertions tests/frame_assertions.c)
   add_executable(uvc_teardown_assertions tests/teardown_assertions.c)
   add_executable(uvc_status_race_assertions tests/status_race_assertions.c)
 
@@ -191,6 +192,7 @@ if(BUILD_TESTING)
     uvc_descriptor_assertions
     uvc_negotiation_assertions
     uvc_transfer_assertions
+    uvc_frame_assertions
     uvc_teardown_assertions
     uvc_status_race_assertions)
 
@@ -216,6 +218,14 @@ if(BUILD_TESTING)
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_control_transfer -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/02-link.map")
   set_property(TARGET uvc_transfer_assertions APPEND_STRING
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_submit_transfer -Wl,--wrap=libusb_free_transfer -Wl,--wrap=free")
+  foreach(seam malloc calloc realloc free pthread_create pthread_join pthread_cond_wait
+      pthread_mutex_init pthread_cond_init libusb_control_transfer
+      libusb_alloc_transfer libusb_free_transfer libusb_submit_transfer
+      libusb_detach_kernel_driver libusb_claim_interface
+      libusb_release_interface libusb_attach_kernel_driver libusb_set_interface_alt_setting)
+    set_property(TARGET uvc_frame_assertions APPEND_STRING
+      PROPERTY LINK_FLAGS " -Wl,--wrap=${seam}")
+  endforeach()
   set_property(TARGET uvc_teardown_assertions APPEND_STRING
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_submit_transfer -Wl,--wrap=libusb_cancel_transfer -Wl,--wrap=libusb_release_interface -Wl,--wrap=libusb_attach_kernel_driver -Wl,--wrap=libusb_set_interface_alt_setting -Wl,--wrap=libusb_close -Wl,--wrap=libusb_unref_device -Wl,--wrap=nanosleep")
   # nanosleep is deliberately NOT wrapped here: the race case needs uvc_close()'s
@@ -249,6 +259,12 @@ if(BUILD_TESTING)
   foreach(case_name terminal_statuses retry_success retry_failure)
     add_test(NAME libuvc.transfer.${case_name}
       COMMAND uvc_transfer_assertions --case ${case_name})
+  endforeach()
+  foreach(case_name raw compressed metadata image wait_image meta_failure callback
+      open_buffers sync transfer buffer thread submission bounds)
+    add_test(NAME libuvc.frame.${case_name}
+      COMMAND uvc_frame_assertions --case ${case_name})
+    set_tests_properties(libuvc.frame.${case_name} PROPERTIES TIMEOUT 5)
   endforeach()
   foreach(case_name
       status_xfer_stops_before_control_release
