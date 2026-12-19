@@ -83,6 +83,21 @@ the upstream history, see `changelog.txt`.
 
 ### Fixed
 
+- **Unusual descriptors are refused instead of crashing the caller.**
+  `uvc_get_stream_ctrl_format_size()` divided by zero when an interval range had a
+  step of 0, or when a rate of 0 was requested from a range. On x86 that ended the
+  process; on AArch64 the division gives 0 and the frame was skipped. Such a frame
+  is now passed over on every processor, with nothing claimed or sent for it. If
+  no other frame of that size serves the rate, the call returns
+  `UVC_ERROR_INVALID_PARAM`. A range with a step of 0 still offers its minimum,
+  and a rate of 0 still takes the first entry of a list. `uvc_stream_start()` used
+  the interface number as a position in the configuration: a number past the end
+  read out of bounds, and a gap in the numbering took the packet size of another
+  interface. It now finds the interface by its number and returns
+  `UVC_ERROR_INVALID_PARAM` if there is none. `uvc_claim_if()` and
+  `uvc_release_if()` return the same error for an interface number above 31, which
+  the 32-bit record of claims cannot hold.
+
 - **A stream takes its limits and packet size from its own interface and
   endpoint.** A camera that reports no frame size or payload limit got the one of
   the first interface with the same format and frame index, which can belong to

@@ -89,18 +89,18 @@ Linux CTest suite. Configure, build, inspect, and run its static build with:
       -DBUILD_TESTING=ON
     cmake --build build/regression --parallel
     ctest --test-dir build/regression --show-only=json-v1 \
-      | jq -e '.tests | length == 89'
+      | jq -e '.tests | length == 92'
     ctest --test-dir build/regression --output-on-failure --no-tests=error
 
-The 89 cases are grouped as descriptor (11: `h264`, `h265`,
+The 92 cases are grouped as descriptor (11: `h264`, `h265`,
 `truncated_format`, `truncated_frame`, `degenerate_h26x`,
 `scanner_vc_header_short`, `scanner_vc_oversized`, `scanner_vc_zero`,
 `scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`),
-negotiation (11: `h264`, `h265`, `near_match`, `probe_set_error`,
+negotiation (12: `h264`, `h265`, `near_match`, `probe_set_error`,
 `probe_get_error`, `interface_fallback`, `exact_interval`, `exact_refusal`,
-`exact_competing`, `exact_readback`, `integer_rates`), transfer (3:
-`terminal_statuses`, `retry_success`, `retry_failure`), frame (46: `raw`,
-`compressed`, `metadata`, `image`,
+`exact_competing`, `exact_readback`, `integer_rates`, `integer_refusal`),
+transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (48:
+`raw`, `compressed`, `metadata`, `image`,
 `wait_image`, `meta_failure`, `callback`, `open_buffers`, `sync`, `transfer`,
 `buffer`, `thread`, `submission`, `bounds`, `boundaries`, `wire_bounds`,
 `error_eof`, `error_fid`, `iso_damage`, `iso_orders`, `bulk_orders`,
@@ -110,7 +110,8 @@ negotiation (11: `h264`, `h265`, `near_match`, `probe_set_error`,
 `spec_bulk`, `spec_iso`, `bulk_sync`, `header_fields`, `stream_lost`,
 `restart_inside`, `header_warning`, `live_bulk`, `live_iso`,
 `live_model`, `cost_bulk`, `cost_iso`, `stream_interface`,
-`endpoint_budget`), teardown (8: `status_xfer_stops_before_control_release`,
+`endpoint_budget`, `interface_lookup`, `claim_numbers`), teardown (8:
+`status_xfer_stops_before_control_release`,
 `every_claimed_interface_released_control_last`,
 `no_status_endpoint_unchanged`, `sparse_interfaces_control_released_last`,
 `high_index_interfaces_released`, `cancel_not_found_still_drains`,
@@ -124,7 +125,7 @@ reattach (9: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 (1: `close_races_status_callback`).
 
 The ten guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
-`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 79 guard-independent cases, and CI
+`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 82 guard-independent cases, and CI
 runs that configuration too so a rollback stays a real rollback. Four of the
 reattach cases really do `SIGKILL` a forked victim process — that is the point,
 since the defect is defined by cleanup code never running. One of those four
@@ -158,6 +159,12 @@ claims no interface and sends nothing to the camera.
 Success does not confirm the interval. The control block returns the one the
 camera answered with, which can differ from the request; 0 means that the camera
 gave none. Compare it before relying on the rate.
+
+With whole rates, 0 takes the first listed interval. A frame descriptor whose
+range cannot answer is passed over: the rate is 0, or the range has a step of 0
+and the rate is inside it but not its minimum. If no other descriptor of that size
+serves the rate, the call returns `UVC_ERROR_INVALID_PARAM`. Older builds divided
+by zero here, which ended the process on x86; on AArch64 they skipped the frame.
 
 Upstream libuvc and older builds of this fork do not have the function. Detect it
 with a link check, as for `uvc_set_transfer_buffers()`.

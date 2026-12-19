@@ -125,6 +125,7 @@ jobs:
               "libuvc.negotiation.h264",
               "libuvc.negotiation.h265",
               "libuvc.negotiation.integer_rates",
+              "libuvc.negotiation.integer_refusal",
               "libuvc.negotiation.interface_fallback",
               "libuvc.negotiation.near_match",
               "libuvc.negotiation.probe_get_error",
@@ -178,6 +179,8 @@ jobs:
               "libuvc.frame.cost_iso",
               "libuvc.frame.stream_interface",
               "libuvc.frame.endpoint_budget",
+              "libuvc.frame.interface_lookup",
+              "libuvc.frame.claim_numbers",
               "libuvc.teardown.status_xfer_stops_before_control_release",
               "libuvc.teardown.every_claimed_interface_released_control_last",
               "libuvc.teardown.no_status_endpoint_unchanged",
@@ -196,7 +199,7 @@ jobs:
               "libuvc.reattach.failed_reattach_after_failed_claim_stays_armed",
               "libuvc.reattach.detach_failure_leaves_nothing_armed",
               "libuvc.race.close_races_status_callback"
-            ] | sort) and (.tests | length == 89)
+            ] | sort) and (.tests | length == 92)
           ' "$result_dir/inventory.json" \
             2>&1 | tee "$result_dir/inventory-check.log"
 
@@ -250,7 +253,7 @@ jobs:
           inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
           ctest --test-dir build-noguard --show-only=json-v1 \
             | jq -e --slurpfile full "$inventory" '
-                     (.tests | length == 79)
+                     (.tests | length == 82)
                      and (([.tests[].name] | sort) ==
                           ([$full[0].tests[].name | select(
                             (startswith("libuvc.reattach.") or

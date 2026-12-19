@@ -1041,13 +1041,25 @@ static void uvc_arm_reattach_guard(uvc_device_handle_t *devh, int idx) {
   uvc_reattach_guard_arm(devh->reattach_guard, idx);
 }
 
+/** @internal
+ * Whether devh->claimed has a bit for this interface number: only 0 to 31 do.
+ */
+static int uvc_claim_has_bit(const uvc_device_handle_t *devh, int idx) {
+  return idx >= 0 && idx < (int) (8 * sizeof(devh->claimed));
+}
+
 uvc_error_t uvc_claim_if(uvc_device_handle_t *devh, int idx) {
   int ret = UVC_SUCCESS;
   int reattach;
 
   UVC_ENTER();
 
-  if ( devh->claimed & ( 1 << idx )) {
+  if (!uvc_claim_has_bit(devh, idx)) {
+    UVC_EXIT(UVC_ERROR_INVALID_PARAM);
+    return UVC_ERROR_INVALID_PARAM;
+  }
+
+  if ( devh->claimed & ( 1u << idx )) {
     UVC_DEBUG("attempt to claim already-claimed interface %d\n", idx );
     UVC_EXIT(ret);
     return ret;
@@ -1078,7 +1090,7 @@ uvc_error_t uvc_claim_if(uvc_device_handle_t *devh, int idx) {
   ret = libusb_claim_interface(devh->usb_devh, idx);
 
   if (ret == UVC_SUCCESS) {
-    devh->claimed |= ( 1 << idx );
+    devh->claimed |= ( 1u << idx );
     UVC_EXIT(ret);
     return ret;
   }
@@ -1123,7 +1135,11 @@ uvc_error_t uvc_release_if(uvc_device_handle_t *devh, int idx) {
 
   UVC_ENTER();
   UVC_DEBUG("releasing interface %d", idx);
-  if (!( devh->claimed & ( 1 << idx ))) {
+  if (!uvc_claim_has_bit(devh, idx)) {
+    UVC_EXIT(UVC_ERROR_INVALID_PARAM);
+    return UVC_ERROR_INVALID_PARAM;
+  }
+  if (!( devh->claimed & ( 1u << idx ))) {
     UVC_DEBUG("attempt to release unclaimed interface %d\n", idx );
     UVC_EXIT(ret);
     return ret;
@@ -1136,7 +1152,7 @@ uvc_error_t uvc_release_if(uvc_device_handle_t *devh, int idx) {
   ret = libusb_release_interface(devh->usb_devh, idx);
 
   if (UVC_SUCCESS == ret) {
-    devh->claimed &= ~( 1 << idx );
+    devh->claimed &= ~( 1u << idx );
     /* Reattach any kernel drivers that were disabled when we claimed this interface */
     ret = libusb_attach_kernel_driver(devh->usb_devh, idx);
 

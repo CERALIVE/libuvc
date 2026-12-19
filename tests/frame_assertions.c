@@ -3994,6 +3994,115 @@ static int budget_named(const char *name, int run) {
   return found;
 }
 
+/* A stream finds its USB interface by number, which need not be its position in
+ * the configuration. Packets are 16, 32 and 48 bytes by position, so reading
+ * another interface shows. */
+static const struct lookup_row {
+  const char *name;
+  int numbers[3]; /* in descriptor order; NONE is an interface without altsettings */
+  int own;        /* the stream's */
+  unsigned length; /* of its packets; 0 refuses the start */
+} lookups[] = {
+  {"number_is_position", {0, 1, 2}, 1, 32},
+  {"number_after_gap", {0, 2, 3}, 2, 32},
+  {"number_is_count", {1, 2, 3}, 3, 48},
+  {"number_after_empty", {0, NONE, 2}, 2, 48},
+  {"number_in_gap", {0, 2, 3}, 1, 0},
+  {"number_past_end", {0, 1, 2}, 3, 0},
+  {"number_below_first", {3, 4, 5}, 0, 0},
+};
+
+static void lookup_row(const struct lookup_row *r) {
+  struct libusb_endpoint_descriptor eps[3] = {0};
+  struct libusb_interface_descriptor alts[3][2] = {0};
+  struct libusb_interface interfaces[3] = {0};
+  struct libusb_config_descriptor config = {.bNumInterfaces = 3, .interface = interfaces};
+  for (int i = 0; i < 3; ++i) {
+    if (r->numbers[i] == NONE)
+      continue;
+    eps[i].bEndpointAddress = TARGET;
+    eps[i].wMaxPacketSize = 16 * (i + 1);
+    alts[i][0].bInterfaceNumber = alts[i][1].bInterfaceNumber = r->numbers[i];
+    alts[i][1].bAlternateSetting = alts[i][1].bNumEndpoints = 1;
+    alts[i][1].endpoint = &eps[i];
+    interfaces[i].altsetting = alts[i];
+    interfaces[i].num_altsetting = 2;
+  }
+  dev.info->config = &config;
+  dev.info->stream_ifs->bInterfaceNumber = ctrl.bInterfaceNumber = r->own;
+  uvc_stream_handle_t *s = NULL;
+  CHECK(uvc_stream_open_ctrl(&dev, &s, &ctrl) == UVC_SUCCESS && s);
+  alt = -1;
+  if (!r->length)
+    fail_transfer = fail_alloc = fail_submit = 1;
+  uvc_error_t result = uvc_stream_start(s, NULL, NULL, 0);
+  printf("%s: result=%d packet=%u\n", r->name, result,
+         submits ? pending[0]->iso_packet_desc[0].length : 0);
+  if (r->length) {
+    CHECK(result == UVC_SUCCESS && submits == 2 && alt == 1);
+    CHECK(pending[0]->iso_packet_desc[0].length == r->length);
+  } else {
+    /* Refused before it selects an altsetting or allocates anything. */
+    CHECK(result == UVC_ERROR_INVALID_PARAM && alt == -1 && !s->running);
+    CHECK(fail_transfer && fail_alloc && fail_submit && !transfers);
+    fail_transfer = fail_alloc = fail_submit = 0;
+  }
+  close_stream(s);
+}
+
+static int lookup_rows(const char *name) {
+  int rows = 0;
+  for (size_t i = 0; i < sizeof(lookups) / sizeof(lookups[0]); ++i)
+    if (!strcmp(name, "interface_lookup") || !strcmp(name, lookups[i].name)) {
+      ++rows;
+      lookup_row(&lookups[i]);
+    }
+  return rows;
+}
+
+/* A handle records its claims in 32 bits. An interface without a bit is refused
+ * before its driver is touched, whichever bits are set. */
+static const struct claim_row { const char *name; int first, last; } claim_numbers[] = {
+  {"claim_0_to_30", 0, 30}, {"claim_31", 31, 31}, {"claim_32_to_255", 32, 255},
+  {"claim_negative", -1, -1}
+};
+
+static void claim_number(int n) {
+  ctrl.bInterfaceNumber = n;
+  detaches = claims = releases = attaches = 0;
+  alt = -1;
+  if (n >= 0 && n <= 31) {
+    for (int again = 0; again < 2; ++again) {
+      CHECK(uvc_claim_if(&dev, n) == UVC_SUCCESS && dev.claimed == 1u << n);
+      CHECK(detaches == 1 && claims == 1 && !releases && !attaches && alt == -1);
+    }
+    for (int again = 0; again < 2; ++again) {
+      CHECK(uvc_release_if(&dev, n) == UVC_SUCCESS && !dev.claimed);
+      CHECK(detaches == 1 && claims == 1 && releases == 1 && attaches == 1 && !alt);
+    }
+    return;
+  }
+  for (int all = 0; all < 2; ++all) {
+    dev.claimed = all ? UINT32_MAX : 0;
+    CHECK(uvc_claim_if(&dev, n) == UVC_ERROR_INVALID_PARAM);
+    CHECK(uvc_release_if(&dev, n) == UVC_ERROR_INVALID_PARAM);
+    CHECK(dev.claimed == (all ? UINT32_MAX : 0) && alt == -1);
+    CHECK(!detaches && !claims && !releases && !attaches);
+  }
+  dev.claimed = 0;
+}
+
+static int claim_rows(const char *name) {
+  int rows = 0;
+  for (size_t i = 0; i < sizeof(claim_numbers) / sizeof(claim_numbers[0]); ++i)
+    if (!strcmp(name, "claim_numbers") || !strcmp(name, claim_numbers[i].name)) {
+      ++rows;
+      for (int n = claim_numbers[i].first; n <= claim_numbers[i].last; ++n)
+        claim_number(n);
+    }
+  return rows;
+}
+
 int main(int argc, char **argv) {
   struct libusb_endpoint_descriptor ep = {.bEndpointAddress = 0x81, .wMaxPacketSize = 16};
   struct libusb_interface_descriptor alts[2] = {
@@ -4049,6 +4158,8 @@ int main(int argc, char **argv) {
     lost_named(name, 1);
   } else if (budget_named(name, 0)) {
     budget_named(name, 1);
+  } else if (lookup_rows(name) || claim_rows(name)) {
+    ; /* ran */
   } else if (!strcmp(name, "stream_interface")) {
     stream_interface();
   } else if (!strcmp(name, "header_warning")) {

@@ -511,7 +511,11 @@ uvc_frame_desc_t *uvc_find_frame_desc(uvc_device_handle_t *devh,
  * @param[in] format_class Type of streaming format
  * @param[in] width Desired frame width
  * @param[in] height Desired frame height
- * @param[in] fps Frame rate, frames per second
+ * @param[in] fps Frame rate, frames per second. 0 takes the first listed rate.
+ * @return UVC_ERROR_INVALID_PARAM if no frame serves the rate and one was passed
+ *   over: it has an interval range, and the rate is 0, or the range has a step of
+ *   0 and the rate is inside it but not its minimum interval. Nothing is claimed
+ *   or sent for a frame that is passed over.
  */
 uvc_error_t uvc_get_stream_ctrl_format_size(
     uvc_device_handle_t *devh,
@@ -520,6 +524,7 @@ uvc_error_t uvc_get_stream_ctrl_format_size(
     int width, int height,
     int fps) {
   uvc_streaming_interface_t *stream_if;
+  int passed_over = 0;
 
   /* find a matching frame descriptor and interval */
   DL_FOREACH(devh->info->stream_ifs, stream_if) {
@@ -536,6 +541,20 @@ uvc_error_t uvc_get_stream_ctrl_format_size(
           continue;
 
         uint32_t *interval;
+        uint32_t interval_100ns = 0;
+
+        if (!frame->intervals) {
+          if (fps != 0)
+            interval_100ns = 10000000 / fps;
+          /* A range has no first rate and, without a step, offers nothing above
+           * its minimum. Another frame of this size may still serve the rate. */
+          if (fps == 0 || (!frame->dwFrameIntervalStep
+                           && interval_100ns > frame->dwMinFrameInterval
+                           && interval_100ns <= frame->dwMaxFrameInterval)) {
+            passed_over = 1;
+            continue;
+          }
+        }
 
         ctrl->bInterfaceNumber = stream_if->bInterfaceNumber;
         UVC_DEBUG("claiming streaming interface %d", stream_if->bInterfaceNumber );
@@ -557,7 +576,6 @@ uvc_error_t uvc_get_stream_ctrl_format_size(
             }
           }
         } else {
-          uint32_t interval_100ns = 10000000 / fps;
           uint32_t interval_offset = interval_100ns - frame->dwMinFrameInterval;
 
           if (interval_100ns >= frame->dwMinFrameInterval
@@ -577,7 +595,7 @@ uvc_error_t uvc_get_stream_ctrl_format_size(
     }
   }
 
-  return UVC_ERROR_INVALID_MODE;
+  return passed_over ? UVC_ERROR_INVALID_PARAM : UVC_ERROR_INVALID_MODE;
 
 found:
   return uvc_probe_stream_ctrl(devh, ctrl);
@@ -1424,6 +1442,24 @@ static uvc_streaming_interface_t *_uvc_get_stream_if(uvc_device_handle_t *devh, 
   return NULL;
 }
 
+/** @internal
+ * Find an interface in a configuration descriptor by its number. Numbers can have
+ * gaps, so a number is not a position in the array.
+ */
+static const struct libusb_interface *_uvc_find_usb_interface(
+    const struct libusb_config_descriptor *config, int number) {
+  int i;
+
+  for (i = 0; i < config->bNumInterfaces; ++i) {
+    const struct libusb_interface *interface = &config->interface[i];
+    if (interface->altsetting
+        && interface->altsetting[0].bInterfaceNumber == number)
+      return interface;
+  }
+
+  return NULL;
+}
+
 /** Open a new video stream.
  * @ingroup streaming
  *
@@ -1625,7 +1661,11 @@ uvc_error_t uvc_stream_start(
 
   // Get the interface that provides the chosen format and frame configuration
   interface_id = strmh->stream_if->bInterfaceNumber;
-  interface = &strmh->devh->info->config->interface[interface_id];
+  interface = _uvc_find_usb_interface(strmh->devh->info->config, interface_id);
+  if (!interface) {
+    ret = UVC_ERROR_INVALID_PARAM;
+    goto fail;
+  }
 
   /* A VS interface uses isochronous transfers iff it has multiple altsettings.
    * (UVC 1.5: 2.4.3. VideoStreaming Interface) */
