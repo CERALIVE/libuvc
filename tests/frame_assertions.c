@@ -209,9 +209,22 @@ int __wrap_pthread_join(pthread_t t, void **result) {
   return 0;
 }
 
+static int probing; /* The camera answers probes: payload 16, no size limit. */
+
 int __wrap_libusb_control_transfer(libusb_device_handle *h, uint8_t type,
     uint8_t request, uint16_t value, uint16_t index, unsigned char *data,
     uint16_t length, unsigned int timeout) {
+  if (probing && value == (UVC_VS_PROBE_CONTROL << 8)) {
+    static uint8_t chosen[2]; /* format and frame */
+    CHECK(index == ctrl.bInterfaceNumber && length == 26);
+    if (request == UVC_SET_CUR) {
+      memcpy(chosen, data + 2, 2);
+    } else {
+      memcpy(data + 2, chosen, 2);
+      data[22] = 16;
+    }
+    return length;
+  }
   CHECK(request == UVC_SET_CUR && value == (UVC_VS_COMMIT_CONTROL << 8));
   CHECK(h == dev.usb_devh && type == 0x21 && index == ctrl.bInterfaceNumber);
   CHECK(length == 26 && data[2] == ctrl.bFormatIndex && !timeout);
@@ -3835,6 +3848,152 @@ static void cost_sweep(int iso) {
   CHECK(cost_worst == (iso ? 3 : 16));
 }
 
+enum { TARGET = 0x81, OTHER = 0x82, NONE = -1 };
+
+/* The other interface comes first and reuses the stream's format and frame
+ * indices for other sizes. The camera reports no size limit, so the limit, the
+ * picture and the endpoint all come from descriptors. They must be the
+ * stream's own, before and after it is reconfigured. */
+static void stream_interface(void) {
+  static const uint8_t yuy2[16] =
+      {'Y','U','Y','2',0,0,0x10,0,0x80,0,0,0xaa,0,0x38,0x9b,0x71};
+  static const uint16_t sizes[4][2] = {{2, 2}, {10, 2}, {4, 6}, {6, 4}};
+  uint32_t intervals[] = {333333, 0};
+  uvc_streaming_interface_t *own = dev.info->stream_ifs;
+  uvc_streaming_interface_t other = {.parent = dev.info, .bInterfaceNumber = 1,
+    .bEndpointAddress = OTHER};
+  uvc_format_desc_t *format = own->format_descs;
+  memcpy(format->guidFormat, yuy2, sizeof(yuy2));
+  format->frame_descs = NULL;
+  uvc_format_desc_t other_format = *format;
+  other_format.parent = &other;
+  other.format_descs = &other_format;
+  uvc_frame_desc_t frames[4];
+  for (int i = 0; i < 4; ++i) {
+    uvc_format_desc_t *parent = i < 2 ? format : &other_format;
+    frames[i] = (uvc_frame_desc_t){.parent = parent, .bFrameIndex = i % 2 + 1,
+      .wWidth = sizes[i][0], .wHeight = sizes[i][1], .intervals = intervals,
+      .dwMaxVideoFrameBufferSize = 2 * sizes[i][0] * sizes[i][1]};
+    DL_APPEND(parent->frame_descs, &frames[i]);
+  }
+  dev.info->stream_ifs = NULL;
+  DL_APPEND(dev.info->stream_ifs, &other);
+  DL_APPEND(dev.info->stream_ifs, own);
+  interface.num_altsetting = 2;
+  dev.claimed = probing = 1;
+
+  uvc_stream_handle_t *s = NULL;
+  for (int i = 0; i < 2; ++i) {
+    uvc_frame_desc_t *d = &frames[i];
+    CHECK(uvc_get_stream_ctrl_format_size(&dev, &ctrl, UVC_FRAME_FORMAT_YUYV,
+                                          d->wWidth, d->wHeight, 30) == UVC_SUCCESS);
+    CHECK(!ctrl.bInterfaceNumber && ctrl.bFrameIndex == i + 1);
+    printf("%dx%d: frame limit=%u\n", d->wWidth, d->wHeight, ctrl.dwMaxVideoFrameSize);
+    CHECK(ctrl.dwMaxVideoFrameSize == d->dwMaxVideoFrameBufferSize);
+    if (!s) {
+      s = open_stream();
+    } else {
+      drain_transfers();
+      CHECK(uvc_stream_stop(s) == UVC_SUCCESS && uvc_stream_ctrl(s, &ctrl) == UVC_SUCCESS);
+    }
+    CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_SUCCESS && submits == 2 && alt == 1);
+    for (int j = 0; j < submits; ++j) {
+      CHECK(pending[j]->endpoint == TARGET && pending[j]->iso_packet_desc[0].length == 16);
+      CHECK(pending[j]->num_iso_packets == (i ? 3 : 1)); /* 40 or 8 bytes */
+    }
+    uvc_frame_t *f = poll_frame(s, d->dwMaxVideoFrameBufferSize, 1);
+    CHECK(f->width == d->wWidth && f->height == d->wHeight && f->step == 2u * d->wWidth);
+    CHECK(f->data_bytes == d->dwMaxVideoFrameBufferSize);
+  }
+  close_stream(s);
+}
+
+/* Only the endpoint the stream names may size its packets, wherever it stands
+ * among the others, and a budget that cannot carry the payload starts nothing. */
+static const struct budget_row {
+  const char *name;
+  uint32_t payload; /* negotiated */
+  /* Altsettings 1 and 2 in descriptor order; bytes is the interval budget of
+   * the SuperSpeed companion. A row without endpoints is a bulk interface. */
+  struct { uint8_t address; uint16_t packet; int bytes; } eps[2][2];
+  int alt; /* to select; 0 refuses the start */
+  unsigned length; /* of each packet */
+} budgets[] = {
+  {"other_larger", 16, {{{OTHER, 64, 64}, {TARGET, 16, 16}}}, 1, 16},
+  {"other_smaller", 16, {{{OTHER, 8, 8}, {TARGET, 16, 16}}}, 1, 16},
+  {"other_hides_next", 16, {{{OTHER, 64, 64}, {TARGET, 8, 8}},
+                            {{OTHER, 64, 64}, {TARGET, 16, 16}}}, 2, 16},
+  {"target_first", 16, {{{TARGET, 16, 16}, {OTHER, 64, 64}}}, 1, 16},
+  {"no_companion", 16, {{{OTHER, 64, 64}, {TARGET, 16, NONE}}}, 1, 16},
+  {"no_companion_first", 16, {{{TARGET, 16, NONE}, {OTHER, 64, 64}}}, 1, 16},
+  {"no_target", 16, {{{OTHER, 64, 64}}, {{OTHER, 16, NONE}}}, 0, 0},
+  {"zero_companion", 16, {{{OTHER, 64, 64}, {TARGET, 16, 0}}}, 0, 0},
+  {"zero_packet", 16, {{{OTHER, 64, NONE}, {TARGET, 0, NONE}}}, 0, 0},
+  {"zero_then_next", 16, {{{TARGET, 16, 0}}, {{TARGET, 16, 16}}}, 2, 16},
+  {"zero_payload", 0, {{{TARGET, 16, 16}}}, 0, 0},
+  {"huge_payload", 0x80000000u, {{{0}}}, 0, 0},
+  {"smaller_payload", 9, {{{TARGET, 8, NONE}}, {{TARGET, 16, NONE}}}, 2, 16},
+  {"high_bandwidth", 3000, {{{TARGET, 2 << 11 | 1024, NONE}}}, 1, 3072},
+};
+
+static void budget_row(const struct budget_row *r) {
+  uint8_t companions[2][2][6];
+  struct libusb_endpoint_descriptor eps[2][2] = {0};
+  struct libusb_interface_descriptor alts[3] = {0};
+  for (int a = 0; a < 2; ++a) {
+    alts[a + 1].bAlternateSetting = a + 1;
+    alts[a + 1].endpoint = eps[a];
+    for (int e = 0; e < 2 && r->eps[a][e].address; ++e) {
+      int bytes = r->eps[a][e].bytes;
+      uint8_t companion[] = {6, LIBUSB_DT_SS_ENDPOINT_COMPANION, 0, 0, bytes, bytes >> 8};
+      memcpy(companions[a][e], companion, sizeof(companion));
+      eps[a][e].bEndpointAddress = r->eps[a][e].address;
+      eps[a][e].wMaxPacketSize = r->eps[a][e].packet;
+      eps[a][e].extra = companions[a][e];
+      eps[a][e].extra_length = bytes == NONE ? 0 : sizeof(companion);
+      ++alts[a + 1].bNumEndpoints;
+    }
+  }
+  interface.altsetting = alts;
+  interface.num_altsetting = alts[1].bNumEndpoints ? 3 : 1;
+  ctrl.dwMaxPayloadTransferSize = r->payload;
+  uvc_stream_handle_t *s = open_stream();
+  if (r->alt) {
+    uvc_error_t result = uvc_stream_start(s, NULL, NULL, 0);
+    printf("%s: result=%d alt=%d packet=%u\n", r->name, result, alt,
+           submits ? pending[0]->iso_packet_desc[0].length : 0);
+    CHECK(result == UVC_SUCCESS && submits == 2 && alt == r->alt);
+    for (int i = 0; i < submits; ++i) {
+      struct libusb_transfer *t = pending[i];
+      CHECK(t->endpoint == TARGET && t->num_iso_packets == (r->length == 16 ? 2 : 1));
+      CHECK((unsigned)t->length == t->num_iso_packets * r->length);
+      for (int p = 0; p < t->num_iso_packets; ++p)
+        CHECK(t->iso_packet_desc[p].length == r->length);
+    }
+  } else {
+    /* Refused before it selects an altsetting or allocates anything. */
+    alt = -1;
+    fail_transfer = fail_alloc = fail_submit = 1;
+    uvc_error_t result = uvc_stream_start(s, NULL, NULL, 0);
+    printf("%s: result=%d touched=%d\n", r->name, result, alt != -1 || !fail_transfer);
+    CHECK(result == UVC_ERROR_INVALID_MODE && alt == -1);
+    CHECK(fail_transfer && fail_alloc && fail_submit && !transfers && !s->running);
+    alt = fail_transfer = fail_alloc = fail_submit = 0;
+  }
+  close_stream(s);
+}
+
+static int budget_named(const char *name, int run) {
+  int found = 0;
+  for (size_t i = 0; i < sizeof(budgets) / sizeof(budgets[0]); ++i)
+    if (!strcmp(name, "endpoint_budget") || !strcmp(name, budgets[i].name)) {
+      found = 1;
+      if (run)
+        budget_row(&budgets[i]);
+    }
+  return found;
+}
+
 int main(int argc, char **argv) {
   struct libusb_endpoint_descriptor ep = {.bEndpointAddress = 0x81, .wMaxPacketSize = 16};
   struct libusb_interface_descriptor alts[2] = {
@@ -3888,6 +4047,10 @@ int main(int argc, char **argv) {
         rest_row(&rests[i]);
   } else if (lost_named(name, 0)) {
     lost_named(name, 1);
+  } else if (budget_named(name, 0)) {
+    budget_named(name, 1);
+  } else if (!strcmp(name, "stream_interface")) {
+    stream_interface();
   } else if (!strcmp(name, "header_warning")) {
     header_warning();
   } else if (!strcmp(name, "live_bulk") || !strcmp(name, "live_iso")) {

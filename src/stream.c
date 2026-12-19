@@ -76,6 +76,8 @@ uvc_error_t _uvc_populate_frame(uvc_stream_handle_t *strmh);
 
 static uvc_streaming_interface_t *_uvc_get_stream_if(uvc_device_handle_t *devh, int interface_idx);
 static uvc_stream_handle_t *_uvc_get_stream_by_interface(uvc_device_handle_t *devh, int interface_idx);
+static uvc_frame_desc_t *_uvc_find_frame_desc_stream_if(uvc_streaming_interface_t *stream_if,
+    uint16_t format_id, uint16_t frame_id);
 
 struct format_table_entry {
   enum uvc_frame_format format;
@@ -275,23 +277,16 @@ uvc_error_t uvc_query_stream_ctrl(
     ctrl->dwClockFrequency = devh->info->ctrl_if.dwClockFrequency;
     UVC_DEBUG("ctrl->dwClockFrequency = %d", ctrl->dwClockFrequency);
 
-    /* fix up block for cameras that fail to set dwMax* */
-    if (ctrl->dwMaxVideoFrameSize == 0) {
-      uvc_frame_desc_t *frame = uvc_find_frame_desc(devh, ctrl->bFormatIndex, ctrl->bFrameIndex);
+    /* Fix up the block for cameras that fail to set dwMax* (payload: issue #276).
+     * Another interface may use the same indices for a different frame. */
+    uvc_streaming_interface_t *stream_if = _uvc_get_stream_if(devh, ctrl->bInterfaceNumber);
+    uvc_frame_desc_t *frame = stream_if ? _uvc_find_frame_desc_stream_if(stream_if,
+        ctrl->bFormatIndex, ctrl->bFrameIndex) : NULL;
 
-      if (frame) {
-        ctrl->dwMaxVideoFrameSize = frame->dwMaxVideoFrameBufferSize;
-      }
-    }
-
-    /* fall back to the descriptor value when GET_MAX yields a zero payload (issue #276) */
-    if (ctrl->dwMaxPayloadTransferSize == 0) {
-      uvc_frame_desc_t *frame = uvc_find_frame_desc(devh, ctrl->bFormatIndex, ctrl->bFrameIndex);
-
-      if (frame) {
-        ctrl->dwMaxPayloadTransferSize = frame->dwMaxBitRate;
-      }
-    }
+    if (frame && ctrl->dwMaxVideoFrameSize == 0)
+      ctrl->dwMaxVideoFrameSize = frame->dwMaxVideoFrameBufferSize;
+    if (frame && ctrl->dwMaxPayloadTransferSize == 0)
+      ctrl->dwMaxPayloadTransferSize = frame->dwMaxBitRate;
   }
 
   return UVC_SUCCESS;
@@ -1526,9 +1521,12 @@ uvc_error_t uvc_stream_start(
       altsetting = interface->altsetting + alt_idx;
       endpoint_bytes_per_packet = 0;
 
-      /* Find the endpoint with the number specified in the VS header */
+      /* Only the endpoint with the number specified in the VS header may size
+       * the packets: others have companions and packet sizes of their own. */
       for (ep_idx = 0; ep_idx < altsetting->bNumEndpoints; ep_idx++) {
         endpoint = altsetting->endpoint + ep_idx;
+        if (endpoint->bEndpointAddress != format_desc->parent->bEndpointAddress)
+          continue;
 
         struct libusb_ss_endpoint_companion_descriptor *ep_comp = 0;
         libusb_get_ss_endpoint_companion_descriptor(NULL, endpoint, &ep_comp);
@@ -1536,18 +1534,15 @@ uvc_error_t uvc_stream_start(
         {
           endpoint_bytes_per_packet = ep_comp->wBytesPerInterval;
           libusb_free_ss_endpoint_companion_descriptor(ep_comp);
-          break;
         }
         else
         {
-          if (endpoint->bEndpointAddress == format_desc->parent->bEndpointAddress) {
-              endpoint_bytes_per_packet = endpoint->wMaxPacketSize;
-            // wMaxPacketSize: [unused:2 (multiplier-1):3 size:11]
-            endpoint_bytes_per_packet = (endpoint_bytes_per_packet & 0x07ff) *
-              (((endpoint_bytes_per_packet >> 11) & 3) + 1);
-            break;
-          }
+          endpoint_bytes_per_packet = endpoint->wMaxPacketSize;
+          // wMaxPacketSize: [unused:2 (multiplier-1):3 size:11]
+          endpoint_bytes_per_packet = (endpoint_bytes_per_packet & 0x07ff) *
+            (((endpoint_bytes_per_packet >> 11) & 3) + 1);
         }
+        break;
       }
 
       if (endpoint_bytes_per_packet >= config_bytes_per_packet) {

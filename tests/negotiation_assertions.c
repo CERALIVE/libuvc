@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+uvc_frame_desc_t *uvc_find_frame_desc(uvc_device_handle_t *, uint16_t, uint16_t);
+
 #define CHECK(expression) do { \
   if (!(expression)) { \
     fprintf(stderr, "CHECK failed at %s:%d: %s\n", \
@@ -25,6 +27,7 @@ static int unexpected_call;
 static uint8_t last_format;
 static uint8_t last_frame;
 static unsigned char last_interval[4];
+static uint32_t max_payload, cur_payload; /* reported by GET_MAX and GET_CUR */
 
 int __wrap_libusb_control_transfer(libusb_device_handle *device_handle,
     uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
@@ -61,6 +64,7 @@ int __wrap_libusb_control_transfer(libusb_device_handle *device_handle,
     data[3] = request == UVC_GET_CUR ? last_frame : 0;
     if (request == UVC_GET_CUR)
       memcpy(data + 4, last_interval, sizeof(last_interval));
+    INT_TO_DW((request == UVC_GET_CUR ? cur_payload : max_payload), data + 22);
     return length;
   }
   unexpected_call = 1;
@@ -74,6 +78,7 @@ static void reset_mock(enum mock_mode selected_mode) {
   last_format = 0;
   last_frame = 0;
   memset(last_interval, 0, sizeof(last_interval));
+  max_payload = cur_payload = 0;
 }
 
 static void make_graph(uvc_device_handle_t *devh, uvc_device_info_t *info,
@@ -135,6 +140,64 @@ static int check_selection(enum uvc_frame_format format, uint8_t expected_index)
   return EXIT_SUCCESS;
 }
 
+/* Interfaces 1 and 2 both have a format 4 with a frame 1. The camera reports
+ * no size limit for interface 2, so only that interface's frame may set it. */
+static int check_interface_fallback(void) {
+  uvc_device_handle_t devh;
+  uvc_device_info_t info;
+  uvc_streaming_interface_t own, other;
+  uvc_format_desc_t formats[2], other_formats[2];
+  uvc_frame_desc_t frames[2], other_frames[2];
+  int own_first;
+
+  for (own_first = 0; own_first < 2; ++own_first) {
+    uvc_stream_ctrl_t ctrl = {0};
+
+    make_graph(&devh, &info, &other, other_formats, other_frames);
+    make_graph(&devh, &info, &own, formats, frames);
+    other.bInterfaceNumber = 1;
+    other_frames[0].wWidth = 1280;
+    other_frames[0].wHeight = 720;
+    other_frames[0].dwMaxVideoFrameBufferSize = 1843200;
+    other_frames[0].dwMaxBitRate = 5120;
+    frames[0].dwMaxVideoFrameBufferSize = 4147200;
+    frames[0].dwMaxBitRate = 3072;
+    info.stream_ifs = NULL;
+    DL_APPEND(info.stream_ifs, (own_first ? &own : &other));
+    DL_APPEND(info.stream_ifs, (own_first ? &other : &own));
+
+    /* A smaller payload than the maximum is a valid answer, not a gap. */
+    reset_mock(MOCK_SUCCESS);
+    max_payload = 3072;
+    cur_payload = 1024;
+    CHECK(uvc_get_stream_ctrl_format_size(&devh, &ctrl, UVC_FRAME_FORMAT_H264,
+                                          1920, 1080, 30) == UVC_SUCCESS);
+    CHECK(ctrl.bInterfaceNumber == 2 && ctrl.dwMaxPayloadTransferSize == 1024);
+    printf("own_first=%d frame limit=%u\n", own_first, ctrl.dwMaxVideoFrameSize);
+    CHECK(ctrl.dwMaxVideoFrameSize == 4147200);
+
+    cur_payload = 0;
+    ctrl.dwMaxPayloadTransferSize = 3072;
+    CHECK(uvc_probe_stream_ctrl(&devh, &ctrl) == UVC_SUCCESS);
+    CHECK(ctrl.dwMaxVideoFrameSize == 4147200);
+    CHECK(ctrl.dwMaxPayloadTransferSize == 3072);
+    /* The public lookup has no interface to go by: the first match wins. */
+    CHECK(uvc_find_frame_desc(&devh, 4, 1) ==
+          (own_first ? &frames[0] : &other_frames[0]));
+
+    /* Without a frame, or an interface, of its own the limit stays unknown. */
+    formats[0].frame_descs = NULL;
+    CHECK(uvc_find_frame_desc(&devh, 4, 1) == &other_frames[0]);
+    CHECK(uvc_probe_stream_ctrl(&devh, &ctrl) == UVC_SUCCESS);
+    CHECK(!ctrl.dwMaxVideoFrameSize && !ctrl.dwMaxPayloadTransferSize);
+    info.stream_ifs = NULL;
+    CHECK(uvc_probe_stream_ctrl(&devh, &ctrl) == UVC_SUCCESS);
+    CHECK(!ctrl.dwMaxVideoFrameSize && !ctrl.dwMaxPayloadTransferSize);
+    CHECK(unexpected_call == 0);
+  }
+  return EXIT_SUCCESS;
+}
+
 static int check_near_match(void) {
   uvc_device_handle_t devh;
   uvc_device_info_t info;
@@ -183,6 +246,8 @@ int main(int argc, char **argv) {
     return check_selection(UVC_FRAME_FORMAT_H264, 4);
   if (strcmp(argv[2], "h265") == 0)
     return check_selection(UVC_FRAME_FORMAT_H265, 5);
+  if (strcmp(argv[2], "interface_fallback") == 0)
+    return check_interface_fallback();
   if (strcmp(argv[2], "near_match") == 0)
     return check_near_match();
   if (strcmp(argv[2], "probe_set_error") == 0)

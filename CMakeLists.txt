@@ -254,7 +254,8 @@ if(BUILD_TESTING)
     libuvc.descriptor.scanner_vs_zero
     libuvc.descriptor.scanner_vc_zero
     PROPERTIES TIMEOUT 2)
-  foreach(case_name h264 h265 near_match probe_set_error probe_get_error)
+  foreach(case_name h264 h265 near_match probe_set_error probe_get_error
+      interface_fallback)
     add_test(NAME libuvc.negotiation.${case_name}
       COMMAND uvc_negotiation_assertions --case ${case_name})
   endforeach()
@@ -268,7 +269,7 @@ if(BUILD_TESTING)
       delayed_callback damage_poll damage_delayed damage_stop retry_regressions
       bulk_timeouts iso_timeouts restart late_completion bulk_rest spec_bulk spec_iso
       bulk_sync header_fields stream_lost restart_inside header_warning live_bulk live_iso
-      live_model cost_bulk cost_iso)
+      live_model cost_bulk cost_iso stream_interface endpoint_budget)
     add_test(NAME libuvc.frame.${case_name}
       COMMAND uvc_frame_assertions --case ${case_name})
     set_tests_properties(libuvc.frame.${case_name} PROPERTIES TIMEOUT 5)

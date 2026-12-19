@@ -76,6 +76,16 @@ the upstream history, see `changelog.txt`.
 
 ### Fixed
 
+- **A stream takes its limits and packet size from its own interface and
+  endpoint.** A camera that reports no frame size or payload limit got the one of
+  the first interface with the same format and frame index, which can belong to
+  another stream. At start, any endpoint with a SuperSpeed companion set the
+  packet size, so an unrelated one listed first could oversize every request or
+  make the start fail with `UVC_ERROR_INVALID_MODE`. Now only the stream's own
+  endpoint counts. Without it, or without room for the negotiated payload, the
+  start is refused before an altsetting is selected or a transfer allocated.
+  `uvc_find_frame_desc()` still returns the first match on any interface.
+
 - **The reattach helper deadlocked at birth in any host that also registers a
   `pthread_atfork()` handler.** glibc's `fork()` runs every fork handler
   registered anywhere in the process, in the child, on every call — it does not

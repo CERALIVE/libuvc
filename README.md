@@ -85,16 +85,16 @@ Linux CTest suite. Configure, build, inspect, and run its static build with:
       -DBUILD_TESTING=ON
     cmake --build build/regression --parallel
     ctest --test-dir build/regression --show-only=json-v1 \
-      | jq -e '.tests | length == 81'
+      | jq -e '.tests | length == 84'
     ctest --test-dir build/regression --output-on-failure --no-tests=error
 
-The 81 cases are grouped as descriptor (11: `h264`, `h265`,
+The 84 cases are grouped as descriptor (11: `h264`, `h265`,
 `truncated_format`, `truncated_frame`, `degenerate_h26x`,
 `scanner_vc_header_short`, `scanner_vc_oversized`, `scanner_vc_zero`,
 `scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`),
-negotiation (5: `h264`, `h265`, `near_match`, `probe_set_error`,
-`probe_get_error`), transfer (3: `terminal_statuses`, `retry_success`,
-`retry_failure`), frame (44: `raw`, `compressed`, `metadata`, `image`,
+negotiation (6: `h264`, `h265`, `near_match`, `probe_set_error`,
+`probe_get_error`, `interface_fallback`), transfer (3: `terminal_statuses`, `retry_success`,
+`retry_failure`), frame (46: `raw`, `compressed`, `metadata`, `image`,
 `wait_image`, `meta_failure`, `callback`, `open_buffers`, `sync`, `transfer`,
 `buffer`, `thread`, `submission`, `bounds`, `boundaries`, `wire_bounds`,
 `error_eof`, `error_fid`, `iso_damage`, `iso_orders`, `bulk_orders`,
@@ -103,7 +103,8 @@ negotiation (5: `h264`, `h265`, `near_match`, `probe_set_error`,
 `bulk_timeouts`, `iso_timeouts`, `restart`, `late_completion`, `bulk_rest`,
 `spec_bulk`, `spec_iso`, `bulk_sync`, `header_fields`, `stream_lost`,
 `restart_inside`, `header_warning`, `live_bulk`, `live_iso`,
-`live_model`, `cost_bulk`, `cost_iso`), teardown (8: `status_xfer_stops_before_control_release`,
+`live_model`, `cost_bulk`, `cost_iso`, `stream_interface`,
+`endpoint_budget`), teardown (8: `status_xfer_stops_before_control_release`,
 `every_claimed_interface_released_control_last`,
 `no_status_endpoint_unchanged`, `sparse_interfaces_control_released_last`,
 `high_index_interfaces_released`, `cancel_not_found_still_drains`,
@@ -117,7 +118,7 @@ reattach (9: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 (1: `close_races_status_callback`).
 
 The ten guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
-`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 71 guard-independent cases, and CI
+`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 74 guard-independent cases, and CI
 runs that configuration too so a rollback stays a real rollback. Four of the
 reattach cases really do `SIGKILL` a forked victim process — that is the point,
 since the defect is defined by cleanup code never running. One of those four
