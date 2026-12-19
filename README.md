@@ -44,6 +44,10 @@ CeraLive changes on top of the base:
    properties, and "Device teardown contract" below for how it relates to
    `uvc_close()`.
 
+5. **Exact frame intervals** — `uvc_get_stream_ctrl_format_size_interval()`
+   requests 29.97 or 59.94 frames per second by its descriptor interval
+   (additive). See "Exact frame intervals" below.
+
 The library remains **BSD-3-Clause**; see `LICENSE.txt`. CeraLive additions are
 also BSD-3-Clause. No license change.
 
@@ -85,16 +89,18 @@ Linux CTest suite. Configure, build, inspect, and run its static build with:
       -DBUILD_TESTING=ON
     cmake --build build/regression --parallel
     ctest --test-dir build/regression --show-only=json-v1 \
-      | jq -e '.tests | length == 84'
+      | jq -e '.tests | length == 89'
     ctest --test-dir build/regression --output-on-failure --no-tests=error
 
-The 84 cases are grouped as descriptor (11: `h264`, `h265`,
+The 89 cases are grouped as descriptor (11: `h264`, `h265`,
 `truncated_format`, `truncated_frame`, `degenerate_h26x`,
 `scanner_vc_header_short`, `scanner_vc_oversized`, `scanner_vc_zero`,
 `scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`),
-negotiation (6: `h264`, `h265`, `near_match`, `probe_set_error`,
-`probe_get_error`, `interface_fallback`), transfer (3: `terminal_statuses`, `retry_success`,
-`retry_failure`), frame (46: `raw`, `compressed`, `metadata`, `image`,
+negotiation (11: `h264`, `h265`, `near_match`, `probe_set_error`,
+`probe_get_error`, `interface_fallback`, `exact_interval`, `exact_refusal`,
+`exact_competing`, `exact_readback`, `integer_rates`), transfer (3:
+`terminal_statuses`, `retry_success`, `retry_failure`), frame (46: `raw`,
+`compressed`, `metadata`, `image`,
 `wait_image`, `meta_failure`, `callback`, `open_buffers`, `sync`, `transfer`,
 `buffer`, `thread`, `submission`, `bounds`, `boundaries`, `wire_bounds`,
 `error_eof`, `error_fid`, `iso_damage`, `iso_orders`, `bulk_orders`,
@@ -118,7 +124,7 @@ reattach (9: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 (1: `close_races_status_callback`).
 
 The ten guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
-`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 74 guard-independent cases, and CI
+`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 79 guard-independent cases, and CI
 runs that configuration too so a rollback stays a real rollback. Four of the
 reattach cases really do `SIGKILL` a forked victim process — that is the point,
 since the defect is defined by cleanup code never running. One of those four
@@ -131,6 +137,30 @@ the same symptom.
 CI runs this suite without camera hardware on Ubuntu 22.04
 and Ubuntu 24.04. See
 `docs/evidence/uvc-camera-compat-stability.md` for its exact scope.
+
+### Exact frame intervals
+
+`uvc_get_stream_ctrl_format_size()` takes whole frames per second, which cannot
+name 29.97 or 59.94. `uvc_get_stream_ctrl_format_size_interval()` takes the same
+arguments with the frame interval in the descriptors' 100 ns units instead:
+333667 for 29.97, 166833 for 59.94. It requests that interval only if a frame
+descriptor lists it, or if it lies a whole number of steps above the minimum of a
+range and within its maximum. A range with a minimum of 0 offers nothing, and one
+with a step of 0 offers only its minimum.
+
+When several frame descriptors offer the interval at that format and size, the
+first one is used if they differ only in index and in their other intervals. If
+they belong to different formats or interfaces, or differ in capabilities, bit
+rates, buffer size or line size, the request does not say which stream is meant
+and the call returns `UVC_ERROR_INVALID_MODE`. A request refused by these rules
+claims no interface and sends nothing to the camera.
+
+Success does not confirm the interval. The control block returns the one the
+camera answered with, which can differ from the request; 0 means that the camera
+gave none. Compare it before relying on the rate.
+
+Upstream libuvc and older builds of this fork do not have the function. Detect it
+with a link check, as for `uvc_set_transfer_buffers()`.
 
 ### Frame delivery
 

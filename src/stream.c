@@ -78,6 +78,8 @@ static uvc_streaming_interface_t *_uvc_get_stream_if(uvc_device_handle_t *devh, 
 static uvc_stream_handle_t *_uvc_get_stream_by_interface(uvc_device_handle_t *devh, int interface_idx);
 static uvc_frame_desc_t *_uvc_find_frame_desc_stream_if(uvc_streaming_interface_t *stream_if,
     uint16_t format_id, uint16_t frame_id);
+static uvc_error_t _uvc_probe_exchange(uvc_device_handle_t *devh, uvc_stream_ctrl_t *ctrl,
+    uint32_t unanswered);
 
 struct format_table_entry {
   enum uvc_frame_format format;
@@ -581,6 +583,118 @@ found:
   return uvc_probe_stream_ctrl(devh, ctrl);
 }
 
+/** @internal
+ * Whether a frame descriptor offers exactly this interval. A range offers its
+ * minimum and every whole step above it, up to its maximum.
+ */
+static int _uvc_frame_offers_interval(const uvc_frame_desc_t *frame,
+    uint32_t interval_100ns) {
+  const uint32_t *interval;
+  uint64_t offset;
+
+  if (frame->intervals) {
+    for (interval = frame->intervals; *interval; ++interval)
+      if (*interval == interval_100ns)
+        return 1;
+    return 0;
+  }
+
+  if (!frame->dwMinFrameInterval || interval_100ns < frame->dwMinFrameInterval
+      || interval_100ns > frame->dwMaxFrameInterval)
+    return 0;
+  offset = (uint64_t) interval_100ns - frame->dwMinFrameInterval;
+  return !offset || (frame->dwFrameIntervalStep
+                     && offset % frame->dwFrameIntervalStep == 0);
+}
+
+/** @internal
+ * Whether two frames with the same size and interval name the same stream.
+ * Their indices and the other intervals they offer do not matter.
+ */
+static int _uvc_same_stream(const uvc_frame_desc_t *a, const uvc_frame_desc_t *b) {
+  return a->parent == b->parent
+      && a->bmCapabilities == b->bmCapabilities
+      && a->dwMinBitRate == b->dwMinBitRate
+      && a->dwMaxBitRate == b->dwMaxBitRate
+      && a->dwMaxVideoFrameBufferSize == b->dwMaxVideoFrameBufferSize
+      && a->dwBytesPerLine == b->dwBytesPerLine;
+}
+
+/** Get a negotiated streaming control block for one exact frame interval.
+ * @ingroup streaming
+ *
+ * CeraLive addition. {uvc_get_stream_ctrl_format_size} takes whole frames per
+ * second, which cannot name 29.97 (333667) or 59.94 (166833).
+ *
+ * The interval must be one the descriptors offer, and only one stream may offer
+ * it at this format and size. Otherwise nothing is claimed or sent, and @p ctrl
+ * is unchanged.
+ *
+ * UVC_SUCCESS does not mean that the camera accepted the interval.
+ * ctrl->dwFrameInterval is the camera's answer: it can differ from the request,
+ * and 0 means that the camera gave none. The caller decides what to accept.
+ *
+ * @param[in] devh Device handle
+ * @param[in,out] ctrl Control block
+ * @param[in] cf Type of streaming format
+ * @param[in] width Desired frame width
+ * @param[in] height Desired frame height
+ * @param[in] interval_100ns Desired frame interval, in the descriptors' 100 ns units
+ * @return UVC_ERROR_INVALID_PARAM for an interval of 0 or 1.
+ *   UVC_ERROR_INVALID_MODE if no stream or more than one offers the interval, or
+ *   if the camera answers with another format or frame or a larger payload.
+ *   Otherwise the result of the interface claim or of the probe transfers.
+ */
+uvc_error_t uvc_get_stream_ctrl_format_size_interval(
+    uvc_device_handle_t *devh,
+    uvc_stream_ctrl_t *ctrl,
+    enum uvc_frame_format cf,
+    int width, int height,
+    uint32_t interval_100ns) {
+  uvc_streaming_interface_t *stream_if;
+  uvc_format_desc_t *format;
+  uvc_frame_desc_t *frame, *found = NULL;
+  uvc_error_t result;
+
+  /* The parser stores 1 for a listed interval that the camera left at 0. */
+  if (interval_100ns <= 1)
+    return UVC_ERROR_INVALID_PARAM;
+
+  DL_FOREACH(devh->info->stream_ifs, stream_if) {
+    DL_FOREACH(stream_if->format_descs, format) {
+      if (!_uvc_frame_format_matches_guid(cf, format->guidFormat))
+        continue;
+
+      DL_FOREACH(format->frame_descs, frame) {
+        if (frame->wWidth != width || frame->wHeight != height
+            || !_uvc_frame_offers_interval(frame, interval_100ns))
+          continue;
+        if (!found)
+          found = frame;
+        else if (!_uvc_same_stream(found, frame))
+          return UVC_ERROR_INVALID_MODE;
+      }
+    }
+  }
+  if (!found)
+    return UVC_ERROR_INVALID_MODE;
+
+  ctrl->bInterfaceNumber = found->parent->parent->bInterfaceNumber;
+  result = uvc_claim_if(devh, ctrl->bInterfaceNumber);
+  if (result != UVC_SUCCESS)
+    return result;
+
+  /* Optional, as for whole rates: it sets the largest payload to accept. */
+  uvc_query_stream_ctrl(devh, ctrl, 1, UVC_GET_MAX);
+
+  ctrl->bmHint = (1 << 0); /* don't negotiate interval */
+  ctrl->bFormatIndex = found->parent->bFormatIndex;
+  ctrl->bFrameIndex = found->bFrameIndex;
+  ctrl->dwFrameInterval = interval_100ns;
+
+  return _uvc_probe_exchange(devh, ctrl, 0);
+}
+
 /** Get a negotiated still control block for some common parameters.
  * @ingroup streaming
  *
@@ -651,10 +765,13 @@ static int _uvc_stream_params_negotiated(
  *
  * @param[in] devh UVC device
  * @param[in,out] ctrl Control block
+ * @param[in] unanswered Interval to hand back if the camera's answer is empty,
+ *             which leaves the control block as it was
  */
-uvc_error_t uvc_probe_stream_ctrl(
+static uvc_error_t _uvc_probe_exchange(
     uvc_device_handle_t *devh,
-    uvc_stream_ctrl_t *ctrl) {
+    uvc_stream_ctrl_t *ctrl,
+    uint32_t unanswered) {
   uvc_stream_ctrl_t required_ctrl = *ctrl;
   uvc_error_t result;
 
@@ -662,6 +779,7 @@ uvc_error_t uvc_probe_stream_ctrl(
   if (result != UVC_SUCCESS)
     return result;
 
+  ctrl->dwFrameInterval = unanswered;
   result = uvc_query_stream_ctrl(devh, ctrl, 1, UVC_GET_CUR);
   if (result != UVC_SUCCESS)
     return result;
@@ -672,6 +790,18 @@ uvc_error_t uvc_probe_stream_ctrl(
   }
 
   return UVC_SUCCESS;
+}
+
+/** @internal
+ * Negotiate streaming parameters with the device
+ *
+ * @param[in] devh UVC device
+ * @param[in,out] ctrl Control block
+ */
+uvc_error_t uvc_probe_stream_ctrl(
+    uvc_device_handle_t *devh,
+    uvc_stream_ctrl_t *ctrl) {
+  return _uvc_probe_exchange(devh, ctrl, ctrl->dwFrameInterval);
 }
 
 /** @internal

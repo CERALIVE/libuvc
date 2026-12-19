@@ -28,6 +28,13 @@ the upstream history, see `changelog.txt`.
 
 ### Added
 
+- **`uvc_get_stream_ctrl_format_size_interval()` requests one exact frame
+  interval.** Whole frames per second cannot name 29.97 (333667) or 59.94
+  (166833). The new function takes the descriptor interval, refuses one that the
+  camera does not offer or that several different streams offer, and returns the
+  interval the camera answered with, or 0 if it gave none.
+  `uvc_get_stream_ctrl_format_size()`, the structures and the SONAME are unchanged.
+
 - **A kernel-driver reattach that survives an exit running no user code.**
   Every earlier fix in this file hardens a path inside `uvc_close()`. A holder
   killed with `SIGKILL` — or `SIGSEGV`, or the systemd watchdog's `SIGABRT` —
