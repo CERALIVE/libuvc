@@ -8,8 +8,7 @@
  * arrives.
  *
  * So the real uvc_start_handler_thread() and uvc_close() are driven over a
- * synthetic handle, and libusb_handle_events_completed() is `--wrap`ped to count
- * the passes that thread makes.
+ * synthetic handle. The wrapped event call waits for close to wake it up.
  */
 #include "libuvc/libuvc.h"
 #include "libuvc/libuvc_internal.h"
@@ -22,8 +21,7 @@
 
 #define ROUNDS 3
 
-/* Only ever used up when no thread is servicing events. */
-#define EVENT_WAIT_MS 5000
+#define WAIT_SECONDS 5
 
 #define CHECK(expression) do { \
   if (!(expression)) { \
@@ -33,24 +31,29 @@
   } \
 } while (0)
 
-static pthread_mutex_t passes_mutex = PTHREAD_MUTEX_INITIALIZER;
-static unsigned int passes;
+static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static int entered;
+static int closed;
 
 static uvc_context_t ctx;
 static uvc_device_t dev;
 
-static void sleep_one_ms(void) {
-  const struct timespec one_ms = { 0, 1000000 };
-  nanosleep(&one_ms, NULL);
-}
-
-static unsigned int current_passes(void) {
-  unsigned int value;
-
-  pthread_mutex_lock(&passes_mutex);
-  value = passes;
-  pthread_mutex_unlock(&passes_mutex);
-  return value;
+/* Caller holds mutex. A signal before the waiter arrives still counts. */
+static void wait_for(const int *ready, const char *what) {
+  struct timespec deadline;
+  if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
+    perror("clock_gettime");
+    exit(EXIT_FAILURE);
+  }
+  deadline.tv_sec += WAIT_SECONDS;
+  while (!*ready) {
+    int err = pthread_cond_timedwait(&changed, &mutex, &deadline);
+    if (err && !*ready) {
+      fprintf(stderr, "%s: %s\n", what, strerror(err));
+      exit(EXIT_FAILURE);
+    }
+  }
 }
 
 /* Stands in for libusb waiting for events and finding none. */
@@ -58,31 +61,25 @@ int __wrap_libusb_handle_events_completed(libusb_context *usb_ctx,
                                           int *completed) {
   (void) usb_ctx;
   (void) completed;
-  pthread_mutex_lock(&passes_mutex);
-  passes++;
-  pthread_mutex_unlock(&passes_mutex);
-  sleep_one_ms();
+  pthread_mutex_lock(&mutex);
+  entered = 1;
+  pthread_cond_signal(&changed);
+  wait_for(&closed, "waiting for libusb_close");
+  pthread_mutex_unlock(&mutex);
   return LIBUSB_SUCCESS;
 }
 
 void __wrap_libusb_close(libusb_device_handle *devh) {
   (void) devh;
+  /* uvc_close wrote the stop flag. Only now may the loop read it again. */
+  pthread_mutex_lock(&mutex);
+  closed = 1;
+  pthread_cond_signal(&changed);
+  pthread_mutex_unlock(&mutex);
 }
 
 void __wrap_libusb_unref_device(libusb_device *device) {
   (void) device;
-}
-
-static int events_are_serviced(void) {
-  const unsigned int before = current_passes();
-  int waited_ms;
-
-  for (waited_ms = 0; waited_ms < EVENT_WAIT_MS; waited_ms++) {
-    if (current_passes() != before)
-      return 1;
-    sleep_one_ms();
-  }
-  return 0;
 }
 
 /* What uvc_open_internal() does once it has claimed the control interface. The
@@ -120,16 +117,20 @@ static int check_reopen_services_events(void) {
   dev.ref = 1;
 
   for (round = 1; round <= ROUNDS; round++) {
-    uvc_device_handle_t *devh = open_handle();
-    int serviced;
+    uvc_device_handle_t *devh;
+    char failure[64];
 
+    /* The previous close joined its worker before we reuse these flags. */
+    entered = closed = 0;
+    devh = open_handle();
     CHECK(devh != NULL);
-    serviced = events_are_serviced();
-    if (!serviced)
-      fprintf(stderr, "  no event thread after open %d of %d\n", round, ROUNDS);
+    snprintf(failure, sizeof(failure), "no event thread after open %d of %d",
+             round, ROUNDS);
+    pthread_mutex_lock(&mutex);
+    wait_for(&entered, failure);
+    pthread_mutex_unlock(&mutex);
     uvc_close(devh);
 
-    CHECK(serviced);
     CHECK(ctx.open_devices == NULL);
     CHECK(ctx.has_quarantined_device == 0);
   }
