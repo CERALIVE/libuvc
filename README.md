@@ -89,10 +89,10 @@ Linux CTest suite. Configure, build, inspect, and run its static build with:
       -DBUILD_TESTING=ON
     cmake --build build/regression --parallel
     ctest --test-dir build/regression --show-only=json-v1 \
-      | jq -e '.tests | length == 92'
+      | jq -e '.tests | length == 93'
     ctest --test-dir build/regression --output-on-failure --no-tests=error
 
-The 92 cases are grouped as descriptor (11: `h264`, `h265`,
+The 93 cases are grouped as descriptor (11: `h264`, `h265`,
 `truncated_format`, `truncated_frame`, `degenerate_h26x`,
 `scanner_vc_header_short`, `scanner_vc_oversized`, `scanner_vc_zero`,
 `scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`),
@@ -121,11 +121,12 @@ reattach (9: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 `connect_ioctl_is_what_libusb_would_issue`,
 `claiming_an_interface_arms_the_guard`, `claim_failure_after_detach_reattaches`,
 `failed_reattach_after_failed_claim_stays_armed`,
-`detach_failure_leaves_nothing_armed`), and race
-(1: `close_races_status_callback`).
+`detach_failure_leaves_nothing_armed`), race
+(1: `close_races_status_callback`), and event_thread
+(1: `reopen_services_events`).
 
 The ten guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
-`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 82 guard-independent cases, and CI
+`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 83 guard-independent cases, and CI
 runs that configuration too so a rollback stays a real rollback. Four of the
 reattach cases really do `SIGKILL` a forked victim process — that is the point,
 since the defect is defined by cleanup code never running. One of those four
