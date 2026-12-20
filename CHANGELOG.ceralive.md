@@ -15,7 +15,25 @@ the upstream history, see `changelog.txt`.
 
 ## Unreleased
 
+### Changed
+
+- **A stream that stops delivering frames says so.** Once payloads are dropped,
+  and the bytes of eight maximum-size frames pass without a published one, the
+  library warns once on stderr, and `uvc_stream_get_frame()` returns
+  `UVC_ERROR_IO` until a frame is published. Close and reopen the stream to
+  recover. Frame callbacks are unchanged: they are only called with a frame, so
+  they see silence.
+- **A restart of the same stream handle never delivers the end of a frame whose
+  start it missed.** Stopping the host does not stop the camera.
+
 ### Added
+
+- **`uvc_get_stream_ctrl_format_size_interval()` requests one exact frame
+  interval.** Whole frames per second cannot name 29.97 (333667) or 59.94
+  (166833). The new function takes the descriptor interval, refuses one that the
+  camera does not offer or that several different streams offer, and returns the
+  interval the camera answered with, or 0 if it gave none.
+  `uvc_get_stream_ctrl_format_size()`, the structures and the SONAME are unchanged.
 
 - **A kernel-driver reattach that survives an exit running no user code.**
   Every earlier fix in this file hardens a path inside `uvc_close()`. A holder
@@ -64,6 +82,31 @@ the upstream history, see `changelog.txt`.
   builds and tests the `OFF` variant too.
 
 ### Fixed
+
+- **Unusual descriptors are refused instead of crashing the caller.**
+  `uvc_get_stream_ctrl_format_size()` divided by zero when an interval range had a
+  step of 0, or when a rate of 0 was requested from a range. On x86 that ended the
+  process; on AArch64 the division gives 0 and the frame was skipped. Such a frame
+  is now passed over on every processor, with nothing claimed or sent for it. If
+  no other frame of that size serves the rate, the call returns
+  `UVC_ERROR_INVALID_PARAM`. A range with a step of 0 still offers its minimum,
+  and a rate of 0 still takes the first entry of a list. `uvc_stream_start()` used
+  the interface number as a position in the configuration: a number past the end
+  read out of bounds, and a gap in the numbering took the packet size of another
+  interface. It now finds the interface by its number and returns
+  `UVC_ERROR_INVALID_PARAM` if there is none. `uvc_claim_if()` and
+  `uvc_release_if()` return the same error for an interface number above 31, which
+  the 32-bit record of claims cannot hold.
+
+- **A stream takes its limits and packet size from its own interface and
+  endpoint.** A camera that reports no frame size or payload limit got the one of
+  the first interface with the same format and frame index, which can belong to
+  another stream. At start, any endpoint with a SuperSpeed companion set the
+  packet size, so an unrelated one listed first could oversize every request or
+  make the start fail with `UVC_ERROR_INVALID_MODE`. Now only the stream's own
+  endpoint counts. Without it, or without room for the negotiated payload, the
+  start is refused before an altsetting is selected or a transfer allocated.
+  `uvc_find_frame_desc()` still returns the first match on any interface.
 
 - **The reattach helper deadlocked at birth in any host that also registers a
   `pthread_atfork()` handler.** glibc's `fork()` runs every fork handler

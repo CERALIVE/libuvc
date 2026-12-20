@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+uvc_frame_desc_t *uvc_find_frame_desc(uvc_device_handle_t *, uint16_t, uint16_t);
+
 #define CHECK(expression) do { \
   if (!(expression)) { \
     fprintf(stderr, "CHECK failed at %s:%d: %s\n", \
@@ -25,6 +27,36 @@ static int unexpected_call;
 static uint8_t last_format;
 static uint8_t last_frame;
 static unsigned char last_interval[4];
+static uint32_t max_payload, cur_payload; /* reported by GET_MAX and GET_CUR */
+static uint8_t last_hint;
+static int detaches, claims, attaches, claim_result;
+
+/* What GET_CUR answers: the request, or the request with one thing changed. */
+enum answer {
+  ECHO, OTHER_FORMAT, OTHER_FRAME, OTHER_INTERVAL, ZERO_INTERVAL, EMPTY
+};
+static enum answer answer;
+
+int __wrap_libusb_detach_kernel_driver(libusb_device_handle *h, int i) {
+  (void) h;
+  detaches++;
+  unexpected_call |= i != 2;
+  return 0;
+}
+
+int __wrap_libusb_claim_interface(libusb_device_handle *h, int i) {
+  (void) h;
+  claims++;
+  unexpected_call |= i != 2;
+  return claim_result;
+}
+
+int __wrap_libusb_attach_kernel_driver(libusb_device_handle *h, int i) {
+  (void) h;
+  attaches++;
+  unexpected_call |= i != 2;
+  return 0;
+}
 
 int __wrap_libusb_control_transfer(libusb_device_handle *device_handle,
     uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
@@ -44,6 +76,7 @@ int __wrap_libusb_control_transfer(libusb_device_handle *device_handle,
     }
     if (mode == MOCK_SET_ERROR)
       return LIBUSB_ERROR_PIPE;
+    last_hint = data[0];
     last_format = data[2];
     last_frame = data[3];
     memcpy(last_interval, data + 4, sizeof(last_interval));
@@ -56,11 +89,23 @@ int __wrap_libusb_control_transfer(libusb_device_handle *device_handle,
   }
   if (request == UVC_GET_CUR && mode == MOCK_GET_ERROR)
     return LIBUSB_ERROR_TIMEOUT;
+  if (request == UVC_GET_CUR && answer == EMPTY)
+    return 0;
   if (request == UVC_GET_CUR || request == UVC_GET_MAX) {
     data[2] = request == UVC_GET_CUR ? last_format : 0;
     data[3] = request == UVC_GET_CUR ? last_frame : 0;
     if (request == UVC_GET_CUR)
       memcpy(data + 4, last_interval, sizeof(last_interval));
+    if (request == UVC_GET_MAX)
+      data[0] = 0x1e; /* hint bits that a request must not repeat */
+    INT_TO_DW((request == UVC_GET_CUR ? cur_payload : max_payload), data + 22);
+    if (request == UVC_GET_CUR) {
+      data[2] += answer == OTHER_FORMAT;
+      data[3] += answer == OTHER_FRAME;
+      if (answer == OTHER_INTERVAL || answer == ZERO_INTERVAL) {
+        INT_TO_DW((answer == OTHER_INTERVAL ? 400000 : 0), data + 4);
+      }
+    }
     return length;
   }
   unexpected_call = 1;
@@ -74,6 +119,10 @@ static void reset_mock(enum mock_mode selected_mode) {
   last_format = 0;
   last_frame = 0;
   memset(last_interval, 0, sizeof(last_interval));
+  max_payload = cur_payload = 0;
+  last_hint = 0;
+  detaches = claims = attaches = claim_result = 0;
+  answer = ECHO;
 }
 
 static void make_graph(uvc_device_handle_t *devh, uvc_device_info_t *info,
@@ -135,6 +184,64 @@ static int check_selection(enum uvc_frame_format format, uint8_t expected_index)
   return EXIT_SUCCESS;
 }
 
+/* Interfaces 1 and 2 both have a format 4 with a frame 1. The camera reports
+ * no size limit for interface 2, so only that interface's frame may set it. */
+static int check_interface_fallback(void) {
+  uvc_device_handle_t devh;
+  uvc_device_info_t info;
+  uvc_streaming_interface_t own, other;
+  uvc_format_desc_t formats[2], other_formats[2];
+  uvc_frame_desc_t frames[2], other_frames[2];
+  int own_first;
+
+  for (own_first = 0; own_first < 2; ++own_first) {
+    uvc_stream_ctrl_t ctrl = {0};
+
+    make_graph(&devh, &info, &other, other_formats, other_frames);
+    make_graph(&devh, &info, &own, formats, frames);
+    other.bInterfaceNumber = 1;
+    other_frames[0].wWidth = 1280;
+    other_frames[0].wHeight = 720;
+    other_frames[0].dwMaxVideoFrameBufferSize = 1843200;
+    other_frames[0].dwMaxBitRate = 5120;
+    frames[0].dwMaxVideoFrameBufferSize = 4147200;
+    frames[0].dwMaxBitRate = 3072;
+    info.stream_ifs = NULL;
+    DL_APPEND(info.stream_ifs, (own_first ? &own : &other));
+    DL_APPEND(info.stream_ifs, (own_first ? &other : &own));
+
+    /* A smaller payload than the maximum is a valid answer, not a gap. */
+    reset_mock(MOCK_SUCCESS);
+    max_payload = 3072;
+    cur_payload = 1024;
+    CHECK(uvc_get_stream_ctrl_format_size(&devh, &ctrl, UVC_FRAME_FORMAT_H264,
+                                          1920, 1080, 30) == UVC_SUCCESS);
+    CHECK(ctrl.bInterfaceNumber == 2 && ctrl.dwMaxPayloadTransferSize == 1024);
+    printf("own_first=%d frame limit=%u\n", own_first, ctrl.dwMaxVideoFrameSize);
+    CHECK(ctrl.dwMaxVideoFrameSize == 4147200);
+
+    cur_payload = 0;
+    ctrl.dwMaxPayloadTransferSize = 3072;
+    CHECK(uvc_probe_stream_ctrl(&devh, &ctrl) == UVC_SUCCESS);
+    CHECK(ctrl.dwMaxVideoFrameSize == 4147200);
+    CHECK(ctrl.dwMaxPayloadTransferSize == 3072);
+    /* The public lookup has no interface to go by: the first match wins. */
+    CHECK(uvc_find_frame_desc(&devh, 4, 1) ==
+          (own_first ? &frames[0] : &other_frames[0]));
+
+    /* Without a frame, or an interface, of its own the limit stays unknown. */
+    formats[0].frame_descs = NULL;
+    CHECK(uvc_find_frame_desc(&devh, 4, 1) == &other_frames[0]);
+    CHECK(uvc_probe_stream_ctrl(&devh, &ctrl) == UVC_SUCCESS);
+    CHECK(!ctrl.dwMaxVideoFrameSize && !ctrl.dwMaxPayloadTransferSize);
+    info.stream_ifs = NULL;
+    CHECK(uvc_probe_stream_ctrl(&devh, &ctrl) == UVC_SUCCESS);
+    CHECK(!ctrl.dwMaxVideoFrameSize && !ctrl.dwMaxPayloadTransferSize);
+    CHECK(unexpected_call == 0);
+  }
+  return EXIT_SUCCESS;
+}
+
 static int check_near_match(void) {
   uvc_device_handle_t devh;
   uvc_device_info_t info;
@@ -177,18 +284,319 @@ static int check_probe_error(enum mock_mode selected_mode,
   return EXIT_SUCCESS;
 }
 
+/* A second frame 2 like frame 1 except for this, listed after it. */
+enum twin {
+  ALONE, SAME, OTHER_RATES, CAPABILITIES, MIN_BIT_RATE, MAX_BIT_RATE, BUFFER,
+  LINE, LOWER_MAX_BIT_RATE,
+  INTERFACE, /* frame 1 again, on interface 1, listed first */
+  INTERFACE_LAST
+};
+
+/* One request for an exact interval at 1920x1080 H.264. Every frame offers
+ * list or, without one, the range {min, max, step}. Interface 2 is free. */
+static const struct exact_row {
+  const char *group, *name;
+  uint32_t ask, list[4], range[3];
+  uint32_t twin_list[4]; /* list when zero */
+  enum twin twin;
+  enum uvc_frame_format format; /* H.264 when zero */
+  int width;                    /* 1920 when zero */
+  int height;                   /* 1080 when zero */
+  enum answer answer;
+  uint32_t payload; /* GET_CUR's answer to a maximum of 3072 */
+  int claim;        /* the claim's result */
+  uvc_error_t result;
+  uint32_t got; /* the interval handed back */
+  int frame;    /* the frame selected, 0 if the camera is never asked */
+} exact_rows[] = {
+  {"exact_interval", "listed_2997", .ask = 333667, .list = {333333, 340000, 333667}, .got = 333667, .frame = 1},
+  {"exact_interval", "listed_30", .ask = 333333, .list = {333667, 333333}, .got = 333333, .frame = 1},
+  {"exact_interval", "listed_5994", .ask = 166833, .list = {166666, 166833}, .got = 166833, .frame = 1},
+  {"exact_interval", "stepped_2997", .ask = 333667, .range = {166833, 500501, 166834}, .got = 333667, .frame = 1},
+  {"exact_interval", "stepped_5994", .ask = 166833, .range = {166833, 500501, 166834}, .got = 166833, .frame = 1},
+  {"exact_interval", "stepped_max", .ask = 500501, .range = {166833, 500501, 166834}, .got = 500501, .frame = 1},
+  {"exact_interval", "stepped_widest", .ask = UINT32_MAX, .range = {1, UINT32_MAX, 2}, .got = UINT32_MAX, .frame = 1},
+  {"exact_interval", "single_no_step", .ask = 333667, .range = {333667, 333667, 0}, .got = 333667, .frame = 1},
+  {"exact_interval", "smaller_payload", .ask = 333667, .list = {333667}, .payload = 1024, .got = 333667, .frame = 1},
+  {"exact_interval", "after_placeholder", .ask = 333667, .list = {333333, 1, 333667}, .got = 333667, .frame = 1},
+  {"exact_interval", "stepped_widest_step", .ask = 0x80000002, .range = {1, UINT32_MAX, 0x80000001}, .got = 0x80000002, .frame = 1},
+  {"exact_interval", "second_codec", .ask = 333667, .list = {333667}, .format = UVC_FRAME_FORMAT_H265, .got = 333667, .frame = 1},
+
+  {"exact_refusal", "zero", .ask = 0, .list = {333667}, .result = UVC_ERROR_INVALID_PARAM},
+  {"exact_refusal", "placeholder", .ask = 1, .list = {1, 333667}, .result = UVC_ERROR_INVALID_PARAM},
+  {"exact_refusal", "one_tick_off", .ask = 333667, .list = {333666, 333668}, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_refusal", "off_step", .ask = 333668, .range = {166833, 500501, 166834}, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_refusal", "below_min", .ask = 166832, .range = {166833, 500501, 1}, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_refusal", "above_max", .ask = 500502, .range = {166833, 500501, 1}, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_refusal", "swapped_bounds", .ask = 333667, .range = {500501, 166833, 1}, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_refusal", "zero_min", .ask = 333667, .range = {0, 500501, 1}, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_refusal", "no_step", .ask = 333667, .range = {166833, 500501, 0}, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_refusal", "other_size", .ask = 333667, .list = {333667}, .width = 1280, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_refusal", "other_height", .ask = 333667, .list = {333667}, .height = 720, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_refusal", "other_codec", .ask = 333667, .list = {333667}, .format = UVC_FRAME_FORMAT_MJPEG, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_refusal", "busy_interface", .ask = 333667, .list = {333667}, .claim = LIBUSB_ERROR_BUSY, .result = UVC_ERROR_BUSY},
+  {"exact_refusal", "unplugged", .ask = 333667, .list = {333667}, .claim = LIBUSB_ERROR_NO_DEVICE, .result = UVC_ERROR_NO_DEVICE},
+
+  {"exact_competing", "same", .ask = 333667, .list = {333667}, .twin = SAME, .got = 333667, .frame = 1},
+  {"exact_competing", "same_at_this_rate", .ask = 333667, .list = {333667}, .twin = OTHER_RATES, .twin_list = {166833, 333667}, .got = 333667, .frame = 1},
+  {"exact_competing", "only_second", .ask = 333667, .list = {333333}, .twin = MAX_BIT_RATE, .twin_list = {333667}, .got = 333667, .frame = 2},
+  {"exact_competing", "only_own_interface", .ask = 333667, .list = {333667}, .twin = INTERFACE, .twin_list = {333333}, .got = 333667, .frame = 1},
+  {"exact_competing", "own_interface_first", .ask = 333667, .list = {333667}, .twin = INTERFACE_LAST, .twin_list = {333333}, .got = 333667, .frame = 1},
+  {"exact_competing", "capabilities", .ask = 333667, .list = {333667}, .twin = CAPABILITIES, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_competing", "min_bit_rate", .ask = 333667, .list = {333667}, .twin = MIN_BIT_RATE, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_competing", "max_bit_rate", .ask = 333667, .list = {333667}, .twin = MAX_BIT_RATE, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_competing", "lower_max_bit_rate", .ask = 333667, .list = {333667}, .twin = LOWER_MAX_BIT_RATE, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_competing", "buffer", .ask = 333667, .list = {333667}, .twin = BUFFER, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_competing", "line", .ask = 333667, .list = {333667}, .twin = LINE, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_competing", "two_codecs", .ask = 333667, .list = {333667}, .format = UVC_FRAME_FORMAT_COMPRESSED, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_competing", "two_interfaces", .ask = 333667, .list = {333667}, .twin = INTERFACE, .result = UVC_ERROR_INVALID_MODE},
+
+  {"exact_readback", "changed_interval", .ask = 333667, .list = {333667}, .answer = OTHER_INTERVAL, .got = 400000, .frame = 1},
+  {"exact_readback", "zero_interval", .ask = 333667, .list = {333667}, .answer = ZERO_INTERVAL, .got = 0, .frame = 1},
+  {"exact_readback", "empty_answer", .ask = 333667, .list = {333667}, .answer = EMPTY, .got = 0, .frame = 1},
+  {"exact_readback", "changed_format", .ask = 333667, .list = {333667}, .answer = OTHER_FORMAT, .result = UVC_ERROR_INVALID_MODE, .got = 333667, .frame = 1},
+  {"exact_readback", "changed_frame", .ask = 333667, .list = {333667}, .answer = OTHER_FRAME, .result = UVC_ERROR_INVALID_MODE, .got = 333667, .frame = 1},
+  {"exact_readback", "larger_payload", .ask = 333667, .list = {333667}, .payload = 3073, .result = UVC_ERROR_INVALID_MODE, .got = 333667, .frame = 1},
+};
+
+static void offer(uvc_frame_desc_t *frame, const uint32_t list[4], const uint32_t range[3]) {
+  frame->intervals = list[0] ? (uint32_t *) list : NULL;
+  frame->dwMinFrameInterval = range[0];
+  frame->dwMaxFrameInterval = range[1];
+  frame->dwFrameIntervalStep = range[2];
+}
+
+static int check_exact(const struct exact_row *r) {
+  uvc_device_handle_t devh;
+  uvc_device_info_t info;
+  uvc_streaming_interface_t own, other;
+  uvc_format_desc_t formats[2], other_formats[2];
+  uvc_frame_desc_t frames[2], other_frames[2], twin;
+  uvc_stream_ctrl_t ctrl, before;
+  const uint32_t *twin_list = r->twin_list[0] ? r->twin_list : r->list;
+  uvc_error_t result;
+
+  make_graph(&devh, &info, &other, other_formats, other_frames);
+  make_graph(&devh, &info, &own, formats, frames);
+  devh.claimed = 0;
+  offer(&frames[0], r->list, r->range);
+  offer(&frames[1], r->list, r->range);
+  offer(&other_frames[0], twin_list, r->range);
+  twin = frames[0];
+  twin.bFrameIndex = 2;
+  offer(&twin, twin_list, r->range);
+  twin.bmCapabilities += r->twin == CAPABILITIES;
+  twin.dwMinBitRate += r->twin == MIN_BIT_RATE;
+  twin.dwMaxBitRate += r->twin == MAX_BIT_RATE;
+  twin.dwMaxVideoFrameBufferSize += r->twin == BUFFER;
+  twin.dwBytesPerLine += r->twin == LINE;
+  frames[0].dwMaxBitRate += r->twin == LOWER_MAX_BIT_RATE;
+  if (r->format == UVC_FRAME_FORMAT_H265) { /* listed second, also as format 4 */
+    formats[0].bFormatIndex = 5;
+    formats[1].bFormatIndex = 4;
+  }
+  other.bInterfaceNumber = 1;
+  info.stream_ifs = NULL;
+  if (r->twin == INTERFACE)
+    DL_APPEND(info.stream_ifs, &other);
+  DL_APPEND(info.stream_ifs, &own);
+  if (r->twin == INTERFACE_LAST)
+    DL_APPEND(info.stream_ifs, &other);
+  formats[0].frame_descs = NULL;
+  DL_APPEND(formats[0].frame_descs, &frames[0]);
+  if (r->twin != ALONE && r->twin < INTERFACE)
+    DL_APPEND(formats[0].frame_descs, &twin);
+
+  reset_mock(MOCK_SUCCESS);
+  answer = r->answer;
+  claim_result = r->claim;
+  max_payload = 3072;
+  cur_payload = r->payload ? r->payload : 3072;
+  memset(&ctrl, 0x5a, sizeof(ctrl));
+  memcpy(&before, &ctrl, sizeof(ctrl));
+  result = uvc_get_stream_ctrl_format_size_interval(&devh, &ctrl,
+      r->format ? r->format : UVC_FRAME_FORMAT_H264, r->width ? r->width : 1920,
+      r->height ? r->height : 1080, r->ask);
+  printf("%s: asked %u, sent %u, result %d, handed back %u\n", r->name, r->ask,
+         (unsigned) DW_TO_INT(last_interval), result, ctrl.dwFrameInterval);
+  CHECK(result == r->result && unexpected_call == 0);
+  if (!r->frame) {
+    /* Refused before the camera is asked. Only a busy interface is tried, and
+     * its driver is put back. */
+    CHECK(call_count == 0 && devh.claimed == 0);
+    CHECK(claims == (r->claim != 0) && detaches == claims && attaches == claims);
+    CHECK(claims || !memcmp(&ctrl, &before, sizeof(ctrl)));
+    return EXIT_SUCCESS;
+  }
+  CHECK(call_count == 3 && claims == 1 && attaches == 0 && devh.claimed == 1U << 2);
+  CHECK(last_hint == 1 && last_format == 4 && last_frame == r->frame);
+  CHECK((uint32_t) DW_TO_INT(last_interval) == r->ask);
+  CHECK(ctrl.bInterfaceNumber == 2 && ctrl.dwFrameInterval == r->got);
+  CHECK(result != UVC_SUCCESS || (ctrl.bFormatIndex == 4 && ctrl.bFrameIndex == r->frame));
+  CHECK(r->answer == EMPTY || ctrl.dwMaxPayloadTransferSize == cur_payload);
+  return EXIT_SUCCESS;
+}
+
+/* Runs a group, or one row by name. Returns the number of rows, or -1. */
+static int check_exact_rows(const char *name) {
+  int rows = 0, failed = 0;
+  size_t i;
+
+  for (i = 0; i < sizeof(exact_rows) / sizeof(exact_rows[0]); ++i) {
+    if (strcmp(name, exact_rows[i].group) && strcmp(name, exact_rows[i].name))
+      continue;
+    ++rows;
+    if (check_exact(&exact_rows[i]) != EXIT_SUCCESS) {
+      fprintf(stderr, "row %s failed\n", exact_rows[i].name);
+      failed = 1;
+    }
+  }
+  return failed ? -1 : rows;
+}
+
+/* Whole rates keep their meaning: truncated division, first match, the camera's
+ * answer, and the request itself when the camera sends no answer. */
+static int check_integer_rates(void) {
+  static const struct { int fps; uint32_t listed, stepped; } rates[] = {
+    {25, 400000, 400000}, {30, 333333, 333333}, {50, 200000, 200000},
+    {60, 166666, 166666}, {29, 333667, 344827}, {59, 166833, 169491}
+  };
+  static const uint32_t list[7] =
+    {400000, 333667, 333333, 200000, 166833, 166666, 0};
+  static const uint32_t range[3] = {166666, 400000, 1}, none[4] = {0};
+  uvc_device_handle_t devh;
+  uvc_device_info_t info;
+  uvc_streaming_interface_t stream_if;
+  uvc_format_desc_t formats[2];
+  uvc_frame_desc_t frames[2];
+  size_t i;
+  int stepped;
+
+  make_graph(&devh, &info, &stream_if, formats, frames);
+  for (stepped = 0; stepped < 2; ++stepped) {
+    offer(&frames[0], stepped ? none : list, range);
+    for (i = 0; i < sizeof(rates) / sizeof(rates[0]); ++i) {
+      uint32_t want = stepped ? rates[i].stepped : rates[i].listed;
+      uvc_stream_ctrl_t ctrl = {0};
+      enum answer a;
+
+      for (a = ECHO; a <= EMPTY; a = a == ECHO ? OTHER_INTERVAL : a + 1) {
+        reset_mock(MOCK_SUCCESS);
+        answer = a;
+        CHECK(uvc_get_stream_ctrl_format_size(&devh, &ctrl, UVC_FRAME_FORMAT_H264,
+                                              1920, 1080, rates[i].fps) == UVC_SUCCESS);
+        CHECK(call_count == 3 && unexpected_call == 0 && last_hint == 1);
+        CHECK((uint32_t) DW_TO_INT(last_interval) == want);
+        CHECK(ctrl.dwFrameInterval == (a == OTHER_INTERVAL ? 400000 :
+                                       a == ZERO_INTERVAL ? 0 : want));
+      }
+      printf("%s fps=%d interval=%u\n", stepped ? "stepped" : "listed", rates[i].fps, want);
+    }
+  }
+  return EXIT_SUCCESS;
+}
+
+/* Whole rates that a range cannot answer by dividing: rate 0, and a step of 0.
+ * Requests that never needed the step, and rate 0 in a list, keep their answer.
+ * Such a frame is passed over, so a second one of the same size can still serve. */
+static const struct refusal_row {
+  const char *name;
+  int fps;
+  uint32_t list[4], range[3];
+  uint32_t next[4]; /* what frame 2 lists, if there is one */
+  uvc_error_t result;
+  uint32_t sent; /* the interval requested, 0 if none */
+} refusals[] = {
+  {"rate_no_step", 30, .range = {166666, 400000, 0}, .result = UVC_ERROR_INVALID_PARAM},
+  {"rate_no_step_max", 25, .range = {166666, 400000, 0}, .result = UVC_ERROR_INVALID_PARAM},
+  {"rate_no_step_min", 60, .range = {166666, 400000, 0}, .sent = 166666},
+  {"rate_no_step_below", 120, .range = {166666, 400000, 0}, .result = UVC_ERROR_INVALID_MODE},
+  {"rate_no_step_above", 24, .range = {166666, 400000, 0}, .result = UVC_ERROR_INVALID_MODE},
+  {"rate_single", 30, .range = {333333, 333333, 0}, .sent = 333333},
+  {"rate_single_other", 25, .range = {333333, 333333, 0}, .result = UVC_ERROR_INVALID_MODE},
+  {"rate_zero_stepped", 0, .range = {166666, 400000, 1}, .result = UVC_ERROR_INVALID_PARAM},
+  {"rate_zero_single", 0, .range = {333333, 333333, 0}, .result = UVC_ERROR_INVALID_PARAM},
+  {"rate_zero_listed", 0, .list = {400000, 333333}, .sent = 400000},
+  {"rate_no_step_then_listed", 30, .range = {166666, 400000, 0}, .next = {333333}, .sent = 333333},
+  {"rate_no_step_then_other", 30, .range = {166666, 400000, 0}, .next = {400000}, .result = UVC_ERROR_INVALID_PARAM},
+  {"rate_zero_then_listed", 0, .range = {166666, 400000, 1}, .next = {400000}, .sent = 400000},
+};
+
+static int check_refusal(const struct refusal_row *r) {
+  uvc_device_handle_t devh;
+  uvc_device_info_t info;
+  uvc_streaming_interface_t stream_if;
+  uvc_format_desc_t formats[2];
+  uvc_frame_desc_t frames[2];
+  uvc_frame_desc_t second;
+  uvc_stream_ctrl_t ctrl, before;
+  uvc_error_t result;
+
+  make_graph(&devh, &info, &stream_if, formats, frames);
+  devh.claimed = 0;
+  offer(&frames[0], r->list, r->range);
+  second = frames[0];
+  second.bFrameIndex = 2;
+  offer(&second, r->next, r->range);
+  formats[0].frame_descs = NULL;
+  DL_APPEND(formats[0].frame_descs, &frames[0]);
+  if (r->next[0])
+    DL_APPEND(formats[0].frame_descs, &second);
+  reset_mock(MOCK_SUCCESS);
+  memset(&ctrl, 0x5a, sizeof(ctrl));
+  memcpy(&before, &ctrl, sizeof(ctrl));
+  result = uvc_get_stream_ctrl_format_size(&devh, &ctrl, UVC_FRAME_FORMAT_H264,
+                                           1920, 1080, r->fps);
+  printf("%s: fps=%d result=%d sent=%u transfers=%d\n", r->name, r->fps, result,
+         (unsigned) DW_TO_INT(last_interval), call_count);
+  CHECK(result == r->result && unexpected_call == 0);
+  CHECK((uint32_t) DW_TO_INT(last_interval) == r->sent);
+  CHECK(last_frame == (!r->sent ? 0 : r->next[0] ? 2 : 1));
+  /* Only frame 2 is ever claimed or asked when frame 1 is passed over. */
+  if (result == UVC_ERROR_INVALID_PARAM && !r->next[0]) {
+    CHECK(!call_count && !detaches && !claims && !devh.claimed);
+    CHECK(!memcmp(&ctrl, &before, sizeof(ctrl)));
+  } else {
+    CHECK(call_count == (r->sent ? 3 : 1) && claims == 1 && devh.claimed == 1U << 2);
+  }
+  return EXIT_SUCCESS;
+}
+
+/* Runs the group, or one row by name. Returns the number of rows, or -1. */
+static int check_refusal_rows(const char *name) {
+  int rows = 0;
+  size_t i;
+
+  for (i = 0; i < sizeof(refusals) / sizeof(refusals[0]); ++i) {
+    if (strcmp(name, "integer_refusal") && strcmp(name, refusals[i].name))
+      continue;
+    ++rows;
+    if (check_refusal(&refusals[i]) != EXIT_SUCCESS)
+      return -1;
+  }
+  return rows;
+}
+
 int main(int argc, char **argv) {
+  int rows;
+
   CHECK(argc == 3 && strcmp(argv[1], "--case") == 0);
   if (strcmp(argv[2], "h264") == 0)
     return check_selection(UVC_FRAME_FORMAT_H264, 4);
   if (strcmp(argv[2], "h265") == 0)
     return check_selection(UVC_FRAME_FORMAT_H265, 5);
+  if (strcmp(argv[2], "interface_fallback") == 0)
+    return check_interface_fallback();
   if (strcmp(argv[2], "near_match") == 0)
     return check_near_match();
   if (strcmp(argv[2], "probe_set_error") == 0)
     return check_probe_error(MOCK_SET_ERROR, LIBUSB_ERROR_PIPE);
   if (strcmp(argv[2], "probe_get_error") == 0)
     return check_probe_error(MOCK_GET_ERROR, LIBUSB_ERROR_TIMEOUT);
+  if (strcmp(argv[2], "integer_rates") == 0)
+    return check_integer_rates();
+  if ((rows = check_exact_rows(argv[2])) != 0 || (rows = check_refusal_rows(argv[2])) != 0)
+    return rows > 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   fprintf(stderr, "unknown case: %s\n", argv[2]);
   return EXIT_FAILURE;
 }

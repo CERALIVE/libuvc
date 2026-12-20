@@ -184,6 +184,7 @@ if(BUILD_TESTING)
   add_executable(uvc_descriptor_assertions tests/descriptor_assertions.c)
   add_executable(uvc_negotiation_assertions tests/negotiation_assertions.c)
   add_executable(uvc_transfer_assertions tests/transfer_assertions.c)
+  add_executable(uvc_frame_assertions tests/frame_assertions.c)
   add_executable(uvc_teardown_assertions tests/teardown_assertions.c)
   add_executable(uvc_status_race_assertions tests/status_race_assertions.c)
 
@@ -191,6 +192,7 @@ if(BUILD_TESTING)
     uvc_descriptor_assertions
     uvc_negotiation_assertions
     uvc_transfer_assertions
+    uvc_frame_assertions
     uvc_teardown_assertions
     uvc_status_race_assertions)
 
@@ -213,9 +215,19 @@ if(BUILD_TESTING)
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_get_device_descriptor")
 
   set_property(TARGET uvc_negotiation_assertions APPEND_STRING
-    PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_control_transfer -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/02-link.map")
+    PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_control_transfer -Wl,--wrap=libusb_detach_kernel_driver -Wl,--wrap=libusb_claim_interface -Wl,--wrap=libusb_attach_kernel_driver -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/02-link.map")
   set_property(TARGET uvc_transfer_assertions APPEND_STRING
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_submit_transfer -Wl,--wrap=libusb_free_transfer -Wl,--wrap=free")
+  foreach(seam fprintf malloc calloc realloc free pthread_create pthread_join pthread_cond_wait
+      pthread_cond_timedwait pthread_cond_broadcast pthread_mutex_lock pthread_mutex_unlock
+      clock_gettime libusb_cancel_transfer
+      pthread_mutex_init pthread_cond_init libusb_control_transfer
+      libusb_alloc_transfer libusb_free_transfer libusb_submit_transfer
+      libusb_detach_kernel_driver libusb_claim_interface
+      libusb_release_interface libusb_attach_kernel_driver libusb_set_interface_alt_setting)
+    set_property(TARGET uvc_frame_assertions APPEND_STRING
+      PROPERTY LINK_FLAGS " -Wl,--wrap=${seam}")
+  endforeach()
   set_property(TARGET uvc_teardown_assertions APPEND_STRING
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_submit_transfer -Wl,--wrap=libusb_cancel_transfer -Wl,--wrap=libusb_release_interface -Wl,--wrap=libusb_attach_kernel_driver -Wl,--wrap=libusb_set_interface_alt_setting -Wl,--wrap=libusb_close -Wl,--wrap=libusb_unref_device -Wl,--wrap=nanosleep")
   # nanosleep is deliberately NOT wrapped here: the race case needs uvc_close()'s
@@ -242,13 +254,27 @@ if(BUILD_TESTING)
     libuvc.descriptor.scanner_vs_zero
     libuvc.descriptor.scanner_vc_zero
     PROPERTIES TIMEOUT 2)
-  foreach(case_name h264 h265 near_match probe_set_error probe_get_error)
+  foreach(case_name h264 h265 near_match probe_set_error probe_get_error
+      interface_fallback exact_interval exact_refusal exact_competing exact_readback
+      integer_rates integer_refusal)
     add_test(NAME libuvc.negotiation.${case_name}
       COMMAND uvc_negotiation_assertions --case ${case_name})
   endforeach()
   foreach(case_name terminal_statuses retry_success retry_failure)
     add_test(NAME libuvc.transfer.${case_name}
       COMMAND uvc_transfer_assertions --case ${case_name})
+  endforeach()
+  foreach(case_name raw compressed metadata image wait_image meta_failure callback
+      open_buffers sync transfer buffer thread submission bounds
+      boundaries wire_bounds error_eof error_fid iso_damage iso_orders bulk_orders damage_callback
+      delayed_callback damage_poll damage_delayed damage_stop retry_regressions
+      bulk_timeouts iso_timeouts restart late_completion bulk_rest spec_bulk spec_iso
+      bulk_sync header_fields stream_lost restart_inside header_warning live_bulk live_iso
+      live_model cost_bulk cost_iso stream_interface endpoint_budget
+      interface_lookup claim_numbers)
+    add_test(NAME libuvc.frame.${case_name}
+      COMMAND uvc_frame_assertions --case ${case_name})
+    set_tests_properties(libuvc.frame.${case_name} PROPERTIES TIMEOUT 5)
   endforeach()
   foreach(case_name
       status_xfer_stops_before_control_release

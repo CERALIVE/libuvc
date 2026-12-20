@@ -39,6 +39,7 @@
 #include "libuvc/libuvc.h"
 #include "libuvc/libuvc_internal.h"
 #include "errno.h"
+#include <limits.h>
 
 #ifdef _MSC_VER
 
@@ -71,10 +72,14 @@ uvc_frame_desc_t *uvc_find_frame_desc_stream(uvc_stream_handle_t *strmh,
 uvc_frame_desc_t *uvc_find_frame_desc(uvc_device_handle_t *devh,
     uint16_t format_id, uint16_t frame_id);
 void *_uvc_user_caller(void *arg);
-void _uvc_populate_frame(uvc_stream_handle_t *strmh);
+uvc_error_t _uvc_populate_frame(uvc_stream_handle_t *strmh);
 
 static uvc_streaming_interface_t *_uvc_get_stream_if(uvc_device_handle_t *devh, int interface_idx);
 static uvc_stream_handle_t *_uvc_get_stream_by_interface(uvc_device_handle_t *devh, int interface_idx);
+static uvc_frame_desc_t *_uvc_find_frame_desc_stream_if(uvc_streaming_interface_t *stream_if,
+    uint16_t format_id, uint16_t frame_id);
+static uvc_error_t _uvc_probe_exchange(uvc_device_handle_t *devh, uvc_stream_ctrl_t *ctrl,
+    uint32_t unanswered);
 
 struct format_table_entry {
   enum uvc_frame_format format;
@@ -274,23 +279,16 @@ uvc_error_t uvc_query_stream_ctrl(
     ctrl->dwClockFrequency = devh->info->ctrl_if.dwClockFrequency;
     UVC_DEBUG("ctrl->dwClockFrequency = %d", ctrl->dwClockFrequency);
 
-    /* fix up block for cameras that fail to set dwMax* */
-    if (ctrl->dwMaxVideoFrameSize == 0) {
-      uvc_frame_desc_t *frame = uvc_find_frame_desc(devh, ctrl->bFormatIndex, ctrl->bFrameIndex);
+    /* Fix up the block for cameras that fail to set dwMax* (payload: issue #276).
+     * Another interface may use the same indices for a different frame. */
+    uvc_streaming_interface_t *stream_if = _uvc_get_stream_if(devh, ctrl->bInterfaceNumber);
+    uvc_frame_desc_t *frame = stream_if ? _uvc_find_frame_desc_stream_if(stream_if,
+        ctrl->bFormatIndex, ctrl->bFrameIndex) : NULL;
 
-      if (frame) {
-        ctrl->dwMaxVideoFrameSize = frame->dwMaxVideoFrameBufferSize;
-      }
-    }
-
-    /* fall back to the descriptor value when GET_MAX yields a zero payload (issue #276) */
-    if (ctrl->dwMaxPayloadTransferSize == 0) {
-      uvc_frame_desc_t *frame = uvc_find_frame_desc(devh, ctrl->bFormatIndex, ctrl->bFrameIndex);
-
-      if (frame) {
-        ctrl->dwMaxPayloadTransferSize = frame->dwMaxBitRate;
-      }
-    }
+    if (frame && ctrl->dwMaxVideoFrameSize == 0)
+      ctrl->dwMaxVideoFrameSize = frame->dwMaxVideoFrameBufferSize;
+    if (frame && ctrl->dwMaxPayloadTransferSize == 0)
+      ctrl->dwMaxPayloadTransferSize = frame->dwMaxBitRate;
   }
 
   return UVC_SUCCESS;
@@ -393,10 +391,21 @@ uvc_error_t uvc_trigger_still(
   return UVC_SUCCESS;
 }
 
+/* A timed-out stop can leave slots owned by the USB event thread. */
+static int stream_has_transfers(uvc_stream_handle_t *strmh) {
+  int i;
+  pthread_mutex_lock(&strmh->cb_mutex);
+  for (i = 0; i < LIBUVC_NUM_TRANSFER_BUFS; ++i)
+    if (strmh->transfers[i])
+      break;
+  pthread_mutex_unlock(&strmh->cb_mutex);
+  return i != LIBUVC_NUM_TRANSFER_BUFS;
+}
+
 /** @brief Reconfigure stream with a new stream format.
  * @ingroup streaming
  *
- * This may be executed whether or not the stream is running.
+ * Only a stopped, drained stream may change its buffer bounds.
  *
  * @param[in] strmh Stream handle
  * @param[in] ctrl Control block, processed using {uvc_probe_stream_ctrl} or
@@ -408,14 +417,38 @@ uvc_error_t uvc_stream_ctrl(uvc_stream_handle_t *strmh, uvc_stream_ctrl_t *ctrl)
   if (strmh->stream_if->bInterfaceNumber != ctrl->bInterfaceNumber)
     return UVC_ERROR_INVALID_PARAM;
 
-  /* @todo Allow the stream to be modified without restarting the stream */
-  if (strmh->running)
+  if (strmh->running || stream_has_transfers(strmh))
     return UVC_ERROR_BUSY;
 
+  size_t size = ctrl->dwMaxVideoFrameSize;
+  uint8_t *out = NULL, *hold = NULL;
+  if (!size)
+    return UVC_ERROR_INVALID_MODE;
+  if (size != strmh->cur_ctrl.dwMaxVideoFrameSize) {
+    out = malloc(size);
+    hold = malloc(size);
+    if (!out || !hold) {
+      free(out);
+      free(hold);
+      return UVC_ERROR_NO_MEM;
+    }
+  }
   ret = uvc_query_stream_ctrl(strmh->devh, ctrl, 0, UVC_SET_CUR);
-  if (ret != UVC_SUCCESS)
+  if (ret != UVC_SUCCESS) {
+    free(out);
+    free(hold);
     return ret;
+  }
 
+  if (out) {
+    free(strmh->outbuf);
+    free(strmh->holdbuf);
+    strmh->outbuf = out;
+    strmh->holdbuf = hold;
+    strmh->got_bytes = strmh->hold_bytes = 0;
+    strmh->meta_got_bytes = strmh->meta_hold_bytes = 0;
+    strmh->hold_seq = 0;
+  }
   strmh->cur_ctrl = *ctrl;
   return UVC_SUCCESS;
 }
@@ -478,7 +511,11 @@ uvc_frame_desc_t *uvc_find_frame_desc(uvc_device_handle_t *devh,
  * @param[in] format_class Type of streaming format
  * @param[in] width Desired frame width
  * @param[in] height Desired frame height
- * @param[in] fps Frame rate, frames per second
+ * @param[in] fps Frame rate, frames per second. 0 takes the first listed rate.
+ * @return UVC_ERROR_INVALID_PARAM if no frame serves the rate and one was passed
+ *   over: it has an interval range, and the rate is 0, or the range has a step of
+ *   0 and the rate is inside it but not its minimum interval. Nothing is claimed
+ *   or sent for a frame that is passed over.
  */
 uvc_error_t uvc_get_stream_ctrl_format_size(
     uvc_device_handle_t *devh,
@@ -487,6 +524,7 @@ uvc_error_t uvc_get_stream_ctrl_format_size(
     int width, int height,
     int fps) {
   uvc_streaming_interface_t *stream_if;
+  int passed_over = 0;
 
   /* find a matching frame descriptor and interval */
   DL_FOREACH(devh->info->stream_ifs, stream_if) {
@@ -503,6 +541,20 @@ uvc_error_t uvc_get_stream_ctrl_format_size(
           continue;
 
         uint32_t *interval;
+        uint32_t interval_100ns = 0;
+
+        if (!frame->intervals) {
+          if (fps != 0)
+            interval_100ns = 10000000 / fps;
+          /* A range has no first rate and, without a step, offers nothing above
+           * its minimum. Another frame of this size may still serve the rate. */
+          if (fps == 0 || (!frame->dwFrameIntervalStep
+                           && interval_100ns > frame->dwMinFrameInterval
+                           && interval_100ns <= frame->dwMaxFrameInterval)) {
+            passed_over = 1;
+            continue;
+          }
+        }
 
         ctrl->bInterfaceNumber = stream_if->bInterfaceNumber;
         UVC_DEBUG("claiming streaming interface %d", stream_if->bInterfaceNumber );
@@ -524,7 +576,6 @@ uvc_error_t uvc_get_stream_ctrl_format_size(
             }
           }
         } else {
-          uint32_t interval_100ns = 10000000 / fps;
           uint32_t interval_offset = interval_100ns - frame->dwMinFrameInterval;
 
           if (interval_100ns >= frame->dwMinFrameInterval
@@ -544,10 +595,122 @@ uvc_error_t uvc_get_stream_ctrl_format_size(
     }
   }
 
-  return UVC_ERROR_INVALID_MODE;
+  return passed_over ? UVC_ERROR_INVALID_PARAM : UVC_ERROR_INVALID_MODE;
 
 found:
   return uvc_probe_stream_ctrl(devh, ctrl);
+}
+
+/** @internal
+ * Whether a frame descriptor offers exactly this interval. A range offers its
+ * minimum and every whole step above it, up to its maximum.
+ */
+static int _uvc_frame_offers_interval(const uvc_frame_desc_t *frame,
+    uint32_t interval_100ns) {
+  const uint32_t *interval;
+  uint64_t offset;
+
+  if (frame->intervals) {
+    for (interval = frame->intervals; *interval; ++interval)
+      if (*interval == interval_100ns)
+        return 1;
+    return 0;
+  }
+
+  if (!frame->dwMinFrameInterval || interval_100ns < frame->dwMinFrameInterval
+      || interval_100ns > frame->dwMaxFrameInterval)
+    return 0;
+  offset = (uint64_t) interval_100ns - frame->dwMinFrameInterval;
+  return !offset || (frame->dwFrameIntervalStep
+                     && offset % frame->dwFrameIntervalStep == 0);
+}
+
+/** @internal
+ * Whether two frames with the same size and interval name the same stream.
+ * Their indices and the other intervals they offer do not matter.
+ */
+static int _uvc_same_stream(const uvc_frame_desc_t *a, const uvc_frame_desc_t *b) {
+  return a->parent == b->parent
+      && a->bmCapabilities == b->bmCapabilities
+      && a->dwMinBitRate == b->dwMinBitRate
+      && a->dwMaxBitRate == b->dwMaxBitRate
+      && a->dwMaxVideoFrameBufferSize == b->dwMaxVideoFrameBufferSize
+      && a->dwBytesPerLine == b->dwBytesPerLine;
+}
+
+/** Get a negotiated streaming control block for one exact frame interval.
+ * @ingroup streaming
+ *
+ * CeraLive addition. {uvc_get_stream_ctrl_format_size} takes whole frames per
+ * second, which cannot name 29.97 (333667) or 59.94 (166833).
+ *
+ * The interval must be one the descriptors offer, and only one stream may offer
+ * it at this format and size. Otherwise nothing is claimed or sent, and @p ctrl
+ * is unchanged.
+ *
+ * UVC_SUCCESS does not mean that the camera accepted the interval.
+ * ctrl->dwFrameInterval is the camera's answer: it can differ from the request,
+ * and 0 means that the camera gave none. The caller decides what to accept.
+ *
+ * @param[in] devh Device handle
+ * @param[in,out] ctrl Control block
+ * @param[in] cf Type of streaming format
+ * @param[in] width Desired frame width
+ * @param[in] height Desired frame height
+ * @param[in] interval_100ns Desired frame interval, in the descriptors' 100 ns units
+ * @return UVC_ERROR_INVALID_PARAM for an interval of 0 or 1.
+ *   UVC_ERROR_INVALID_MODE if no stream or more than one offers the interval, or
+ *   if the camera answers with another format or frame or a larger payload.
+ *   Otherwise the result of the interface claim or of the probe transfers.
+ */
+uvc_error_t uvc_get_stream_ctrl_format_size_interval(
+    uvc_device_handle_t *devh,
+    uvc_stream_ctrl_t *ctrl,
+    enum uvc_frame_format cf,
+    int width, int height,
+    uint32_t interval_100ns) {
+  uvc_streaming_interface_t *stream_if;
+  uvc_format_desc_t *format;
+  uvc_frame_desc_t *frame, *found = NULL;
+  uvc_error_t result;
+
+  /* The parser stores 1 for a listed interval that the camera left at 0. */
+  if (interval_100ns <= 1)
+    return UVC_ERROR_INVALID_PARAM;
+
+  DL_FOREACH(devh->info->stream_ifs, stream_if) {
+    DL_FOREACH(stream_if->format_descs, format) {
+      if (!_uvc_frame_format_matches_guid(cf, format->guidFormat))
+        continue;
+
+      DL_FOREACH(format->frame_descs, frame) {
+        if (frame->wWidth != width || frame->wHeight != height
+            || !_uvc_frame_offers_interval(frame, interval_100ns))
+          continue;
+        if (!found)
+          found = frame;
+        else if (!_uvc_same_stream(found, frame))
+          return UVC_ERROR_INVALID_MODE;
+      }
+    }
+  }
+  if (!found)
+    return UVC_ERROR_INVALID_MODE;
+
+  ctrl->bInterfaceNumber = found->parent->parent->bInterfaceNumber;
+  result = uvc_claim_if(devh, ctrl->bInterfaceNumber);
+  if (result != UVC_SUCCESS)
+    return result;
+
+  /* Optional, as for whole rates: it sets the largest payload to accept. */
+  uvc_query_stream_ctrl(devh, ctrl, 1, UVC_GET_MAX);
+
+  ctrl->bmHint = (1 << 0); /* don't negotiate interval */
+  ctrl->bFormatIndex = found->parent->bFormatIndex;
+  ctrl->bFrameIndex = found->bFrameIndex;
+  ctrl->dwFrameInterval = interval_100ns;
+
+  return _uvc_probe_exchange(devh, ctrl, 0);
 }
 
 /** Get a negotiated still control block for some common parameters.
@@ -620,10 +783,13 @@ static int _uvc_stream_params_negotiated(
  *
  * @param[in] devh UVC device
  * @param[in,out] ctrl Control block
+ * @param[in] unanswered Interval to hand back if the camera's answer is empty,
+ *             which leaves the control block as it was
  */
-uvc_error_t uvc_probe_stream_ctrl(
+static uvc_error_t _uvc_probe_exchange(
     uvc_device_handle_t *devh,
-    uvc_stream_ctrl_t *ctrl) {
+    uvc_stream_ctrl_t *ctrl,
+    uint32_t unanswered) {
   uvc_stream_ctrl_t required_ctrl = *ctrl;
   uvc_error_t result;
 
@@ -631,6 +797,7 @@ uvc_error_t uvc_probe_stream_ctrl(
   if (result != UVC_SUCCESS)
     return result;
 
+  ctrl->dwFrameInterval = unanswered;
   result = uvc_query_stream_ctrl(devh, ctrl, 1, UVC_GET_CUR);
   if (result != UVC_SUCCESS)
     return result;
@@ -641,6 +808,18 @@ uvc_error_t uvc_probe_stream_ctrl(
   }
 
   return UVC_SUCCESS;
+}
+
+/** @internal
+ * Negotiate streaming parameters with the device
+ *
+ * @param[in] devh UVC device
+ * @param[in,out] ctrl Control block
+ */
+uvc_error_t uvc_probe_stream_ctrl(
+    uvc_device_handle_t *devh,
+    uvc_stream_ctrl_t *ctrl) {
+  return _uvc_probe_exchange(devh, ctrl, ctrl->dwFrameInterval);
 }
 
 /** @internal
@@ -672,13 +851,31 @@ uvc_error_t uvc_probe_still_ctrl(
   return res;
 }
 
-/** @internal
- * @brief Swap the working buffer with the presented buffer and notify consumers
- */
+static void reset_assembly(uvc_stream_handle_t *strmh) {
+  strmh->got_bytes = 0;
+  strmh->meta_got_bytes = 0;
+  strmh->last_scr = 0;
+  strmh->pts = 0;
+  strmh->frame_had_errors = 0;
+  strmh->fid_valid = 0;
+  strmh->image_seen = 0;
+}
+
+/* A damaged attempt consumes a sequence number, not the last good hold.
+ * Pollers and spurious wakeups can see a swap even without a broadcast.
+ * Both outcomes take cb_mutex, which orders the caller's running check
+ * after a stop that holds it. */
 void _uvc_swap_buffers(uvc_stream_handle_t *strmh) {
   uint8_t *tmp_buf;
 
   pthread_mutex_lock(&strmh->cb_mutex);
+
+  if (strmh->frame_had_errors) {
+    pthread_mutex_unlock(&strmh->cb_mutex);
+    strmh->seq++;
+    reset_assembly(strmh);
+    return;
+  }
 
   (void)clock_gettime(CLOCK_MONOTONIC, &strmh->capture_time_finished);
 
@@ -697,39 +894,161 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh) {
   strmh->meta_outbuf = tmp_buf;
   strmh->meta_hold_bytes = strmh->meta_got_bytes;
 
-  /* suppress the whole frame if any of its payloads/packets reported an error */
-  if (!strmh->frame_had_errors)
-    pthread_cond_broadcast(&strmh->cb_cond);
-  strmh->frame_had_errors = 0;
+  strmh->silent_bytes = strmh->lost = 0; /* Only a published picture ends a loss. */
+  pthread_cond_broadcast(&strmh->cb_cond);
   pthread_mutex_unlock(&strmh->cb_mutex);
 
   strmh->seq++;
-  strmh->got_bytes = 0;
-  strmh->meta_got_bytes = 0;
-  strmh->last_scr = 0;
-  strmh->pts = 0;
+  reset_assembly(strmh);
 }
 
+/* Bytes are being dropped: the next payload start is unknown, or a picture
+ * failed and may never end, or losses keep coming. Report the stream lost,
+ * once, when too many that may hold image data came since the last published
+ * picture. Good payloads count too, but alone they never report. A loss can cost several pictures, and UVC lets any of them end
+ * in a full payload, which shows no start, so allow for eight of the maximum
+ * size. Allow for the longest header too, 255 bytes, but at most half a
+ * payload: the headers seen so far don't bound the next ones. That is a
+ * budget, not proof: the stream may still recover. Pollers read both fields
+ * under cb_mutex. lost lasts until a picture is published, and loss_unpolled
+ * until a poll has returned it, so a loss that ends first is not missed. */
+static void count_silence(uvc_stream_handle_t *strmh, size_t bytes) {
+  uint64_t payload = strmh->cur_ctrl.dwMaxPayloadTransferSize;
+  uint64_t header = payload < 510 ? payload / 2 : 255, image;
+
+  if (header < 12)
+    header = 12; /* with PTS and SCR */
+  image = payload > header ? payload - header : 1;
+  strmh->silent_bytes += bytes;
+  if (strmh->lost || strmh->silent_bytes <
+      8 * payload * (1 + (strmh->cur_ctrl.dwMaxVideoFrameSize - 1) / image))
+    return;
+  fprintf(stderr, "libuvc: stream lost: %llu bytes without a whole picture; "
+          "close and reopen the stream\n", (unsigned long long)strmh->silent_bytes);
+  pthread_mutex_lock(&strmh->cb_mutex);
+  strmh->lost = strmh->loss_unpolled = 1;
+  pthread_cond_broadcast(&strmh->cb_cond);
+  pthread_mutex_unlock(&strmh->cb_mutex);
+}
+
+static void finish_assembly(uvc_stream_handle_t *strmh) {
+  if (strmh->got_bytes || strmh->frame_had_errors)
+    _uvc_swap_buffers(strmh);
+  else
+    reset_assembly(strmh); /* Don't carry an empty header's metadata forward. */
+}
+
+/* The picture gets its first image data, or its first payload that may have
+ * held some. A loss charged to the next picture is paid here, so an empty
+ * EOF never pays it. */
+static void open_picture(uvc_stream_handle_t *strmh) {
+  if (strmh->image_seen)
+    return;
+  strmh->image_seen = 1;
+  strmh->frame_had_errors |= strmh->fail_next;
+  strmh->fail_next = 0;
+}
+
+/* The first payload after a start goes on with the picture the last stop
+ * interrupted, if any: its start is gone, so it fails. Its size shows no end
+ * either: the camera may go on with it or begin again. */
+static void resume_picture(uvc_stream_handle_t *strmh, int same_fid) {
+  if (strmh->restarted && strmh->mid_picture && same_fid)
+    strmh->frame_had_errors = strmh->fid_valid = 1;
+  strmh->restarted = 0;
+}
+
+/* A readable header arrived. A changed FID closes an attempt that has image
+ * data or a failed payload. Header-only packets and unnamed losses don't
+ * open one: at a changed FID their timing and metadata are dropped, but such
+ * a loss stays pending for the next picture with content. An unnamed loss
+ * since the last readable header may also have been the first payload of
+ * the picture this FID starts, so it fails that picture too. */
+static void enter_fid(uvc_stream_handle_t *strmh, uint8_t header_info) {
+  resume_picture(strmh, strmh->fid == (header_info & UVC_STREAM_FID));
+  if (strmh->fid != (header_info & UVC_STREAM_FID)) {
+    uint8_t pending = strmh->loss_unplaced;
+
+    if (strmh->fid_valid || strmh->got_bytes) {
+      finish_assembly(strmh);
+    } else {
+      pending |= strmh->frame_had_errors;
+      reset_assembly(strmh);
+    }
+    strmh->frame_had_errors = pending;
+  }
+  strmh->fid = header_info & UVC_STREAM_FID;
+  strmh->loss_unplaced = 0;
+  strmh->mid_picture = !(header_info & UVC_STREAM_EOF);
+}
+
+/* A loss no header names: it fails the picture in progress, or the next one
+ * when none is open, and the next one again if a FID change follows. */
+static void lose_unnamed(uvc_stream_handle_t *strmh) {
+  strmh->frame_had_errors = 1;
+  strmh->loss_unplaced = 1;
+}
+
+/* The payload with these header flags failed: close the picture before it
+ * at a changed FID, then fail the picture it names. An EOF ends that one.
+ * has_image is 0 only if the payload is known to hold no image data. */
+static void fail_payload(uvc_stream_handle_t *strmh, uint8_t header_info, int has_image) {
+  enter_fid(strmh, header_info);
+  if (has_image)
+    open_picture(strmh);
+  strmh->frame_had_errors = 1;
+  strmh->fid_valid = 1;
+  if (header_info & UVC_STREAM_EOF)
+    finish_assembly(strmh);
+}
+
+/* Bytes of the optional PTS (4) and SCR (6, with the SOF counter) fields
+ * the flags declare after the two required header bytes. */
+static size_t header_fields(uint8_t header_info) {
+  return (header_info & UVC_STREAM_PTS ? 4 : 0) + (header_info & UVC_STREAM_SCR ? 6 : 0);
+}
+
+/* How the transport delivered one unit: a bulk payload or an isochronous
+ * packet. */
+enum unit_arrival {
+  UNIT_COMPLETE, /* received whole */
+  UNIT_CUT,      /* cut short: at most its header flags can be read */
+  UNIT_FAILED    /* failed, untrusted or never reported */
+};
+
 /** @internal
- * @brief Process a payload transfer
- * 
- * Processes stream, places frames into buffer, signals listeners
- * (such as user callback thread and any polling thread) on new frame
+ * @brief Receive one unit: a bulk payload or one isochronous packet
  *
- * @param payload Contents of the payload transfer, either a packet (isochronous) or a full
- * transfer (bulk mode)
- * @param payload_len Length of the payload transfer
+ * A picture is published only if every unit that belongs to it arrives
+ * complete and valid. Any other unit is a loss and keeps none of its bytes.
+ * The loss fails the picture its header flags name, after any FID change
+ * they show, if those flags arrived. Otherwise it fails the picture in
+ * progress or, when none is open, the next one with content or the next
+ * EOF; it also fails the picture a FID change starts before any header
+ * shows the open one continued. A loss never touches the held frame.
+ *
+ * @param payload Contents of the unit
+ * @param payload_len Number of bytes that arrived
+ * @param arrival How the transport delivered it
  */
-void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t payload_len) {
+static void receive_unit(uvc_stream_handle_t *strmh, uint8_t *payload,
+                         size_t payload_len, enum unit_arrival arrival) {
   size_t header_len;
   uint8_t header_info;
   size_t data_len;
+  int raw = 0;
 
   /* magic numbers for identifying header packets from some iSight cameras */
   static uint8_t isight_tag[] = {
     0x11, 0x22, 0x33, 0x44,
     0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xfa, 0xce
   };
+
+  if (arrival == UNIT_FAILED) {
+    lose_unnamed(strmh);
+    count_silence(strmh, payload_len);
+    return;
+  }
 
   /* ignore empty payload transfers */
   if (payload_len == 0)
@@ -747,21 +1066,40 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
       (payload_len < 14 || memcmp(isight_tag, payload + 2, sizeof(isight_tag))) &&
       (payload_len < 15 || memcmp(isight_tag, payload + 3, sizeof(isight_tag)))) {
     /* The payload transfer doesn't have any iSight magic, so it's all image data */
+    raw = 1;
     header_len = 0;
-    data_len = payload_len;
   } else {
     header_len = payload[0];
-
-    if (header_len > payload_len) {
-      UVC_DEBUG("bogus packet: actual_len=%zd, header_len=%zd\n", payload_len, header_len);
-      return;
-    }
-
-    if (strmh->devh->is_isight)
-      data_len = 0;
-    else
-      data_len = payload_len - header_len;
   }
+
+  if (arrival == UNIT_CUT || header_len > payload_len || (!raw && header_len < 2) ||
+      (!strmh->devh->is_isight && header_len < 2 + header_fields(payload[1]))) {
+    /* Cut short, or a header longer than the payload, shorter than its two
+     * required bytes or too short for the PTS and SCR fields its flags
+     * declare: once the flag byte arrived under a valid length it still
+     * names the picture; anything else names none. */
+    UVC_DEBUG("lost payload: actual_len=%zd, header_len=%zd", payload_len, header_len);
+    if (arrival == UNIT_COMPLETE && header_len >= 2 && header_len <= payload_len &&
+        !strmh->short_header_logged) {
+      strmh->short_header_logged = 1;
+      fprintf(stderr, "libuvc: dropping payloads whose header is shorter than its flags "
+              "declare: bHeaderLength %zu, bmHeaderInfo 0x%02x\n", header_len, payload[1]);
+    }
+    if (header_len >= 2 && payload_len >= 2)
+      fail_payload(strmh, payload[1], 1);
+    else
+      lose_unnamed(strmh);
+    count_silence(strmh, payload_len);
+    return;
+  }
+
+  if (raw) {
+    resume_picture(strmh, 1);
+    data_len = payload_len;
+  } else if (strmh->devh->is_isight)
+    data_len = 0;
+  else
+    data_len = payload_len - header_len;
 
   if (header_len < 2) {
     header_info = 0;
@@ -770,21 +1108,13 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
     size_t variable_offset = 2;
 
     header_info = payload[1];
-
-    if (header_info & 0x40) {
+    if (header_info & UVC_STREAM_ERR) {
       UVC_DEBUG("bad packet: error bit set");
-      strmh->frame_had_errors = 1;
+      fail_payload(strmh, header_info, data_len > 0);
+      count_silence(strmh, data_len > 0 ? payload_len : 0);
       return;
     }
-
-    if (strmh->fid != (header_info & 1) && strmh->got_bytes != 0) {
-      /* The frame ID bit was flipped, but we have image data sitting
-         around from prior transfers. This means the camera didn't send
-         an EOF for the last transfer of the previous frame. */
-      _uvc_swap_buffers(strmh);
-    }
-
-    strmh->fid = header_info & 1;
+    enter_fid(strmh, header_info);
 
     if (header_info & (1 << 2)) {
       /* guard the 4-byte read: some cameras set the flag but truncate the header */
@@ -820,15 +1150,111 @@ void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t p
   }
 
   if (data_len > 0) {
+    open_picture(strmh);
+    strmh->silent_bytes += payload_len;
     if (strmh->got_bytes + data_len > strmh->cur_ctrl.dwMaxVideoFrameSize)
       data_len = strmh->cur_ctrl.dwMaxVideoFrameSize - strmh->got_bytes; /* Avoid overflow. */
     memcpy(strmh->outbuf + strmh->got_bytes, payload + header_len, data_len);
     strmh->got_bytes += data_len;
-    if (header_info & (1 << 1) || strmh->got_bytes == strmh->cur_ctrl.dwMaxVideoFrameSize) {
-      /* The EOF bit is set, so publish the complete frame */
-      _uvc_swap_buffers(strmh);
-    }
   }
+  /* A picture of the maximum size is complete. A damaged one may be two with
+   * the same FID, joined by a loss longer than a picture: its size shows no
+   * end, so it waits for an EOF or a FID change. */
+  if ((header_info & UVC_STREAM_EOF) || (!strmh->frame_had_errors &&
+      strmh->got_bytes == strmh->cur_ctrl.dwMaxVideoFrameSize)) {
+    finish_assembly(strmh);
+    strmh->mid_picture = 0;
+  }
+  if (strmh->frame_had_errors)
+    count_silence(strmh, 0);
+}
+
+void _uvc_process_payload(uvc_stream_handle_t *strmh, uint8_t *payload, size_t payload_len) {
+  receive_unit(strmh, payload, payload_len, UNIT_COMPLETE);
+}
+
+/* The next bulk payload start is unknown: a request ended early after
+ * receiving bytes, or overflowed, when its length can't be trusted. The open
+ * picture fails. The rest of the cut payload is charged to the next picture,
+ * whether or not it comes. */
+static void lose_position(uvc_stream_handle_t *strmh) {
+  if (strmh->fid_valid || strmh->got_bytes)
+    strmh->frame_had_errors = 1;
+  strmh->fail_next = 1;
+  strmh->bulk_unaligned = 1;
+}
+
+/* Each bulk request asks for the negotiated payload size, and the device
+ * ends a payload with a short packet or at that size, so a request that
+ * completes on a payload start carries exactly one payload. A timeout or a
+ * cancellation that received bytes cut that payload: its flags still name
+ * the picture, and filling the whole request leaves no rest. One that
+ * received nothing lost nothing. Stall and overflow data are not trusted.
+ * Once the next payload start is unknown, the rest of the cut payload may
+ * follow, may share a request with the next payload, or may never come, so
+ * nothing is parsed until a completed request ends short: that ends a
+ * payload whatever came before. */
+static void receive_bulk(uvc_stream_handle_t *strmh, struct libusb_transfer *transfer) {
+  size_t len = transfer->actual_length;
+  int filled = transfer->actual_length >= transfer->length;
+  int overflow = transfer->status == LIBUSB_TRANSFER_OVERFLOW;
+
+  if (strmh->bulk_unaligned) {
+    if (transfer->status == LIBUSB_TRANSFER_COMPLETED && !filled)
+      strmh->bulk_unaligned = 0;
+    count_silence(strmh, overflow ? (size_t)transfer->length : len);
+  } else if (transfer->status == LIBUSB_TRANSFER_COMPLETED) {
+    receive_unit(strmh, transfer->buffer, len, UNIT_COMPLETE);
+  } else if (transfer->status == LIBUSB_TRANSFER_TIMED_OUT ||
+             transfer->status == LIBUSB_TRANSFER_CANCELLED) {
+    receive_unit(strmh, transfer->buffer, len, UNIT_CUT);
+    if (len && !filled)
+      lose_position(strmh);
+  } else if (len || overflow) {
+    lose_position(strmh);
+    count_silence(strmh, overflow ? (size_t)transfer->length : len);
+  } else {
+    receive_unit(strmh, NULL, 0, UNIT_FAILED);
+  }
+}
+
+/* Each isochronous packet is one payload, received in wire order so that a
+ * failure counts before a later packet can end the picture. Only a packet
+ * reported complete is whole: a timed-out or cancelled one with bytes was
+ * cut short, and any other status, empty or not, is a loss. The device does
+ * not wait, so a transfer that ended early also lost what followed. */
+static void receive_iso(uvc_stream_handle_t *strmh, struct libusb_transfer *transfer) {
+  int packet_id;
+
+  for (packet_id = 0; packet_id < transfer->num_iso_packets; ++packet_id) {
+    struct libusb_iso_packet_descriptor *pkt = transfer->iso_packet_desc + packet_id;
+    enum unit_arrival arrival = UNIT_FAILED;
+
+    if (pkt->status == LIBUSB_TRANSFER_COMPLETED)
+      arrival = UNIT_COMPLETE;
+    else if (pkt->actual_length && (pkt->status == LIBUSB_TRANSFER_TIMED_OUT ||
+                                    pkt->status == LIBUSB_TRANSFER_CANCELLED))
+      arrival = UNIT_CUT;
+    else {
+      UVC_DEBUG("bad packet (isochronous transfer); status: %d", pkt->status);
+    }
+    receive_unit(strmh, libusb_get_iso_packet_buffer_simple(transfer, packet_id),
+                 pkt->actual_length, arrival);
+  }
+  if (transfer->status != LIBUSB_TRANSFER_COMPLETED)
+    receive_unit(strmh, NULL, 0, UNIT_FAILED);
+}
+
+/* Isochronous results are cleared before every submission: a packet the
+ * backend never reports must read as failed, not as an earlier payload. */
+static int submit_stream_transfer(struct libusb_transfer *transfer) {
+  int packet_id;
+
+  for (packet_id = 0; packet_id < transfer->num_iso_packets; ++packet_id) {
+    transfer->iso_packet_desc[packet_id].status = LIBUSB_TRANSFER_ERROR;
+    transfer->iso_packet_desc[packet_id].actual_length = 0;
+  }
+  return libusb_submit_transfer(transfer);
 }
 
 /** @internal
@@ -846,37 +1272,25 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
 
   switch (transfer->status) {
   case LIBUSB_TRANSFER_COMPLETED:
-    if (transfer->num_iso_packets == 0) {
-      /* This is a bulk mode transfer, so it just has one payload transfer */
-      _uvc_process_payload(strmh, transfer->buffer, transfer->actual_length);
-    } else {
-      /* This is an isochronous mode transfer, so each packet has a payload transfer */
-      int packet_id;
-
-      for (packet_id = 0; packet_id < transfer->num_iso_packets; ++packet_id) {
-        uint8_t *pktbuf;
-        struct libusb_iso_packet_descriptor *pkt;
-
-        pkt = transfer->iso_packet_desc + packet_id;
-
-        if (pkt->status != 0) {
-          UVC_DEBUG("bad packet (isochronous transfer); status: %d", pkt->status);
-          strmh->frame_had_errors = 1;
-          continue;
-        }
-
-        pktbuf = libusb_get_iso_packet_buffer_simple(transfer, packet_id);
-
-        _uvc_process_payload(strmh, pktbuf, pkt->actual_length);
-
-      }
-    }
+  case LIBUSB_TRANSFER_TIMED_OUT:
+  case LIBUSB_TRANSFER_STALL:
+  case LIBUSB_TRANSFER_OVERFLOW:
+    if (transfer->status != LIBUSB_TRANSFER_COMPLETED)
+      UVC_DEBUG("retrying transfer, status = %d", transfer->status);
+    if (transfer->num_iso_packets == 0)
+      receive_bulk(strmh, transfer);
+    else
+      receive_iso(strmh, transfer);
     break;
   case LIBUSB_TRANSFER_CANCELLED: 
   case LIBUSB_TRANSFER_ERROR:
   case LIBUSB_TRANSFER_NO_DEVICE: {
     int i;
     UVC_DEBUG("not retrying transfer, status = %d", transfer->status);
+    if (transfer->num_iso_packets)
+      receive_unit(strmh, NULL, 0, UNIT_FAILED); /* Its packets go with the slot. */
+    else
+      receive_bulk(strmh, transfer);
     pthread_mutex_lock(&strmh->cb_mutex);
 
     /* Mark transfer as deleted. */
@@ -900,16 +1314,11 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
 
     break;
   }
-  case LIBUSB_TRANSFER_TIMED_OUT:
-  case LIBUSB_TRANSFER_STALL:
-  case LIBUSB_TRANSFER_OVERFLOW:
-    UVC_DEBUG("retrying transfer, status = %d", transfer->status);
-    break;
   }
   
   if ( resubmit ) {
     if ( strmh->running ) {
-      int libusbRet = libusb_submit_transfer(transfer);
+      int libusbRet = submit_stream_transfer(transfer);
       if (libusbRet < 0)
       {
         int i;
@@ -1033,6 +1442,24 @@ static uvc_streaming_interface_t *_uvc_get_stream_if(uvc_device_handle_t *devh, 
   return NULL;
 }
 
+/** @internal
+ * Find an interface in a configuration descriptor by its number. Numbers can have
+ * gaps, so a number is not a position in the array.
+ */
+static const struct libusb_interface *_uvc_find_usb_interface(
+    const struct libusb_config_descriptor *config, int number) {
+  int i;
+
+  for (i = 0; i < config->bNumInterfaces; ++i) {
+    const struct libusb_interface *interface = &config->interface[i];
+    if (interface->altsetting
+        && interface->altsetting[0].bInterfaceNumber == number)
+      return interface;
+  }
+
+  return NULL;
+}
+
 /** Open a new video stream.
  * @ingroup streaming
  *
@@ -1045,8 +1472,10 @@ uvc_error_t uvc_stream_open_ctrl(uvc_device_handle_t *devh, uvc_stream_handle_t 
   uvc_stream_handle_t *strmh = NULL;
   uvc_streaming_interface_t *stream_if;
   uvc_error_t ret;
+  uint32_t previous_claims;
 
   UVC_ENTER();
+  *strmhp = NULL;
 
   if (_uvc_get_stream_by_interface(devh, ctrl->bInterfaceNumber) != NULL) {
     ret = UVC_ERROR_BUSY; /* Stream is already opened */
@@ -1068,25 +1497,30 @@ uvc_error_t uvc_stream_open_ctrl(uvc_device_handle_t *devh, uvc_stream_handle_t 
   strmh->stream_if = stream_if;
   strmh->frame.library_owns_data = 1;
 
-  ret = uvc_claim_if(strmh->devh, strmh->stream_if->bInterfaceNumber);
-  if (ret != UVC_SUCCESS)
+  ret = UVC_ERROR_NO_MEM;
+  strmh->meta_outbuf = malloc(LIBUVC_XFER_META_BUF_SIZE);
+  strmh->meta_holdbuf = malloc(LIBUVC_XFER_META_BUF_SIZE);
+  if (!strmh->meta_outbuf || !strmh->meta_holdbuf)
     goto fail;
-
-  ret = uvc_stream_ctrl(strmh, ctrl);
-  if (ret != UVC_SUCCESS)
+  if (pthread_mutex_init(&strmh->cb_mutex, NULL))
     goto fail;
+  if (pthread_cond_init(&strmh->cb_cond, NULL)) {
+    pthread_mutex_destroy(&strmh->cb_mutex);
+    goto fail;
+  }
 
-  // Set up the streaming status and data space
-  strmh->running = 0;
-
-  strmh->outbuf = malloc( ctrl->dwMaxVideoFrameSize );
-  strmh->holdbuf = malloc( ctrl->dwMaxVideoFrameSize );
-
-  strmh->meta_outbuf = malloc( LIBUVC_XFER_META_BUF_SIZE );
-  strmh->meta_holdbuf = malloc( LIBUVC_XFER_META_BUF_SIZE );
-   
-  pthread_mutex_init(&strmh->cb_mutex, NULL);
-  pthread_cond_init(&strmh->cb_cond, NULL);
+  previous_claims = devh->claimed;
+  ret = uvc_claim_if(devh, stream_if->bInterfaceNumber);
+  if (ret == UVC_SUCCESS) {
+    ret = uvc_stream_ctrl(strmh, ctrl);
+    if (ret != UVC_SUCCESS && devh->claimed != previous_claims)
+      uvc_release_if(devh, stream_if->bInterfaceNumber);
+  }
+  if (ret != UVC_SUCCESS) {
+    pthread_cond_destroy(&strmh->cb_cond);
+    pthread_mutex_destroy(&strmh->cb_mutex);
+    goto fail;
+  }
 
   DL_APPEND(devh->streams, strmh);
 
@@ -1096,8 +1530,11 @@ uvc_error_t uvc_stream_open_ctrl(uvc_device_handle_t *devh, uvc_stream_handle_t 
   return UVC_SUCCESS;
 
 fail:
-  if(strmh)
+  if (strmh) {
+    free(strmh->meta_outbuf);
+    free(strmh->meta_holdbuf);
     free(strmh);
+  }
   UVC_EXIT(ret);
   return ret;
 }
@@ -1156,7 +1593,8 @@ uvc_error_t uvc_stream_start(
   /* USB interface we'll be using */
   const struct libusb_interface *interface;
   int interface_id;
-  char isochronous;
+  int alt_selected = 0;
+  size_t packets_per_transfer = 0, endpoint_bytes_per_packet = 0;
   uvc_frame_desc_t *frame_desc;
   uvc_format_desc_t *format_desc;
   uvc_stream_ctrl_t *ctrl;
@@ -1171,16 +1609,34 @@ uvc_error_t uvc_stream_start(
 
   UVC_ENTER();
 
-  if (strmh->running) {
+  if (strmh->running || strmh->quarantined || stream_has_transfers(strmh)) {
     UVC_EXIT(UVC_ERROR_BUSY);
     return UVC_ERROR_BUSY;
   }
 
-  strmh->running = 1;
+  if (!ctrl->dwMaxPayloadTransferSize || ctrl->dwMaxPayloadTransferSize > INT_MAX)
+    return UVC_ERROR_INVALID_MODE;
+
+  /* Stopping the host does not stop the camera. A bulk camera waits for
+   * requests and goes on where it was, so drop the unfinished picture's bytes
+   * but keep the position in the stream and every loss not yet paid. */
+  strmh->fail_next |= strmh->loss_unplaced ||
+      (strmh->frame_had_errors && !strmh->fid_valid && !strmh->got_bytes);
+  strmh->loss_unplaced = 0;
+  strmh->restarted = 1;
+  uint8_t image_seen = strmh->image_seen; /* of the unfinished picture */
+  reset_assembly(strmh);
+  strmh->image_seen = image_seen;
   strmh->seq = 1;
-  strmh->fid = 0;
-  strmh->pts = 0;
-  strmh->last_scr = 0;
+  strmh->silent_bytes = 0;
+  pthread_mutex_lock(&strmh->cb_mutex); /* Pollers read the held frame under it. */
+  strmh->hold_seq = strmh->last_polled_seq = 0;
+  strmh->hold_bytes = strmh->meta_hold_bytes = 0;
+  strmh->hold_pts = strmh->hold_last_scr = 0;
+  strmh->capture_time_finished = (struct timespec){0};
+  strmh->lost = strmh->loss_unpolled = 0; /* A restart ends the loss. */
+  pthread_mutex_unlock(&strmh->cb_mutex);
+  strmh->running = 1;
 
   if (strmh->devh->transfer_buffer_count != 0) {
     num_transfer_bufs = strmh->devh->transfer_buffer_count;
@@ -1205,13 +1661,15 @@ uvc_error_t uvc_stream_start(
 
   // Get the interface that provides the chosen format and frame configuration
   interface_id = strmh->stream_if->bInterfaceNumber;
-  interface = &strmh->devh->info->config->interface[interface_id];
+  interface = _uvc_find_usb_interface(strmh->devh->info->config, interface_id);
+  if (!interface) {
+    ret = UVC_ERROR_INVALID_PARAM;
+    goto fail;
+  }
 
   /* A VS interface uses isochronous transfers iff it has multiple altsettings.
    * (UVC 1.5: 2.4.3. VideoStreaming Interface) */
-  isochronous = interface->num_altsetting > 1;
-
-  if (isochronous) {
+  if (interface->num_altsetting > 1) {
     /* For isochronous streaming, we choose an appropriate altsetting for the endpoint
      * and set up several transfers */
     const struct libusb_interface_descriptor *altsetting = 0;
@@ -1219,10 +1677,6 @@ uvc_error_t uvc_stream_start(
     /* The greatest number of bytes that the device might provide, per packet, in this
      * configuration */
     size_t config_bytes_per_packet;
-    /* Number of packets per transfer */
-    size_t packets_per_transfer = 0;
-    /* Size of packet transferable from the chosen endpoint */
-    size_t endpoint_bytes_per_packet = 0;
     /* Index of the altsetting */
     int alt_idx, ep_idx;
     /* Number of attempts to select the altsetting */
@@ -1237,9 +1691,12 @@ uvc_error_t uvc_stream_start(
       altsetting = interface->altsetting + alt_idx;
       endpoint_bytes_per_packet = 0;
 
-      /* Find the endpoint with the number specified in the VS header */
+      /* Only the endpoint with the number specified in the VS header may size
+       * the packets: others have companions and packet sizes of their own. */
       for (ep_idx = 0; ep_idx < altsetting->bNumEndpoints; ep_idx++) {
         endpoint = altsetting->endpoint + ep_idx;
+        if (endpoint->bEndpointAddress != format_desc->parent->bEndpointAddress)
+          continue;
 
         struct libusb_ss_endpoint_companion_descriptor *ep_comp = 0;
         libusb_get_ss_endpoint_companion_descriptor(NULL, endpoint, &ep_comp);
@@ -1247,25 +1704,21 @@ uvc_error_t uvc_stream_start(
         {
           endpoint_bytes_per_packet = ep_comp->wBytesPerInterval;
           libusb_free_ss_endpoint_companion_descriptor(ep_comp);
-          break;
         }
         else
         {
-          if (endpoint->bEndpointAddress == format_desc->parent->bEndpointAddress) {
-              endpoint_bytes_per_packet = endpoint->wMaxPacketSize;
-            // wMaxPacketSize: [unused:2 (multiplier-1):3 size:11]
-            endpoint_bytes_per_packet = (endpoint_bytes_per_packet & 0x07ff) *
-              (((endpoint_bytes_per_packet >> 11) & 3) + 1);
-            break;
-          }
+          endpoint_bytes_per_packet = endpoint->wMaxPacketSize;
+          // wMaxPacketSize: [unused:2 (multiplier-1):3 size:11]
+          endpoint_bytes_per_packet = (endpoint_bytes_per_packet & 0x07ff) *
+            (((endpoint_bytes_per_packet >> 11) & 3) + 1);
         }
+        break;
       }
 
       if (endpoint_bytes_per_packet >= config_bytes_per_packet) {
         /* Transfers will be at most one frame long: Divide the maximum frame size
          * by the size of the endpoint and round up */
-        packets_per_transfer = (ctrl->dwMaxVideoFrameSize +
-                                endpoint_bytes_per_packet - 1) / endpoint_bytes_per_packet;
+        packets_per_transfer = 1 + (ctrl->dwMaxVideoFrameSize - 1) / endpoint_bytes_per_packet;
 
         /* But keep a reasonable limit: Otherwise we start dropping data */
         if (packets_per_transfer > 32)
@@ -1298,76 +1751,87 @@ uvc_error_t uvc_stream_start(
       goto fail;
     }
 
-    /* Set up the transfers */
-    for (transfer_id = 0; transfer_id < num_transfer_bufs; ++transfer_id) {
-      transfer = libusb_alloc_transfer(packets_per_transfer);
-      strmh->transfers[transfer_id] = transfer;      
-      strmh->transfer_bufs[transfer_id] = malloc(total_transfer_size);
-
-      libusb_fill_iso_transfer(
-        transfer, strmh->devh->usb_devh, format_desc->parent->bEndpointAddress,
-        strmh->transfer_bufs[transfer_id],
-        total_transfer_size, packets_per_transfer, _uvc_stream_callback, (void*) strmh, 5000);
-
-      libusb_set_iso_packet_lengths(transfer, endpoint_bytes_per_packet);
-    }
+    alt_selected = 1;
+    /* An isochronous camera did not wait: the next picture may have begun
+     * during the pause. It begins once the interface is selected, even if
+     * the rest of this start fails. */
+    strmh->fail_next |= strmh->streamed;
+    strmh->streamed = 1;
+    strmh->mid_picture = strmh->image_seen = 0;
   } else {
-    for (transfer_id = 0; transfer_id < num_transfer_bufs;
-        ++transfer_id) {
-      transfer = libusb_alloc_transfer(0);
-      strmh->transfers[transfer_id] = transfer;
-      strmh->transfer_bufs[transfer_id] = malloc (
-          strmh->cur_ctrl.dwMaxPayloadTransferSize );
-      libusb_fill_bulk_transfer ( transfer, strmh->devh->usb_devh,
-          format_desc->parent->bEndpointAddress,
-          strmh->transfer_bufs[transfer_id],
-          strmh->cur_ctrl.dwMaxPayloadTransferSize, _uvc_stream_callback,
-          ( void* ) strmh, 5000 );
+    total_transfer_size = ctrl->dwMaxPayloadTransferSize;
+  }
+
+  ret = UVC_ERROR_NO_MEM;
+  for (transfer_id = 0; transfer_id < num_transfer_bufs; ++transfer_id) {
+    transfer = libusb_alloc_transfer(packets_per_transfer);
+    if (!transfer)
+      goto fail;
+    uint8_t *buffer = malloc(total_transfer_size);
+    if (!buffer) {
+      libusb_free_transfer(transfer);
+      goto fail;
+    }
+    strmh->transfers[transfer_id] = transfer;
+    if (packets_per_transfer) {
+      libusb_fill_iso_transfer(transfer, strmh->devh->usb_devh,
+          format_desc->parent->bEndpointAddress, buffer, total_transfer_size,
+          packets_per_transfer, _uvc_stream_callback, strmh, 5000);
+      libusb_set_iso_packet_lengths(transfer, endpoint_bytes_per_packet);
+    } else {
+      libusb_fill_bulk_transfer(transfer, strmh->devh->usb_devh,
+          format_desc->parent->bEndpointAddress, buffer, total_transfer_size,
+          _uvc_stream_callback, strmh, 5000);
     }
   }
 
+  /* Do not let the user thread observe a start with no submitted transfer. */
+  pthread_mutex_lock(&strmh->cb_mutex);
+  if (cb && pthread_create(&strmh->cb_thread, NULL, _uvc_user_caller, strmh)) {
+    pthread_mutex_unlock(&strmh->cb_mutex);
+    ret = UVC_ERROR_OTHER;
+    goto fail;
+  }
   strmh->user_cb = cb;
   strmh->user_ptr = user_ptr;
 
-  /* If the user wants it, set up a thread that calls the user's function
-   * with the contents of each frame.
-   */
-  if (cb) {
-    pthread_create(&strmh->cb_thread, NULL, _uvc_user_caller, (void*) strmh);
-  }
-
   for (transfer_id = 0; transfer_id < num_transfer_bufs;
       transfer_id++) {
-    ret = libusb_submit_transfer(strmh->transfers[transfer_id]);
+    ret = submit_stream_transfer(strmh->transfers[transfer_id]);
     if (ret != UVC_SUCCESS) {
       UVC_DEBUG("libusb_submit_transfer failed: %d",ret);
       break;
     }
   }
 
-  if ( ret != UVC_SUCCESS && transfer_id > 0 ) {
-    for ( ; transfer_id < num_transfer_bufs; transfer_id++) {
-      free ( strmh->transfers[transfer_id]->buffer );
-      libusb_free_transfer ( strmh->transfers[transfer_id]);
-      strmh->transfers[transfer_id] = 0;
-    }
-    ret = UVC_SUCCESS;
-  } else if ( ret != UVC_SUCCESS ) {
-    UVC_DEBUG("no transfers could be submitted; failing with UVC_ERROR_IO");
-    for (transfer_id = 0; transfer_id < num_transfer_bufs; transfer_id++) {
-      if (strmh->transfers[transfer_id]) {
-        free ( strmh->transfers[transfer_id]->buffer );
-        libusb_free_transfer ( strmh->transfers[transfer_id]);
-        strmh->transfers[transfer_id] = 0;
-      }
-    }
+  /* The submitted prefix belongs to completion, even on partial success. */
+  if (transfer_id == 0) {
+    strmh->running = 0;
+    pthread_mutex_unlock(&strmh->cb_mutex);
+    if (cb)
+      pthread_join(strmh->cb_thread, NULL);
     ret = UVC_ERROR_IO;
+    goto fail;
   }
-
-  UVC_EXIT(ret);
-  return ret;
+  pthread_mutex_unlock(&strmh->cb_mutex);
+  ret = UVC_SUCCESS;
+  goto release_unsubmitted;
 fail:
   strmh->running = 0;
+  strmh->user_cb = NULL;
+  strmh->user_ptr = NULL;
+  if (alt_selected)
+    libusb_set_interface_alt_setting(strmh->devh->usb_devh, interface_id, 0);
+  transfer_id = 0;
+release_unsubmitted:
+  for (; transfer_id < num_transfer_bufs; ++transfer_id) {
+    transfer = strmh->transfers[transfer_id];
+    if (transfer) {
+      free(transfer->buffer);
+      libusb_free_transfer(transfer);
+      strmh->transfers[transfer_id] = NULL;
+    }
+  }
   UVC_EXIT(ret);
   return ret;
 }
@@ -1414,11 +1878,12 @@ void *_uvc_user_caller(void *arg) {
     }
     
     last_seq = strmh->hold_seq;
-    _uvc_populate_frame(strmh);
+    uvc_error_t result = _uvc_populate_frame(strmh);
     
     pthread_mutex_unlock(&strmh->cb_mutex);
     
-    strmh->user_cb(&strmh->frame, strmh->user_ptr);
+    if (result == UVC_SUCCESS)
+      strmh->user_cb(&strmh->frame, strmh->user_ptr);
   } while(1);
 
   return NULL; // return value ignored
@@ -1428,94 +1893,94 @@ void *_uvc_user_caller(void *arg) {
  * @brief Populate the fields of a frame to be handed to user code
  * must be called with stream cb lock held!
  */
-void _uvc_populate_frame(uvc_stream_handle_t *strmh) {
+uvc_error_t _uvc_populate_frame(uvc_stream_handle_t *strmh) {
   uvc_frame_t *frame = &strmh->frame;
-  uvc_frame_desc_t *frame_desc;
+  uvc_frame_desc_t *desc = uvc_find_frame_desc_stream(strmh,
+      strmh->cur_ctrl.bFormatIndex, strmh->cur_ctrl.bFrameIndex);
+  size_t bytes = strmh->hold_bytes, meta = strmh->meta_hold_bytes;
+  if (!desc || bytes > strmh->cur_ctrl.dwMaxVideoFrameSize ||
+      meta > LIBUVC_XFER_META_BUF_SIZE)
+    return UVC_ERROR_INVALID_MODE;
 
-  /** @todo this stuff that hits the main config cache should really happen
-   * in start() so that only one thread hits these data. all of this stuff
-   * is going to be reopen_on_change anyway
-   */
-
-  frame_desc = uvc_find_frame_desc(strmh->devh, strmh->cur_ctrl.bFormatIndex,
-				   strmh->cur_ctrl.bFrameIndex);
-
-  frame->frame_format = strmh->frame_format;
-  
-  frame->width = frame_desc->wWidth;
-  frame->height = frame_desc->wHeight;
-  
-  switch (frame->frame_format) {
+  size_t step;
+  switch (strmh->frame_format) {
+  case UVC_FRAME_FORMAT_RGB:
   case UVC_FRAME_FORMAT_BGR:
-    frame->step = frame->width * 3;
+    step = desc->wWidth * 3u;
     break;
   case UVC_FRAME_FORMAT_YUYV:
-    frame->step = frame->width * 2;
+  case UVC_FRAME_FORMAT_UYVY:
+  case UVC_FRAME_FORMAT_GRAY16:
+  case UVC_FRAME_FORMAT_P010:
+    step = desc->wWidth * 2u;
     break;
   case UVC_FRAME_FORMAT_NV12:
-    frame->step = frame->width;
-    break;
-  case UVC_FRAME_FORMAT_P010:
-    frame->step = frame->width * 2;
-        break;
-  case UVC_FRAME_FORMAT_MJPEG:
-    frame->step = 0;
-    break;
-  case UVC_FRAME_FORMAT_H264:
-    frame->step = 0;
-    break;
-  case UVC_FRAME_FORMAT_H265:
-    frame->step = 0;
+  case UVC_FRAME_FORMAT_GRAY8:
+  case UVC_FRAME_FORMAT_BY8:
+  case UVC_FRAME_FORMAT_BA81:
+  case UVC_FRAME_FORMAT_SGRBG8:
+  case UVC_FRAME_FORMAT_SGBRG8:
+  case UVC_FRAME_FORMAT_SRGGB8:
+  case UVC_FRAME_FORMAT_SBGGR8:
+    step = desc->wWidth;
     break;
   default:
-    frame->step = 0;
+    step = 0; /* Compressed frames have no minimum byte count. */
     break;
   }
 
+  uint64_t minimum = (uint64_t)step * desc->wHeight;
+  if (strmh->frame_format == UVC_FRAME_FORMAT_NV12 ||
+      strmh->frame_format == UVC_FRAME_FORMAT_P010) {
+    if ((desc->wWidth | desc->wHeight) & 1)
+      return UVC_ERROR_INVALID_MODE;
+    minimum += minimum / 2; /* Interleaved chroma plane. */
+  }
+  if (minimum > SIZE_MAX)
+    return UVC_ERROR_NO_MEM;
+  size_t size = bytes < minimum ? (size_t)minimum : bytes;
+
+  /* Published lengths are conservative lower bounds, not retained capacities.
+   * If both buffers grow, keep the original image until metadata succeeds. */
+  int grow_image = size > frame->data_bytes;
+  int grow_meta = meta > frame->metadata_bytes;
+  if (!frame->library_owns_data && (grow_image || grow_meta))
+    return UVC_ERROR_NO_MEM;
+  void *data = frame->data;
+  void *metadata = frame->metadata;
+  if (grow_image) {
+    data = grow_meta ? malloc(size) : realloc(data, size);
+    if (!data)
+      return UVC_ERROR_NO_MEM;
+  }
+  if (grow_meta) {
+    metadata = realloc(metadata, meta);
+    if (!metadata) {
+      if (grow_image)
+        free(data);
+      return UVC_ERROR_NO_MEM;
+    }
+    if (grow_image)
+      free(frame->data);
+  }
+  if (bytes)
+    memcpy(data, strmh->holdbuf, bytes);
+  if (size > bytes)
+    memset((uint8_t *)data + bytes, 0, size - bytes);
+  if (meta)
+    memcpy(metadata, strmh->meta_holdbuf, meta);
+
+  frame->data = data;
+  frame->metadata = metadata;
+  frame->data_bytes = size;
+  frame->metadata_bytes = meta;
+  frame->frame_format = strmh->frame_format;
+  frame->width = desc->wWidth;
+  frame->height = desc->wHeight;
+  frame->step = step;
   frame->sequence = strmh->hold_seq;
   frame->capture_time_finished = strmh->capture_time_finished;
-
-  /* copy the image data from the hold buffer to the frame (unnecessary extra buf?)
-   * Grow the buffer to hold at least what was received and, for uncompressed
-   * formats, zero-fill any shortfall below height*step so data_bytes never
-   * exceeds the allocation and the tail leaks no stale heap. For compressed /
-   * frame-based formats (H264/H265/MJPEG) step==0, so height*step==0 and this
-   * degenerates to the plain hold_bytes path -- the DJI zero-size tolerance is
-   * preserved and no zero-size realloc is forced. */
-  if (frame->data_bytes < strmh->hold_bytes ||
-      frame->data_bytes < frame->height * frame->step) {
-    if (strmh->hold_bytes >= frame->height * frame->step) {
-      frame->data = realloc(frame->data, strmh->hold_bytes);
-      if (frame->data == NULL) {
-        UVC_EXIT(UVC_ERROR_NO_MEM);
-        return;
-      }
-      frame->data_bytes = strmh->hold_bytes;
-    } else {
-      frame->data = realloc(frame->data, frame->height * frame->step);
-      if (frame->data == NULL) {
-        UVC_EXIT(UVC_ERROR_NO_MEM);
-        return;
-      }
-      memset(frame->data + strmh->hold_bytes, 0,
-             frame->height * frame->step - strmh->hold_bytes);
-      frame->data_bytes = frame->height * frame->step;
-    }
-  } else {
-    frame->data_bytes = strmh->hold_bytes;
-  }
-
-  memcpy(frame->data, strmh->holdbuf, strmh->hold_bytes);
-
-  if (strmh->meta_hold_bytes > 0)
-  {
-      if (frame->metadata_bytes < strmh->meta_hold_bytes)
-      {
-          frame->metadata = realloc(frame->metadata, strmh->meta_hold_bytes);
-      }
-      frame->metadata_bytes = strmh->meta_hold_bytes;
-      memcpy(frame->metadata, strmh->meta_holdbuf, frame->metadata_bytes);
-  }
+  return UVC_SUCCESS;
 }
 
 /** Poll for a frame
@@ -1524,6 +1989,8 @@ void _uvc_populate_frame(uvc_stream_handle_t *strmh) {
  * @param devh UVC device
  * @param[out] frame Location to store pointer to captured frame (NULL on error)
  * @param timeout_us >0: Wait at most N microseconds; 0: Wait indefinitely; -1: return immediately
+ * @return UVC_ERROR_IO without waiting if no new frame is held and the stream
+ *         is lost, or was since the last poll: close and reopen it.
  */
 uvc_error_t uvc_stream_get_frame(uvc_stream_handle_t *strmh,
 			  uvc_frame_t **frame,
@@ -1531,7 +1998,9 @@ uvc_error_t uvc_stream_get_frame(uvc_stream_handle_t *strmh,
   time_t add_secs;
   time_t add_nsecs;
   struct timespec ts;
+  uvc_error_t result = UVC_SUCCESS;
 
+  *frame = NULL;
   if (!strmh->running)
     return UVC_ERROR_INVALID_PARAM;
 
@@ -1540,11 +2009,8 @@ uvc_error_t uvc_stream_get_frame(uvc_stream_handle_t *strmh,
 
   pthread_mutex_lock(&strmh->cb_mutex);
 
-  if (strmh->last_polled_seq < strmh->hold_seq) {
-    _uvc_populate_frame(strmh);
-    *frame = &strmh->frame;
-    strmh->last_polled_seq = strmh->hold_seq;
-  } else if (timeout_us != -1) {
+  if (strmh->last_polled_seq >= strmh->hold_seq && !strmh->lost && !strmh->loss_unpolled &&
+      timeout_us != -1) {
     if (timeout_us == 0) {
       pthread_cond_wait(&strmh->cb_cond, &strmh->cb_mutex);
     } else {
@@ -1576,26 +2042,25 @@ uvc_error_t uvc_stream_get_frame(uvc_stream_handle_t *strmh,
 
       //TODO: How should we handle EINVAL?
       if (err) {
-        *frame = NULL;
         pthread_mutex_unlock(&strmh->cb_mutex);
         return err == ETIMEDOUT ? UVC_ERROR_TIMEOUT : UVC_ERROR_OTHER;
       }
     }
-    
-    if (strmh->last_polled_seq < strmh->hold_seq) {
-      _uvc_populate_frame(strmh);
+  }
+
+  if (strmh->last_polled_seq < strmh->hold_seq) {
+    result = _uvc_populate_frame(strmh);
+    strmh->last_polled_seq = strmh->hold_seq;
+    if (result == UVC_SUCCESS)
       *frame = &strmh->frame;
-      strmh->last_polled_seq = strmh->hold_seq;
-    } else {
-      *frame = NULL;
-    }
-  } else {
-    *frame = NULL;
+  } else if (strmh->lost || strmh->loss_unpolled) {
+    strmh->loss_unpolled = 0;
+    result = UVC_ERROR_IO;
   }
 
   pthread_mutex_unlock(&strmh->cb_mutex);
 
-  return UVC_SUCCESS;
+  return result;
 }
 
 /** @brief Stop streaming video
@@ -1629,9 +2094,8 @@ uvc_error_t uvc_stream_stop(uvc_stream_handle_t *strmh) {
   if (!strmh->running)
     return UVC_ERROR_INVALID_PARAM;
 
-  strmh->running = 0;
-
   pthread_mutex_lock(&strmh->cb_mutex);
+  strmh->running = 0;
 
   /* Attempt to cancel any running transfers, we can't free them just yet because they aren't
    *   necessarily completed but they will be free'd in _uvc_stream_callback().
@@ -1703,8 +2167,7 @@ uvc_error_t uvc_stream_stop(uvc_stream_handle_t *strmh) {
  * @param strmh UVC stream handle
  */
 void uvc_stream_close(uvc_stream_handle_t *strmh) {
-  int i;
-  int transfers_pending = 0;
+  int transfers_pending;
 
   if (strmh->running)
     uvc_stream_stop(strmh);
@@ -1719,14 +2182,7 @@ void uvc_stream_close(uvc_stream_handle_t *strmh) {
    * the transfer slots under cb_mutex (so the check races cleanly with the
    * callback's own writes to those slots) to decide whether any late callback can
    * still reference this handle. */
-  pthread_mutex_lock(&strmh->cb_mutex);
-  for (i = 0; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
-    if (strmh->transfers[i] != NULL) {
-      transfers_pending = 1;
-      break;
-    }
-  }
-  pthread_mutex_unlock(&strmh->cb_mutex);
+  transfers_pending = stream_has_transfers(strmh);
 
   /* Unlink from the device's stream list in either case: _uvc_stream_callback()
    * reaches this handle only through transfer->user_data, never by walking
@@ -1752,6 +2208,7 @@ void uvc_stream_close(uvc_stream_handle_t *strmh) {
      * that uvc_close() would still free via uvc_free_devh(). Flag the device
      * handle so uvc_close() quarantines it too and that late deref lands on live
      * memory. */
+    strmh->quarantined = 1;
     strmh->devh->has_quarantined_stream = 1;
     UVC_DEBUG("stream stop timed out with transfers still in flight; "
               "quarantining stream handle %p (intentional bounded leak) to avoid "
@@ -1761,11 +2218,10 @@ void uvc_stream_close(uvc_stream_handle_t *strmh) {
 
   uvc_release_if(strmh->devh, strmh->stream_if->bInterfaceNumber);
 
-  if (strmh->frame.data)
+  if (strmh->frame.library_owns_data) {
     free(strmh->frame.data);
-
-  if (strmh->frame.metadata)
     free(strmh->frame.metadata);
+  }
 
   free(strmh->outbuf);
   free(strmh->holdbuf);
