@@ -1995,6 +1995,10 @@ static const struct script_row {
    {STEP(0, 2, 0x82, 11), EMPTY(4), STEP(0, 2, 0x81), EMPTY(RESTART), STEP(0, 2, 0x83, 33),
     STEP(0, 2, 0x82, 44), {-1}},
    {{1, 11, 1}, {2, 44, 1}}},
+  {"p21 bulk restart right after an empty EOF: the same ID starts a new picture",
+   {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, 22), STEP(0, 2, 0x83), EMPTY(RESTART),
+    STEP(0, 2, 0x83, 33), {-1}},
+   {{1, 11, 1}, {2, 22, 1}, {1, 33, 1}}},
 }, field_rows[] = {
   {"h1 PTS declared with two field bytes",
    {STEP(0, 2, 0x82, 11), STEP(0, 4, 0x87, 1, 2, 22), STEP(0, 2, 0x82, 33), {-1}},
