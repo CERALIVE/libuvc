@@ -33,8 +33,8 @@ option(LIBUVC_REATTACH_GUARD
   "Fork a helper that reattaches the kernel driver if this process dies without closing (Linux only, CeraLive)"
   ON)
 set(LIBUVC_SANITIZE "" CACHE STRING
-  "Sanitizer to build library and tests with: thread, address, or empty (CeraLive)")
-set_property(CACHE LIBUVC_SANITIZE PROPERTY STRINGS "" thread address)
+  "Sanitizer to build library and tests with: thread, address, undefined, or empty (CeraLive)")
+set_property(CACHE LIBUVC_SANITIZE PROPERTY STRINGS "" thread address undefined)
 
 if(LIBUVC_SANITIZE)
   if(NOT CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
@@ -42,7 +42,9 @@ if(LIBUVC_SANITIZE)
   endif()
   # Instrumentation has to reach the library, not just the test executable:
   # the races being hunted live in src/device.c, on the libusb event thread.
-  add_compile_options(-fsanitize=${LIBUVC_SANITIZE} -fno-omit-frame-pointer -g)
+  # An undefined-behavior report only prints by default; make it fail the test.
+  add_compile_options(-fsanitize=${LIBUVC_SANITIZE} -fno-sanitize-recover=undefined
+    -fno-omit-frame-pointer -g)
   # Not add_link_options(): that needs CMake 3.13 and this project declares 3.1.
   foreach(linker_flags
       CMAKE_EXE_LINKER_FLAGS
@@ -214,7 +216,7 @@ if(BUILD_TESTING)
   endforeach()
 
   set_property(TARGET uvc_descriptor_assertions APPEND_STRING
-    PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_get_device_descriptor")
+    PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_get_device_descriptor -Wl,--wrap=uvc_get_device_descriptor")
 
   set_property(TARGET uvc_negotiation_assertions APPEND_STRING
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_control_transfer -Wl,--wrap=libusb_detach_kernel_driver -Wl,--wrap=libusb_claim_interface -Wl,--wrap=libusb_attach_kernel_driver -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/02-link.map")
@@ -250,7 +252,15 @@ if(BUILD_TESTING)
       scanner_vs_header_short
       scanner_vc_oversized
       scanner_vc_zero
-      scanner_vc_header_short)
+      scanner_vc_header_short
+      interface_numbers
+      missing_altsetting
+      descriptor_lengths
+      missing_format
+      foreign_descriptor
+      high_values
+      diag_intervals
+      format_intervals)
     add_test(NAME libuvc.descriptor.${case_name}
       COMMAND uvc_descriptor_assertions --case ${case_name})
   endforeach()
@@ -260,7 +270,7 @@ if(BUILD_TESTING)
     PROPERTIES TIMEOUT 2)
   foreach(case_name h264 h265 near_match probe_set_error probe_get_error
       interface_fallback exact_interval exact_refusal exact_competing exact_readback
-      integer_rates integer_refusal)
+      exact_set_error exact_get_error integer_rates integer_refusal)
     add_test(NAME libuvc.negotiation.${case_name}
       COMMAND uvc_negotiation_assertions --case ${case_name})
   endforeach()

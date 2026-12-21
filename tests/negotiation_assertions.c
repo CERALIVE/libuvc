@@ -284,6 +284,28 @@ static int check_probe_error(enum mock_mode selected_mode,
   return EXIT_SUCCESS;
 }
 
+/* The exact request passes a failed transfer on and keeps the interface. Once the
+ * camera has taken the request, a failed read hands back no interval. */
+static int check_exact_error(enum mock_mode selected_mode, uvc_error_t expected) {
+  uvc_device_handle_t devh;
+  uvc_device_info_t info;
+  uvc_streaming_interface_t stream_if;
+  uvc_format_desc_t formats[2];
+  uvc_frame_desc_t frames[2];
+  uvc_stream_ctrl_t ctrl = {0};
+  int set_failed = selected_mode == MOCK_SET_ERROR;
+
+  make_graph(&devh, &info, &stream_if, formats, frames);
+  devh.claimed = 0;
+  reset_mock(selected_mode);
+  CHECK(uvc_get_stream_ctrl_format_size_interval(&devh, &ctrl, UVC_FRAME_FORMAT_H264,
+                                                 1920, 1080, 333333) == expected);
+  CHECK(unexpected_call == 0 && call_count == (set_failed ? 2 : 3));
+  CHECK(claims == 1 && attaches == 0 && devh.claimed == 1U << 2);
+  CHECK(ctrl.dwFrameInterval == (set_failed ? 333333 : 0));
+  return EXIT_SUCCESS;
+}
+
 /* A second frame 2 like frame 1 except for this, listed after it. */
 enum twin {
   ALONE, SAME, OTHER_RATES, CAPABILITIES, MIN_BIT_RATE, MAX_BIT_RATE, BUFFER,
@@ -320,6 +342,8 @@ static const struct exact_row {
   {"exact_interval", "smaller_payload", .ask = 333667, .list = {333667}, .payload = 1024, .got = 333667, .frame = 1},
   {"exact_interval", "after_placeholder", .ask = 333667, .list = {333333, 1, 333667}, .got = 333667, .frame = 1},
   {"exact_interval", "stepped_widest_step", .ask = 0x80000002, .range = {1, UINT32_MAX, 0x80000001}, .got = 0x80000002, .frame = 1},
+  {"exact_interval", "no_step_min", .ask = 166833, .range = {166833, 500501, 0}, .got = 166833, .frame = 1},
+  {"exact_interval", "high_min", .ask = 0x80000000, .range = {0x80000000, UINT32_MAX, 1}, .got = 0x80000000, .frame = 1},
   {"exact_interval", "second_codec", .ask = 333667, .list = {333667}, .format = UVC_FRAME_FORMAT_H265, .got = 333667, .frame = 1},
 
   {"exact_refusal", "zero", .ask = 0, .list = {333667}, .result = UVC_ERROR_INVALID_PARAM},
@@ -330,6 +354,7 @@ static const struct exact_row {
   {"exact_refusal", "above_max", .ask = 500502, .range = {166833, 500501, 1}, .result = UVC_ERROR_INVALID_MODE},
   {"exact_refusal", "swapped_bounds", .ask = 333667, .range = {500501, 166833, 1}, .result = UVC_ERROR_INVALID_MODE},
   {"exact_refusal", "zero_min", .ask = 333667, .range = {0, 500501, 1}, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_refusal", "below_high_min", .ask = 0x7fffffff, .range = {0x80000000, UINT32_MAX, 1}, .result = UVC_ERROR_INVALID_MODE},
   {"exact_refusal", "no_step", .ask = 333667, .range = {166833, 500501, 0}, .result = UVC_ERROR_INVALID_MODE},
   {"exact_refusal", "other_size", .ask = 333667, .list = {333667}, .width = 1280, .result = UVC_ERROR_INVALID_MODE},
   {"exact_refusal", "other_height", .ask = 333667, .list = {333667}, .height = 720, .result = UVC_ERROR_INVALID_MODE},
@@ -498,7 +523,8 @@ static int check_integer_rates(void) {
 
 /* Whole rates that a range cannot answer by dividing: rate 0, and a step of 0.
  * Requests that never needed the step, and rate 0 in a list, keep their answer.
- * Such a frame is passed over, so a second one of the same size can still serve. */
+ * Such a frame is passed over, so a second one of the same size can still serve.
+ * A claim that fails ends the request with its error before the camera is asked. */
 static const struct refusal_row {
   const char *name;
   int fps;
@@ -506,6 +532,7 @@ static const struct refusal_row {
   uint32_t next[4]; /* what frame 2 lists, if there is one */
   uvc_error_t result;
   uint32_t sent; /* the interval requested, 0 if none */
+  int claim; /* the claim's result */
 } refusals[] = {
   {"rate_no_step", 30, .range = {166666, 400000, 0}, .result = UVC_ERROR_INVALID_PARAM},
   {"rate_no_step_max", 25, .range = {166666, 400000, 0}, .result = UVC_ERROR_INVALID_PARAM},
@@ -517,9 +544,18 @@ static const struct refusal_row {
   {"rate_zero_stepped", 0, .range = {166666, 400000, 1}, .result = UVC_ERROR_INVALID_PARAM},
   {"rate_zero_single", 0, .range = {333333, 333333, 0}, .result = UVC_ERROR_INVALID_PARAM},
   {"rate_zero_listed", 0, .list = {400000, 333333}, .sent = 400000},
+  {"rate_busy_interface", 30, .list = {333333}, .claim = LIBUSB_ERROR_BUSY, .result = UVC_ERROR_BUSY},
+  {"rate_unplugged", 30, .range = {166666, 400000, 1}, .claim = LIBUSB_ERROR_NO_DEVICE, .result = UVC_ERROR_NO_DEVICE},
+  {"rate_negative_wide", -30, .range = {1, UINT32_MAX, 1}, .result = UVC_ERROR_INVALID_MODE},
+  {"rate_negative_no_step", -30, .range = {1, UINT32_MAX, 0}, .result = UVC_ERROR_INVALID_MODE},
+  {"rate_negative_zero_min", -30, .range = {0, 400000, 1}, .result = UVC_ERROR_INVALID_MODE},
   {"rate_no_step_then_listed", 30, .range = {166666, 400000, 0}, .next = {333333}, .sent = 333333},
   {"rate_no_step_then_other", 30, .range = {166666, 400000, 0}, .next = {400000}, .result = UVC_ERROR_INVALID_PARAM},
   {"rate_zero_then_listed", 0, .range = {166666, 400000, 1}, .next = {400000}, .sent = 400000},
+  {"rate_negative_listed", -30, .list = {333333}, .result = UVC_ERROR_INVALID_MODE},
+  {"rate_negative_stepped", -30, .range = {166666, 400000, 1}, .result = UVC_ERROR_INVALID_MODE},
+  {"rate_high_max", 30, .range = {333333, 0x80000000, 1}, .sent = 333333},
+  {"rate_high_min", 30, .range = {0x80000000, UINT32_MAX, 1}, .result = UVC_ERROR_INVALID_MODE},
 };
 
 static int check_refusal(const struct refusal_row *r) {
@@ -543,6 +579,7 @@ static int check_refusal(const struct refusal_row *r) {
   if (r->next[0])
     DL_APPEND(formats[0].frame_descs, &second);
   reset_mock(MOCK_SUCCESS);
+  claim_result = r->claim;
   memset(&ctrl, 0x5a, sizeof(ctrl));
   memcpy(&before, &ctrl, sizeof(ctrl));
   result = uvc_get_stream_ctrl_format_size(&devh, &ctrl, UVC_FRAME_FORMAT_H264,
@@ -556,6 +593,9 @@ static int check_refusal(const struct refusal_row *r) {
   if (result == UVC_ERROR_INVALID_PARAM && !r->next[0]) {
     CHECK(!call_count && !detaches && !claims && !devh.claimed);
     CHECK(!memcmp(&ctrl, &before, sizeof(ctrl)));
+  } else if (r->claim) {
+    /* The driver is given back and nothing is sent. */
+    CHECK(!call_count && claims == 1 && detaches == 1 && attaches == 1 && !devh.claimed);
   } else {
     CHECK(call_count == (r->sent ? 3 : 1) && claims == 1 && devh.claimed == 1U << 2);
   }
@@ -593,6 +633,10 @@ int main(int argc, char **argv) {
     return check_probe_error(MOCK_SET_ERROR, LIBUSB_ERROR_PIPE);
   if (strcmp(argv[2], "probe_get_error") == 0)
     return check_probe_error(MOCK_GET_ERROR, LIBUSB_ERROR_TIMEOUT);
+  if (strcmp(argv[2], "exact_set_error") == 0)
+    return check_exact_error(MOCK_SET_ERROR, LIBUSB_ERROR_PIPE);
+  if (strcmp(argv[2], "exact_get_error") == 0)
+    return check_exact_error(MOCK_GET_ERROR, LIBUSB_ERROR_TIMEOUT);
   if (strcmp(argv[2], "integer_rates") == 0)
     return check_integer_rates();
   if ((rows = check_exact_rows(argv[2])) != 0 || (rows = check_refusal_rows(argv[2])) != 0)

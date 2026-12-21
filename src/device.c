@@ -70,7 +70,7 @@ uvc_error_t uvc_parse_vc_processing_unit(uvc_device_t *dev,
 
 uvc_error_t uvc_scan_streaming(uvc_device_t *dev,
 			       uvc_device_info_t *info,
-			       int interface_idx);
+			       int interface_number);
 uvc_error_t uvc_parse_vs(uvc_device_t *dev,
 			 uvc_device_info_t *info,
 			 uvc_streaming_interface_t *stream_if,
@@ -499,6 +499,7 @@ uvc_error_t uvc_get_device_info(uvc_device_handle_t *devh,
  */
 void uvc_free_device_info(uvc_device_info_t *info) {
   uvc_input_terminal_t *input_term, *input_term_tmp;
+  uvc_selector_unit_t *selector_unit, *selector_unit_tmp;
   uvc_processing_unit_t *proc_unit, *proc_unit_tmp;
   uvc_extension_unit_t *ext_unit, *ext_unit_tmp;
 
@@ -513,6 +514,11 @@ void uvc_free_device_info(uvc_device_info_t *info) {
   DL_FOREACH_SAFE(info->ctrl_if.input_term_descs, input_term, input_term_tmp) {
     DL_DELETE(info->ctrl_if.input_term_descs, input_term);
     free(input_term);
+  }
+
+  DL_FOREACH_SAFE(info->ctrl_if.selector_unit_descs, selector_unit, selector_unit_tmp) {
+    DL_DELETE(info->ctrl_if.selector_unit_descs, selector_unit);
+    free(selector_unit);
   }
 
   DL_FOREACH_SAFE(info->ctrl_if.processing_unit_descs, proc_unit, proc_unit_tmp) {
@@ -1204,6 +1210,8 @@ uvc_error_t uvc_scan_control(uvc_device_handle_t *devh, uvc_device_info_t *info)
   }
 
   for (interface_idx = 0; interface_idx < info->config->bNumInterfaces; ++interface_idx) {
+    if (info->config->interface[interface_idx].num_altsetting < 1)
+      continue;
     if_desc = &info->config->interface[interface_idx].altsetting[0];
 
     if ( haveTISCamera && if_desc->bInterfaceClass == 255 && if_desc->bInterfaceSubClass == 1) // Video, Control
@@ -1220,7 +1228,7 @@ uvc_error_t uvc_scan_control(uvc_device_handle_t *devh, uvc_device_info_t *info)
     return UVC_ERROR_INVALID_DEVICE;
   }
 
-  info->ctrl_if.bInterfaceNumber = interface_idx;
+  info->ctrl_if.bInterfaceNumber = if_desc->bInterfaceNumber;
   if (if_desc->bNumEndpoints != 0) {
     info->ctrl_if.bEndpointAddress = if_desc->endpoint[0].bEndpointAddress;
   }
@@ -1267,6 +1275,11 @@ uvc_error_t uvc_parse_vc_header(uvc_device_t *dev,
     + (block[3] >> 4) * 10 + (block[3] & 0x0f);
   */
 
+  if (block_size < 12) {
+    UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
+    return UVC_ERROR_INVALID_DEVICE;
+  }
+
   info->ctrl_if.bcdUVC = SW_TO_SHORT(&block[3]);
 
   switch (info->ctrl_if.bcdUVC) {
@@ -1311,10 +1324,20 @@ uvc_error_t uvc_parse_vc_input_terminal(uvc_device_t *dev,
 
   UVC_ENTER();
 
+  if (block_size < 6) {
+    UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
+    return UVC_ERROR_INVALID_DEVICE;
+  }
+
   /* only supporting camera-type input terminals */
   if (SW_TO_SHORT(&block[4]) != UVC_ITT_CAMERA) {
     UVC_EXIT(UVC_SUCCESS);
     return UVC_SUCCESS;
+  }
+
+  if (block_size < 15 || block_size < 15 + (size_t) block[14]) {
+    UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
+    return UVC_ERROR_INVALID_DEVICE;
   }
 
   term = calloc(1, sizeof(*term));
@@ -1346,6 +1369,11 @@ uvc_error_t uvc_parse_vc_processing_unit(uvc_device_t *dev,
 
   UVC_ENTER();
 
+  if (block_size < 8 || block_size < 8 + (size_t) block[7]) {
+    UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
+    return UVC_ERROR_INVALID_DEVICE;
+  }
+
   unit = calloc(1, sizeof(*unit));
   unit->bUnitID = block[3];
   unit->bSourceID = block[4];
@@ -1370,6 +1398,11 @@ uvc_error_t uvc_parse_vc_selector_unit(uvc_device_t *dev,
 
   UVC_ENTER();
 
+  if (block_size < 4) {
+    UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
+    return UVC_ERROR_INVALID_DEVICE;
+  }
+
   unit = calloc(1, sizeof(*unit));
   unit->bUnitID = block[3];
 
@@ -1386,13 +1419,21 @@ uvc_error_t uvc_parse_vc_selector_unit(uvc_device_t *dev,
 uvc_error_t uvc_parse_vc_extension_unit(uvc_device_t *dev,
 					uvc_device_info_t *info,
 					const unsigned char *block, size_t block_size) {
-  uvc_extension_unit_t *unit = calloc(1, sizeof(*unit));
+  uvc_extension_unit_t *unit;
   const uint8_t *start_of_controls;
   int size_of_controls, num_in_pins;
   int i;
 
   UVC_ENTER();
 
+  /* bControlSize, at 22 + bNrInPins, gives the length of the controls after it. */
+  if (block_size < 23 || block_size < 23 + (size_t) block[21]
+      || block_size < 23 + (size_t) block[21] + block[22 + block[21]]) {
+    UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
+    return UVC_ERROR_INVALID_DEVICE;
+  }
+
+  unit = calloc(1, sizeof(*unit));
   unit->bUnitID = block[3];
   memcpy(unit->guidExtensionCode, &block[4], 16);
 
@@ -1461,35 +1502,37 @@ uvc_error_t uvc_parse_vc(
  */
 uvc_error_t uvc_scan_streaming(uvc_device_t *dev,
 			       uvc_device_info_t *info,
-			       int interface_idx) {
+			       int interface_number) {
   const struct libusb_interface_descriptor *if_desc;
   const unsigned char *buffer;
   size_t buffer_left, block_size;
   uvc_error_t ret, parse_ret;
   uvc_streaming_interface_t *stream_if;
+  int i;
 
   UVC_ENTER();
 
   ret = UVC_SUCCESS;
 
-  /* CeraLive (CVE-2026-1991, libuvc issue #300): interface_idx arrives straight
+  /* CeraLive (CVE-2026-1991, libuvc issue #300): interface_number arrives straight
    * from an attacker-controlled VideoControl HEADER byte (baInterfaceNr, see
-   * uvc_parse_vc_header) with no validation. A malformed descriptor can name an
-   * interface index past config->bNumInterfaces (out-of-bounds read of the
-   * interface[] array) or one whose interface carries no altsetting
-   * (altsetting == NULL / num_altsetting == 0). Either way the unguarded
-   * info->config->interface[interface_idx].altsetting[0] dereference below
-   * faults. Reject both before any dereference. */
-  if (interface_idx < 0 || interface_idx >= info->config->bNumInterfaces) {
-    UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
-    return UVC_ERROR_INVALID_DEVICE;
+   * uvc_parse_vc_header) with no validation. Numbers can have gaps, so it is not
+   * a position in interface[], and an interface can carry no altsetting. Refuse a
+   * number that no interface with an altsetting has. */
+  if_desc = NULL;
+  for (i = 0; i < info->config->bNumInterfaces; ++i) {
+    const struct libusb_interface *interface = &info->config->interface[i];
+    if (interface->num_altsetting > 0
+        && interface->altsetting[0].bInterfaceNumber == interface_number) {
+      if_desc = &interface->altsetting[0];
+      break;
+    }
   }
-  if (info->config->interface[interface_idx].num_altsetting < 1) {
+  if (if_desc == NULL) {
     UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
     return UVC_ERROR_INVALID_DEVICE;
   }
 
-  if_desc = &(info->config->interface[interface_idx].altsetting[0]);
   buffer = if_desc->extra;
   buffer_left = if_desc->extra_length;
 
@@ -1528,6 +1571,11 @@ uvc_error_t uvc_parse_vs_input_header(uvc_streaming_interface_t *stream_if,
 				      size_t block_size) {
   UVC_ENTER();
 
+  if (block_size < 10) {
+    UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
+    return UVC_ERROR_INVALID_DEVICE;
+  }
+
   stream_if->bEndpointAddress = block[6] & 0x8f;
   stream_if->bTerminalLink = block[8];
   stream_if->bStillCaptureMethod = block[9];
@@ -1544,6 +1592,11 @@ uvc_error_t uvc_parse_vs_format_uncompressed(uvc_streaming_interface_t *stream_i
 					     const unsigned char *block,
 					     size_t block_size) {
   UVC_ENTER();
+
+  if (block_size < 27) {
+    UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
+    return UVC_ERROR_INVALID_DEVICE;
+  }
 
   uvc_format_desc_t *format = calloc(1, sizeof(*format));
 
@@ -1609,6 +1662,11 @@ uvc_error_t uvc_parse_vs_format_mjpeg(uvc_streaming_interface_t *stream_if,
 					     const unsigned char *block,
 					     size_t block_size) {
   UVC_ENTER();
+
+  if (block_size < 11) {
+    UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
+    return UVC_ERROR_INVALID_DEVICE;
+  }
 
   uvc_format_desc_t *format = calloc(1, sizeof(*format));
 
@@ -1762,6 +1820,17 @@ uvc_error_t uvc_parse_vs_frame_uncompressed(uvc_streaming_interface_t *stream_if
 
   UVC_ENTER();
 
+  if (block_size < 26 || !stream_if->format_descs) {
+    UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
+    return UVC_ERROR_INVALID_DEVICE;
+  }
+
+  if ((block[25] == 0 && block_size < 38) ||
+      (block[25] != 0 && block_size < 26 + 4 * (size_t) block[25])) {
+    UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
+    return UVC_ERROR_INVALID_DEVICE;
+  }
+
   format = stream_if->format_descs->prev;
   frame = calloc(1, sizeof(*frame));
 
@@ -1818,6 +1887,17 @@ uvc_error_t uvc_parse_vs_still_image_frame(uvc_streaming_interface_t *stream_if,
   int i;
 
   UVC_ENTER();
+
+  /* Video does not need still images, so a broken description of them must not
+   * refuse the camera. bNumCompressionPattern, after the sizes, gives the length
+   * of the list that ends the descriptor. */
+  if (!stream_if->format_descs || block_size < 6
+      || block_size < 6 + 4 * (size_t) block[4]
+      || block_size < 6 + 4 * (size_t) block[4] + block[5 + 4 * block[4]]) {
+    UVC_DEBUG("ignoring malformed still image descriptor");
+    UVC_EXIT(UVC_SUCCESS);
+    return UVC_SUCCESS;
+  }
 
   format = stream_if->format_descs->prev;
   frame = calloc(1, sizeof(*frame));
@@ -1881,6 +1961,12 @@ uvc_error_t uvc_parse_vs(
   UVC_ENTER();
 
   ret = UVC_SUCCESS;
+
+  if (block[1] != 36) { // not a CS_INTERFACE descriptor, as in uvc_parse_vc()
+    UVC_EXIT(ret);
+    return ret;
+  }
+
   descriptor_subtype = block[2];
 
   switch (descriptor_subtype) {

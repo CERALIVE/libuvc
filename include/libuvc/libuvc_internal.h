@@ -16,8 +16,8 @@
 #include "utlist.h"
 #include "libuvc/reattach_guard.h"
 
-/** Converts an unaligned four-byte little-endian integer into an int32 */
-#define DW_TO_INT(p) ((p)[0] | ((p)[1] << 8) | ((p)[2] << 16) | ((p)[3] << 24))
+/** Converts an unaligned four-byte little-endian integer into a uint32 */
+#define DW_TO_INT(p) ((p)[0] | ((p)[1] << 8) | ((p)[2] << 16) | ((uint32_t) (p)[3] << 24))
 /** Converts an unaligned two-byte little-endian integer into an int16 */
 #define SW_TO_SHORT(p) ((p)[0] | ((p)[1] << 8))
 /** Converts an int16 into an unaligned two-byte little-endian integer */
@@ -292,8 +292,8 @@ struct uvc_stream_handle {
   uint8_t streamed; /* An isochronous start let the camera begin before. */
   uint8_t restarted; /* No readable header since the last start. */
   uint8_t short_header_logged;
-  uint8_t lost; /* Too many bytes without a picture, or no transfer left; read it under cb_mutex. */
-  uint8_t loss_unpolled; /* No poll has returned the last loss; read it under cb_mutex. */
+  uint8_t lost; /* Silence, consecutive stalls or no transfer left; read under cb_mutex. */
+  uint8_t loss_unpolled; /* Pending poll or opt-in callback report under cb_mutex. */
   uint64_t silent_bytes; /* Received since the last published picture. */
   uint32_t seq, hold_seq;
   uint32_t pts, hold_pts;
@@ -318,6 +318,8 @@ struct uvc_stream_handle {
   /* set when a payload/packet of the in-progress frame reported an error;
    * a flagged frame is suppressed in _uvc_swap_buffers and never delivered */
   uint8_t frame_had_errors;
+  uint8_t notify_loss;
+  uint8_t consecutive_stalls;
 };
 
 /** Handle on an open UVC device

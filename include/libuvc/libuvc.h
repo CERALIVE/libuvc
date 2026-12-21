@@ -488,6 +488,12 @@ typedef struct uvc_frame {
   size_t metadata_bytes;
 } uvc_frame_t;
 
+/** Opt in at uvc_start_streaming() or uvc_stream_start() to a NULL frame
+ * on the callback thread when the stream is lost. Pending reports may
+ * coalesce. Signal another thread to reopen; never call libuvc from the
+ * callback. With flags zero, callbacks receive only actual frames. */
+#define UVC_STREAM_NOTIFY_LOSS 0x02
+
 /** A callback function to handle incoming assembled UVC frames
  * @ingroup streaming
  */

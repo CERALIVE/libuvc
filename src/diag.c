@@ -134,6 +134,13 @@ static const char *_uvc_name_for_format_subtype(uint8_t subtype) {
   }
 }
 
+/** @internal
+ * Whole frames per second for an interval, 0 for an interval the camera left at 0.
+ */
+static uint32_t _uvc_interval_fps(uint32_t interval_100ns) {
+  return interval_100ns ? 10000000 / interval_100ns : 0;
+}
+
 /** @brief Print camera capabilities and configuration.
  * @ingroup diag
  *
@@ -211,9 +218,9 @@ void uvc_print_diag(uvc_device_handle_t *devh, FILE *stream) {
                   "\t\t\tFrameDescriptor(%d)\n"
                   "\t\t\t  capabilities: %02x\n"
                   "\t\t\t  size: %dx%d\n"
-                  "\t\t\t  bit rate: %d-%d\n"
-                  "\t\t\t  max frame size: %d\n"
-                  "\t\t\t  default interval: 1/%d\n",
+                  "\t\t\t  bit rate: %u-%u\n"
+                  "\t\t\t  max frame size: %u\n"
+                  "\t\t\t  default interval: 1/%u\n",
                   frame_desc->bFrameIndex,
                   frame_desc->bmCapabilities,
                   frame_desc->wWidth,
@@ -221,29 +228,29 @@ void uvc_print_diag(uvc_device_handle_t *devh, FILE *stream) {
                   frame_desc->dwMinBitRate,
                   frame_desc->dwMaxBitRate,
                   frame_desc->dwMaxVideoFrameBufferSize,
-                  10000000 / frame_desc->dwDefaultFrameInterval);
+                  _uvc_interval_fps(frame_desc->dwDefaultFrameInterval));
               if (frame_desc->intervals) {
                 for (interval_ptr = frame_desc->intervals;
                      *interval_ptr;
                      ++interval_ptr) {
                   fprintf(stream,
-                      "\t\t\t  interval[%d]: 1/%d\n",
+                      "\t\t\t  interval[%d]: 1/%u\n",
 		      (int) (interval_ptr - frame_desc->intervals),
-		      10000000 / *interval_ptr);
+		      _uvc_interval_fps(*interval_ptr));
                 }
               } else {
                 fprintf(stream,
-                    "\t\t\t  min interval[%d] = 1/%d\n"
-                    "\t\t\t  max interval[%d] = 1/%d\n",
+                    "\t\t\t  min interval[%u] = 1/%u\n"
+                    "\t\t\t  max interval[%u] = 1/%u\n",
                     frame_desc->dwMinFrameInterval,
-                    10000000 / frame_desc->dwMinFrameInterval,
+                    _uvc_interval_fps(frame_desc->dwMinFrameInterval),
                     frame_desc->dwMaxFrameInterval,
-                    10000000 / frame_desc->dwMaxFrameInterval);
+                    _uvc_interval_fps(frame_desc->dwMaxFrameInterval));
                 if (frame_desc->dwFrameIntervalStep)
                   fprintf(stream,
-                      "\t\t\t  interval step[%d] = 1/%d\n",
+                      "\t\t\t  interval step[%u] = 1/%u\n",
                       frame_desc->dwFrameIntervalStep,
-                      10000000 / frame_desc->dwFrameIntervalStep);
+                      _uvc_interval_fps(frame_desc->dwFrameIntervalStep));
               }
             }
             if(fmt_desc->still_frame_desc)
@@ -332,9 +339,9 @@ void uvc_print_frameformats(uvc_device_handle_t *devh) {
               printf("               FrameDescriptor(%d)\n"
                   "                  capabilities: %02x\n"
                   "                  size: %dx%d\n"
-                  "                  bit rate: %d-%d\n"
-                  "                  max frame size: %d\n"
-                  "                  default interval: 1/%d\n",
+                  "                  bit rate: %u-%u\n"
+                  "                  max frame size: %u\n"
+                  "                  default interval: 1/%u\n",
                   frame_desc->bFrameIndex,
                   frame_desc->bmCapabilities,
                   frame_desc->wWidth,
@@ -342,26 +349,26 @@ void uvc_print_frameformats(uvc_device_handle_t *devh) {
                   frame_desc->dwMinBitRate,
                   frame_desc->dwMaxBitRate,
                   frame_desc->dwMaxVideoFrameBufferSize,
-                  10000000 / frame_desc->dwDefaultFrameInterval);
+                  _uvc_interval_fps(frame_desc->dwDefaultFrameInterval));
               if (frame_desc->intervals) {
                 for (interval_ptr = frame_desc->intervals;
                      *interval_ptr;
                      ++interval_ptr) {
-                  printf("                  interval[%d]: 1/%d\n",
+                  printf("                  interval[%d]: 1/%u\n",
 		      (int) (interval_ptr - frame_desc->intervals),
-		      10000000 / *interval_ptr);
+		      _uvc_interval_fps(*interval_ptr));
                 }
               } else {
-                printf("                  min interval[%d] = 1/%d\n"
-                    "                  max interval[%d] = 1/%d\n",
+                printf("                  min interval[%u] = 1/%u\n"
+                    "                  max interval[%u] = 1/%u\n",
                     frame_desc->dwMinFrameInterval,
-                    10000000 / frame_desc->dwMinFrameInterval,
+                    _uvc_interval_fps(frame_desc->dwMinFrameInterval),
                     frame_desc->dwMaxFrameInterval,
-                    10000000 / frame_desc->dwMaxFrameInterval);
+                    _uvc_interval_fps(frame_desc->dwMaxFrameInterval));
                 if (frame_desc->dwFrameIntervalStep)
-                  printf("                  interval step[%d] = 1/%d\n",
+                  printf("                  interval step[%u] = 1/%u\n",
                       frame_desc->dwFrameIntervalStep,
-                      10000000 / frame_desc->dwFrameIntervalStep);
+                      _uvc_interval_fps(frame_desc->dwFrameIntervalStep));
               }
             }
             break;

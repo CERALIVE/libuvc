@@ -89,16 +89,20 @@ Linux CTest suite. Configure, build, inspect, and run its static build with:
       -DBUILD_TESTING=ON
     cmake --build build/regression --parallel
     ctest --test-dir build/regression --show-only=json-v1 \
-      | jq -e '.tests | length == 95'
+      | jq -e '.tests | length == 105'
     ctest --test-dir build/regression --output-on-failure --no-tests=error
 
-The 95 cases are grouped as descriptor (11: `h264`, `h265`,
+The 105 cases are grouped as descriptor (19: `h264`, `h265`,
 `truncated_format`, `truncated_frame`, `degenerate_h26x`,
 `scanner_vc_header_short`, `scanner_vc_oversized`, `scanner_vc_zero`,
-`scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`),
-negotiation (12: `h264`, `h265`, `near_match`, `probe_set_error`,
+`scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`,
+`interface_numbers`, `missing_altsetting`, `descriptor_lengths`,
+`missing_format`, `foreign_descriptor`, `high_values`, `diag_intervals`,
+`format_intervals`),
+negotiation (14: `h264`, `h265`, `near_match`, `probe_set_error`,
 `probe_get_error`, `interface_fallback`, `exact_interval`, `exact_refusal`,
-`exact_competing`, `exact_readback`, `integer_rates`, `integer_refusal`),
+`exact_competing`, `exact_readback`, `exact_set_error`, `exact_get_error`,
+`integer_rates`, `integer_refusal`),
 transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (50:
 `raw`, `compressed`, `metadata`, `image`,
 `wait_image`, `meta_failure`, `callback`, `open_buffers`, `sync`, `transfer`,
@@ -127,7 +131,7 @@ reattach (9: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 (1: `reopen_services_events`).
 
 The ten guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
-`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 85 guard-independent cases, and CI
+`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 95 guard-independent cases, and CI
 runs that configuration too so a rollback stays a real rollback. Four of the
 reattach cases really do `SIGKILL` a forked victim process — that is the point,
 since the defect is defined by cleanup code never running. One of those four
@@ -160,13 +164,21 @@ claims no interface and sends nothing to the camera.
 
 Success does not confirm the interval. The control block returns the one the
 camera answered with, which can differ from the request; 0 means that the camera
-gave none. Compare it before relying on the rate.
+gave none. Compare it before relying on the rate. A stream opened with that 0
+commits an interval of 0, and the camera may then choose its own rate or refuse:
+put the requested interval back into `dwFrameInterval` first, or give the mode up.
 
 With whole rates, 0 takes the first listed interval. A frame descriptor whose
 range cannot answer is passed over: the rate is 0, or the range has a step of 0
 and the rate is inside it but not its minimum. If no other descriptor of that size
 serves the rate, the call returns `UVC_ERROR_INVALID_PARAM`. Older builds divided
 by zero here, which ended the process on x86; on AArch64 they skipped the frame.
+If the streaming interface cannot be claimed, for example because another
+program holds it, the call returns the claim's error, such as `UVC_ERROR_BUSY`,
+and sends nothing to the camera. Older builds sent the probe anyway. A negative
+rate matches no frame, so the call returns `UVC_ERROR_INVALID_MODE`; older
+builds divided by it and could request an interval of about seven minutes from
+a wide range.
 
 Upstream libuvc and older builds of this fork do not have the function. Detect it
 with a link check, as for `uvc_set_transfer_buffers()`.
@@ -196,6 +208,15 @@ frame. Otherwise it fails the frame in progress, or the next frame with
 content or the next EOF when none is open. It also fails the frame that a
 change of frame ID starts before any header shows the open frame continued,
 because the lost payload may have been that frame's first one.
+
+A bulk stream starts only if the first altsetting of its interface lists a
+bulk IN endpoint at the stream's exact address, direction bit included;
+otherwise `uvc_stream_start()` returns `UVC_ERROR_INVALID_MODE` before it
+allocates a request. The negotiated payload size is a byte count. A camera
+that answers 0 for it to `GET_MAX` sets no limit on its `GET_CUR` answer, and
+a 0 from `GET_CUR` keeps the size that was proposed; the frame descriptor's bit
+rate is never used instead. A camera that answers 0 to both cannot start:
+`uvc_stream_start()` returns `UVC_ERROR_INVALID_MODE`.
 
 Each bulk request asks for the negotiated payload size, so a request that
 starts on a payload carries exactly one. A bulk timeout that received nothing
@@ -247,18 +268,37 @@ stopping or closing the stream ends the transfers. After an unplug, close the
 device too and open it again. `transfers_gone_bulk` and `transfers_gone_iso`
 cover this.
 
-Each loss that reaches the byte limit is also reported once as a warning on
-stderr; the end of the last transfer is not. Until the next frame is
-published, `uvc_stream_get_frame()` returns `UVC_ERROR_IO` without waiting, so
-a loop that ignores the error spins. A call that is already waiting wakes with
-the error. A frame published before the loss is still
+A stream is also lost when eight requests in a row end in a stall, as they do
+from a halted endpoint, whether or not they carried bytes. A request that
+completes, times out or overflows starts the count again; an empty request or a
+timeout is not a stall. The library keeps resubmitting and does not clear the halt.
+
+Only a loss that reaches the byte limit is also reported as a warning on
+stderr. Until the next frame is published, or the stream is restarted,
+`uvc_stream_get_frame()` returns `UVC_ERROR_IO` without waiting, so a loop
+that ignores the error spins. A frame published before the loss is still
 returned first, and a loss that a new frame ends before any poll saw it is
-returned once after that frame. A frame callback is only ever called with a
-frame, so a consumer that uses one sees silence and needs its own timeout. To
-recover, close and reopen the stream; opening it commits the format again,
-which starts the camera's stream. Stopping and starting the same handle also
-ends the loss and starts the count again, but an unknown payload start stays
-unknown.
+returned once after that frame. A call that is already waiting wakes when the
+stream is lost and returns the error. While transfers end one by one, it can
+first wake with success and no frame although others can still deliver: poll
+again. Stop is not a loss. A call waiting at Stop returns success with no
+frame, and one made after Stop returns `UVC_ERROR_INVALID_PARAM`. Make sure no
+thread still polls before closing the handle.
+
+By default a frame callback is only ever called with a frame, so a consumer
+that uses one sees silence and needs its own timeout. Pass
+`UVC_STREAM_NOTIFY_LOSS` as the flags of `uvc_start_streaming()` or
+`uvc_stream_start()` to also have it called with a NULL frame, on its usual
+thread, when a poll would report a loss. Check for NULL before reading the
+frame. Reports not yet delivered can merge into one, and stopping or
+restarting the stream drops them. Flags 0 and 1 (the reserved low bit) ask
+for no reports, and without a callback the flag changes nothing.
+
+To recover, close and reopen the stream; opening it commits the format again,
+which starts the camera's stream. From a callback, ask another thread to do
+it: the callback must not call libuvc. Stopping and starting the same handle
+also ends a reported loss and clears its count, while a count that has not
+reached a report is kept. An unknown payload start stays unknown either way.
 
 An isochronous transfer that times out or fails also lost whatever the camera
 sent after its last reported packet, so it fails the frame in progress or,
@@ -286,7 +326,11 @@ gaps count dropped attempts.
 A restart of the same stream handle counts from sequence 1 with nothing held,
 but stopping the host does not stop the camera. A bulk camera waits for
 requests and goes on where it was: a frame the stop interrupted fails, an
-unpaid loss still applies, and otherwise the next frame is delivered. An
+unpaid loss still applies, and otherwise the next frame is delivered. This
+holds even if the frame had only begun with a header-only payload: what
+follows with its frame ID is dropped, and a new ID starts a new frame. An
+empty EOF before the stop ends the frame, so the next payload starts a new
+one, even with the same ID. An
 isochronous camera keeps sending during the pause, so the first frame after a
 restart is always dropped: it may have begun unseen. The same holds after a
 start that failed once it had selected the streaming interface. A camera that
@@ -314,7 +358,7 @@ the teardown races live in `src/device.c` and run on the libusb event thread:
       -DLIBUVC_SANITIZE=thread
     cmake --build build/tsan --parallel
     ctest --test-dir build/tsan --output-on-failure \
-      -R 'libuvc\.(teardown|race|reattach)\.'
+      -R 'libuvc\.(teardown|race|reattach|event_thread)\.'
 
 `libuvc.race.close_races_status_callback` is the case this exists for: it drives
 `uvc_close()` against a real libusb event thread, and only an instrumented run
@@ -322,6 +366,10 @@ can see a missing happens-before edge between them. Keep the `-R` filter — the
 transfer and frame suites `--wrap` `free()`, which a sanitized
 build replaces, so including them reports a mismatched allocator rather than
 anything about this code. A dedicated CI job runs exactly this.
+
+`-DLIBUVC_SANITIZE=undefined` needs no filter: another CI job runs the whole suite
+with it, and any report fails the case. It catches what an assertion cannot, such
+as a shift into the sign bit that still gives the expected value.
 
 ### Device teardown contract
 

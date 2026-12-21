@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static const char *case_name = "setup";
 #define CHECK(expr) do { \
@@ -75,6 +76,23 @@ static void drain_transfers(void);
 static uvc_stream_handle_t *stop_at_end; /* A stop takes cb_mutex just before the slot goes. */
 static int unplug_after_start; /* at the start's first unlock with a request in flight */
 static int stop_completes; /* Cancelled requests complete while a stop waits for them. */
+static pthread_barrier_t gate;
+static pthread_t contender;
+static _Thread_local int pause_before_lock, pause_in_submit;
+static int completing_at_stop;
+
+static void rendezvous(void) {
+  int rc = pthread_barrier_wait(&gate);
+  CHECK(!rc || rc == PTHREAD_BARRIER_SERIAL_THREAD);
+}
+
+static void pause_once(int *point) {
+  if (*point) {
+    *point = 0;
+    rendezvous();
+    rendezvous();
+  }
+}
 /* A restart resets the held frame only under cb_mutex: whoever takes the
  * lock must find it as the last unlock left it. */
 struct held_view { size_t v[7]; };
@@ -103,6 +121,7 @@ int __wrap_pthread_mutex_unlock(pthread_mutex_t *m) {
   return rc;
 }
 int __wrap_pthread_mutex_lock(pthread_mutex_t *m) {
+  pause_once(&pause_before_lock);
   if (restart_lock(m)) {
     struct held_view now = held_view(dev.streams);
     held_written_unlocked |= memcmp(&now, &last_unlock, sizeof(now)) != 0;
@@ -144,6 +163,16 @@ int __wrap_pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m,
   CHECK(deadline && cancellations == 2);
   if (stop_completes) {
     CHECK(!pthread_mutex_unlock(m));
+    if (completing_at_stop) {
+      /* Slot zero was between completion and resubmission at cancel time. */
+      pending[0] = pending[1];
+      pending[1] = NULL;
+      submits = 1;
+      rendezvous();
+      CHECK(!pthread_join(contender, NULL));
+      CHECK(!dev.streams->transfers[0]);
+      completing = completing_at_stop = 0;
+    }
     drain_transfers();
     CHECK(!pthread_mutex_lock(m));
     return 0;
@@ -251,7 +280,12 @@ int __wrap_libusb_control_transfer(libusb_device_handle *h, uint8_t type,
       memcpy(chosen, data + 2, 2);
     } else {
       memcpy(data + 2, chosen, 2);
-      data[22] = 16;
+      if (probing == 2) {
+        data[7] = 0x80;
+        data[21] = 0xff;
+      } else if (probing != 3 || request != UVC_GET_MAX) {
+        data[22] = 16;
+      }
     }
     return length;
   }
@@ -291,8 +325,10 @@ int __wrap_libusb_release_interface(libusb_device_handle *h, int i) {
   return 0;
 }
 
+static uint32_t also_held; /* claims that outlive the one being released */
+
 int __wrap_libusb_attach_kernel_driver(libusb_device_handle *h, int i) {
-  CHECK(h == dev.usb_devh && i == ctrl.bInterfaceNumber && !dev.claimed);
+  CHECK(h == dev.usb_devh && i == ctrl.bInterfaceNumber && dev.claimed == also_held);
   ++attaches;
   return 0;
 }
@@ -312,6 +348,9 @@ void __wrap_libusb_free_transfer(struct libusb_transfer *t) {
 
 int __wrap_libusb_submit_transfer(struct libusb_transfer *t) {
   if (completing) {
+    pause_once(&pause_before_lock); /* A completion that didn't lock at all. */
+    pause_once(&pause_in_submit);
+    CHECK(!completing_at_stop);
     CHECK(!stopping); /* Never resubmit before meeting a stop that owns cb_mutex. */
     CHECK(submits == 2 - retired && t == pending[0]);
     completing = 0;
@@ -805,6 +844,49 @@ static void picture(uvc_stream_handle_t *s, unsigned seq, uint8_t value) {
   check_picture(f, seq, value);
   CHECK(s->hold_pts == value + 10u && s->hold_last_scr == value + 20u);
   CHECK(uvc_stream_get_frame(s, &f, -1) == UVC_SUCCESS && !f);
+}
+
+static void forbid_wait(uvc_stream_handle_t *s);
+
+static void rollover(void) {
+  uvc_stream_handle_t *s = start_stream(0);
+  s->seq = UINT32_MAX;
+  packet(s, UVC_STREAM_EOF, 10);
+  picture(s, UINT32_MAX, 10);
+  packet(s, UVC_STREAM_EOF, 11);
+  waiting = s;
+  on_wait = forbid_wait;
+  uvc_frame_t *f;
+  CHECK(uvc_stream_get_frame(s, &f, 0) == UVC_SUCCESS);
+  check_picture(f, 0, 11);
+  CHECK(uvc_stream_get_frame(s, &f, -1) == UVC_SUCCESS && !f);
+  packet(s, UVC_STREAM_EOF, 12);
+  picture(s, 1, 12);
+  waiting = NULL;
+  on_wait = NULL;
+  close_stream(s);
+}
+
+static void damaged_tail(void) {
+  uvc_stream_handle_t *s = start_stream(0);
+  uint8_t bad[] = {2, UVC_STREAM_ERR};
+  send_bytes(bad, sizeof(bad));
+  CHECK(!s->silent_bytes);
+  uint8_t data[10] = {2, 0};
+  for (int i = 0; i < 4; ++i)
+    send_bytes(data, sizeof(data));
+  send_packet(UVC_STREAM_EOF, 11);
+  uvc_frame_t *f;
+  CHECK(uvc_stream_get_frame(s, &f, -1) == UVC_SUCCESS && !f);
+  send_packet(UVC_STREAM_FID | UVC_STREAM_EOF, 12);
+  picture(s, 2, 12);
+  send_bytes((uint8_t[]){2, 0}, 2);
+  restart_stream(s, NULL, 0);
+  send_packet(UVC_STREAM_EOF, 13);
+  CHECK(uvc_stream_get_frame(s, &f, -1) == UVC_SUCCESS && !f);
+  send_packet(UVC_STREAM_FID | UVC_STREAM_EOF, 14);
+  picture(s, 2, 14);
+  close_stream(s);
 }
 
 static void boundaries(void) {
@@ -1632,6 +1714,11 @@ static void restart(int late) {
     CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_ERROR_BUSY);
     CHECK(s->hold_seq == 3 && s->seq == 5 && !releases && !attaches);
     printf("timeout: pending and drained quarantine busy; retained until process exit\n");
+    /* Only process exit frees a quarantined handle. Its transfers have drained,
+     * so hand it back to the normal close to free it for the leak check. */
+    dev.has_quarantined_stream = 0;
+    DL_APPEND(dev.streams, s);
+    close_stream(s);
     return;
   }
   drain_transfers();
@@ -1915,6 +2002,10 @@ static const struct script_row {
    {STEP(0, 2, 0x82, 11), EMPTY(4), STEP(0, 2, 0x81), EMPTY(RESTART), STEP(0, 2, 0x83, 33),
     STEP(0, 2, 0x82, 44), {-1}},
    {{1, 11, 1}, {2, 44, 1}}},
+  {"p21 bulk restart right after an empty EOF: the same ID starts a new picture",
+   {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, 22), STEP(0, 2, 0x83), EMPTY(RESTART),
+    STEP(0, 2, 0x83, 33), {-1}},
+   {{1, 11, 1}, {2, 22, 1}, {1, 33, 1}}},
 }, field_rows[] = {
   {"h1 PTS declared with two field bytes",
    {STEP(0, 2, 0x82, 11), STEP(0, 4, 0x87, 1, 2, 22), STEP(0, 2, 0x82, 33), {-1}},
@@ -2285,7 +2376,8 @@ static void lost_briefly(uvc_stream_handle_t *s) {
   waits = 0;
   on_wait = lost_found_wait;
   CHECK(uvc_stream_get_frame(s, &f, 0) == UVC_SUCCESS && f && f->sequence == 4 && waits == 1);
-  poll_full(s, UVC_ERROR_IO, 0, 0);
+  on_wait = forbid_wait;
+  CHECK(uvc_stream_get_frame(s, &f, 0) == UVC_ERROR_IO && !f);
   poll_full(s, UVC_SUCCESS, 0, 0);
   CHECK(library_logs == 1);
   full_payload(LIBUSB_TRANSFER_TIMED_OUT, UVC_STREAM_EOF, 23, 8);
@@ -2300,9 +2392,8 @@ static void lost_briefly(uvc_stream_handle_t *s) {
   CHECK(library_logs == 2);
 }
 
-/* A restart ends the loss. The payload start stays unknown, so a stream that
- * still shows none is a new loss, reported once, after a whole new budget.
- * A restart before the budget runs out starts it again too. */
+/* A reported loss gets a fresh budget. Stopping before the report must not
+ * defer it forever. Cancel inside Stop, not by retiring the last live slot. */
 static void lost_restarts(uvc_stream_handle_t *s) {
   cut_full_camera(s);
   full_pictures(s, LOST_AT - 1, UVC_SUCCESS);
@@ -2317,9 +2408,14 @@ static void lost_restarts(uvc_stream_handle_t *s) {
   }
   restart_stream(s, NULL, 0);
   full_pictures(s, 4, UVC_SUCCESS);
-  restart_stream(s, NULL, 0);
-  full_pictures(s, LOST_AT - 1, UVC_SUCCESS);
+  cancellations = 0;
+  stop_completes = 1;
+  CHECK(uvc_stream_stop(s) == UVC_SUCCESS && cancellations == 2);
+  stop_completes = 0;
+  CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_SUCCESS);
+  full_pictures(s, LOST_AT - 5, UVC_SUCCESS);
   full_pictures(s, 1, UVC_ERROR_IO);
+  full_pictures(s, 4, UVC_ERROR_IO);
   CHECK(library_logs == 5);
 }
 
@@ -2392,10 +2488,13 @@ static void lost_cold(uvc_stream_handle_t *s) {
   static const struct { int status, n, size, header, k; unsigned seq; int lost_at; } losses[] = {
     {LIBUSB_TRANSFER_TIMED_OUT, 14, 16, 14, 15, 3, 64},
     {LIBUSB_TRANSFER_TIMED_OUT, 8, 16, 14, 15, 3, 64},
+    {LIBUSB_TRANSFER_STALL, 250, 510, 255, 10, 2, 88},
+    {LIBUSB_TRANSFER_STALL, 300, 768, 255, 10, 2, 88},
+    {LIBUSB_TRANSFER_STALL, 510, 1023, 255, 10, 2, 88},
     {LIBUSB_TRANSFER_STALL, 512, 1024, 255, 10, 2, 88}
   };
   const uvc_stream_ctrl_t small = ctrl;
-  for (int i = 0; i < 6; ++i) {
+  for (size_t i = 0; i < 2 * sizeof(losses) / sizeof(losses[0]); ++i) {
     int status = losses[i / 2].status, n = losses[i / 2].n, size = losses[i / 2].size;
     int header = losses[i / 2].header, k = losses[i / 2].k, ends = !(i & 1);
     int rest = k * size + header + 1 - n; /* of the cut picture */
@@ -2530,6 +2629,95 @@ static void lost_nothing(uvc_stream_handle_t *s) {
   ctrl = small;
 }
 
+static void stall_run(uvc_stream_handle_t *s) {
+  for (int i = 0; i < 7; ++i)
+    full_payload(LIBUSB_TRANSFER_STALL, 0, 0, 0);
+  poll_full(s, UVC_SUCCESS, 0, 0);
+  full_payload(LIBUSB_TRANSFER_COMPLETED, 0, 0, 0);
+  for (int i = 0; i < 7; ++i)
+    full_payload(LIBUSB_TRANSFER_STALL, 0, 0, 0);
+  poll_full(s, UVC_SUCCESS, 0, 0);
+  full_payload(LIBUSB_TRANSFER_STALL, 0, 0, 0);
+  poll_full(s, UVC_ERROR_IO, 0, 0);
+  full_payload(LIBUSB_TRANSFER_COMPLETED, UVC_STREAM_EOF, 11, 16);
+  full_payload(LIBUSB_TRANSFER_COMPLETED, UVC_STREAM_FID | UVC_STREAM_EOF, 12, 16);
+  poll_full(s, UVC_SUCCESS, 2, 12);
+  poll_full(s, UVC_SUCCESS, 0, 0);
+}
+
+static void loss_event(uvc_frame_t *frame, void *arg) {
+  uvc_stream_handle_t *s = arg;
+  CHECK(pthread_equal(pthread_self(), s->cb_thread));
+  CHECK(!pthread_mutex_lock(&s->cb_mutex));
+  CHECK(!pthread_mutex_unlock(&s->cb_mutex));
+  if (callbacks == 1)
+    check_picture(frame, 2, 12);
+  else
+    CHECK(!frame && callbacks < 3);
+  ++callbacks;
+  rendezvous();
+}
+
+static void notify_loss(uvc_stream_handle_t *s) {
+  waiting = NULL;
+  close_stream(s);
+  alarm(3);
+  CHECK(!pthread_barrier_init(&gate, NULL, 2));
+  callbacks = 0;
+  s = open_stream();
+  CHECK(uvc_stream_start(s, loss_event, s, UVC_STREAM_NOTIFY_LOSS) == UVC_SUCCESS);
+  for (int i = 0; i < LOST_AT; ++i)
+    full_payload(LIBUSB_TRANSFER_COMPLETED, UVC_STREAM_ERR, 11, 16);
+  rendezvous();
+  send_packet(UVC_STREAM_EOF, 11);
+  send_packet(UVC_STREAM_FID | UVC_STREAM_EOF, 12);
+  rendezvous();
+  unplug();
+  unplug();
+  rendezvous();
+  CHECK(uvc_stream_stop(s) == UVC_SUCCESS && callbacks == 3);
+  CHECK(!pthread_barrier_destroy(&gate));
+  alarm(0);
+}
+
+/* The low bit is reserved, not the opt-in: the same losses reach no callback. */
+static void picture_only(uvc_frame_t *frame, void *arg) {
+  (void) arg;
+  CHECK(frame && !callbacks);
+  check_picture(frame, 2, 12);
+  ++callbacks;
+  rendezvous();
+}
+
+static int loss_pending(uvc_stream_handle_t *s) {
+  CHECK(!pthread_mutex_lock(&s->cb_mutex));
+  int pending = s->lost && s->loss_unpolled;
+  CHECK(!pthread_mutex_unlock(&s->cb_mutex));
+  return pending;
+}
+
+static void reserved_bit(uvc_stream_handle_t *s) {
+  waiting = NULL;
+  close_stream(s);
+  alarm(3);
+  CHECK(!pthread_barrier_init(&gate, NULL, 2));
+  callbacks = 0;
+  s = open_stream();
+  CHECK(uvc_stream_start(s, picture_only, s, 1) == UVC_SUCCESS);
+  for (int i = 0; i < LOST_AT; ++i)
+    full_payload(LIBUSB_TRANSFER_COMPLETED, UVC_STREAM_ERR, 11, 16);
+  CHECK(loss_pending(s));
+  send_packet(UVC_STREAM_EOF, 11);
+  send_packet(UVC_STREAM_FID | UVC_STREAM_EOF, 12);
+  rendezvous();
+  unplug();
+  unplug();
+  CHECK(loss_pending(s));
+  CHECK(uvc_stream_stop(s) == UVC_SUCCESS && callbacks == 1);
+  CHECK(!pthread_barrier_destroy(&gate));
+  alarm(0);
+}
+
 static const struct lost_row {
   const char *name;
   void (*run)(uvc_stream_handle_t *);
@@ -2551,6 +2739,9 @@ static const struct lost_row {
   {"l15 damage that keeps coming back doesn't put off the report", lost_damaged_often},
   {"l16 pictures that end in full payloads are not a lost stream", lost_full_eof},
   {"l17 a healthy camera with long headers is not reported lost", lost_nothing},
+  {"l18 consecutive stalled requests report loss even without data", stall_run},
+  {"l19 opted-in callbacks receive loss, recovery and unplug", notify_loss},
+  {"l20 the reserved low bit asks for no loss report", reserved_bit},
 };
 
 static int lost_named(const char *name, int run) {
@@ -2640,6 +2831,51 @@ static void *sleep_in_poll(void *arg) {
   struct sleeper *p = arg;
   p->result = uvc_stream_get_frame(p->s, &p->f, p->limit);
   return NULL;
+}
+
+static void *late_poll(void *arg) {
+  pause_before_lock = 1;
+  return sleep_in_poll(arg);
+}
+
+static void *retry_request(void *arg) {
+  struct libusb_transfer *t = pending[0];
+  t->status = LIBUSB_TRANSFER_TIMED_OUT;
+  t->actual_length = 0;
+  completing = 1;
+  pause_before_lock = arg != NULL;
+  pause_in_submit = arg == NULL;
+  t->callback(t);
+  return NULL;
+}
+
+static void stop_order(int iso, int poll, int stop_first) {
+  uvc_stream_handle_t *s = start_stream(iso);
+  struct sleeper p = {s, 0, UVC_ERROR_OTHER, &s->frame};
+  alarm(3);
+  CHECK(!pthread_barrier_init(&gate, NULL, 2));
+  cancellations = 0;
+  stop_completes = 1;
+  completing_at_stop = !poll && stop_first;
+  CHECK(!pthread_create(&contender, NULL, poll ? late_poll : retry_request,
+                        stop_first ? &p : NULL));
+  rendezvous();
+  if (!stop_first) {
+    /* Submission has begun: Stop must be unable to enter its cancel pass. */
+    CHECK(pthread_mutex_trylock(&s->cb_mutex) == EBUSY);
+    rendezvous();
+    CHECK(!pthread_join(contender, NULL) && !completing);
+  }
+  CHECK(uvc_stream_stop(s) == UVC_SUCCESS && cancellations == 2 && !transfers);
+  if (poll) {
+    rendezvous(); /* The last wake has already happened. */
+    CHECK(!pthread_join(contender, NULL));
+    CHECK(p.result == UVC_ERROR_INVALID_PARAM && !p.f);
+  }
+  stop_completes = 0;
+  CHECK(!pthread_barrier_destroy(&gate));
+  alarm(0);
+  close_stream(s);
 }
 
 /* A poll on its own thread really sleeps until the last slot goes, which it
@@ -2735,6 +2971,9 @@ static const struct gone_row {
   void (*run)(int iso, int a, int b);
   int a, b;
 } gone_rows[] = {
+  {"stop_before_poll", stop_order, 1, 1},
+  {"stop_before_retry", stop_order, 0, 1},
+  {"retry_before_stop", stop_order, 0, 0},
   {"gone_unplugged_unplugged", gone_polled, 0, 0}, {"gone_refused_unplugged", gone_polled, 1, 0},
   {"gone_unplugged_refused", gone_polled, 0, 1}, {"gone_refused_refused", gone_polled, 1, 1},
   {"gone_wakes", gone_asleep, 0, 0}, {"gone_wakes_timed", gone_asleep, 1, 0},
@@ -4074,6 +4313,69 @@ static void cost_sweep(int iso) {
 
 enum { TARGET = 0x81, OTHER = 0x82, NONE = -1 };
 
+static void unknown_maximum(void) {
+  uvc_frame_desc_t *desc = dev.info->stream_ifs->format_descs->frame_descs;
+  uint32_t intervals[] = {333333, 0};
+  desc->intervals = intervals;
+  probing = 3;
+  dev.claimed = 1;
+  uvc_stream_ctrl_t request = {0};
+  CHECK(uvc_get_stream_ctrl_format_size(&dev, &request, UVC_FRAME_FORMAT_H264,
+                                       2, 2, 30) == UVC_SUCCESS);
+  CHECK(request.dwMaxPayloadTransferSize == 16);
+  desc->intervals = NULL;
+  dev.claimed = probing = 0;
+}
+
+static void payload_fallback(void) {
+  uvc_frame_desc_t *desc = dev.info->stream_ifs->format_descs->frame_descs;
+  desc->dwMaxBitRate = 80000000;
+  probing = 2;
+  uvc_stream_ctrl_t request = ctrl;
+  request.dwMaxPayloadTransferSize = 16;
+  CHECK(uvc_probe_stream_ctrl(&dev, &request) == UVC_SUCCESS);
+  CHECK(request.dwFrameInterval == 0x80000000u && request.dwMaxVideoFrameSize == 0xff000000u);
+  CHECK(request.dwMaxPayloadTransferSize == 16);
+  request.dwMaxPayloadTransferSize = 0;
+  CHECK(uvc_probe_stream_ctrl(&dev, &request) == UVC_SUCCESS);
+  CHECK(!request.dwMaxPayloadTransferSize);
+  probing = 0;
+}
+
+static void high_timestamps(void) {
+  uvc_stream_handle_t *s = start_stream(0);
+  uint8_t data[] = {12, UVC_STREAM_PTS | UVC_STREAM_SCR | UVC_STREAM_EOF,
+                    1, 2, 3, 0x80, 4, 5, 6, 0xff, 0, 0, 11};
+  send_bytes(data, sizeof(data));
+  CHECK(s->hold_seq == 1 && s->hold_pts == 0x80030201u && s->hold_last_scr == 0xff060504u);
+  close_stream(s);
+}
+
+static void bulk_endpoints(void) {
+  struct libusb_endpoint_descriptor eps[] = {
+    {.bEndpointAddress = 1, .bmAttributes = LIBUSB_TRANSFER_TYPE_BULK},
+    {.bEndpointAddress = TARGET, .bmAttributes = LIBUSB_TRANSFER_TYPE_BULK}
+  };
+  struct libusb_interface_descriptor bulk = {.endpoint = eps};
+  interface.altsetting = &bulk;
+  interface.num_altsetting = 1;
+  ctrl.dwMaxPayloadTransferSize = 16;
+  uvc_stream_handle_t *s = open_stream();
+  submit_attempts = 0;
+  for (int count = 0; count <= 1; ++count) {
+    bulk.bNumEndpoints = count;
+    CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_ERROR_INVALID_MODE);
+    CHECK(!submit_attempts && !transfers && !s->running);
+  }
+  bulk.bNumEndpoints = 2;
+  eps[1].bmAttributes = LIBUSB_TRANSFER_TYPE_INTERRUPT;
+  CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_ERROR_INVALID_MODE && !submit_attempts);
+  eps[1].bmAttributes = LIBUSB_TRANSFER_TYPE_BULK;
+  CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_SUCCESS && submit_attempts == 2);
+  CHECK(pending[0]->endpoint == TARGET && pending[1]->endpoint == TARGET);
+  close_stream(s);
+}
+
 /* The other interface comes first and reuses the stream's format and frame
  * indices for other sizes. The camera reports no size limit, so the limit, the
  * picture and the endpoint all come from descriptors. They must be the
@@ -4143,6 +4445,8 @@ static const struct budget_row {
   int alt; /* to select; 0 refuses the start */
   unsigned length; /* of each packet */
 } budgets[] = {
+  {"opposite_direction", 16, {{{0x01, 64, 64}, {TARGET, 16, 16}}}, 1, 16},
+  {"reserved_bits", 16, {{{0x91, 64, 64}}}, 0, 0},
   {"other_larger", 16, {{{OTHER, 64, 64}, {TARGET, 16, 16}}}, 1, 16},
   {"other_smaller", 16, {{{OTHER, 8, 8}, {TARGET, 16, 16}}}, 1, 16},
   {"other_hides_next", 16, {{{OTHER, 64, 64}, {TARGET, 8, 8}},
@@ -4316,8 +4620,34 @@ static void claim_number(int n) {
   dev.claimed = 0;
 }
 
+/* Two interfaces held at once, in both orders: neither claim nor release may
+ * take the other's bit for its own. */
+static void claim_pair(int first, int second) {
+  detaches = claims = releases = attaches = 0;
+  ctrl.bInterfaceNumber = first;
+  CHECK(uvc_claim_if(&dev, first) == UVC_SUCCESS && dev.claimed == 1u << first);
+  ctrl.bInterfaceNumber = second;
+  CHECK(uvc_release_if(&dev, second) == UVC_SUCCESS && !releases && !attaches);
+  CHECK(uvc_claim_if(&dev, second) == UVC_SUCCESS && detaches == 2 && claims == 2);
+  CHECK(dev.claimed == (1u << first | 1u << second));
+  also_held = 1u << first;
+  CHECK(uvc_release_if(&dev, second) == UVC_SUCCESS && dev.claimed == 1u << first);
+  CHECK(releases == 1 && attaches == 1);
+  also_held = 0;
+  ctrl.bInterfaceNumber = first;
+  CHECK(uvc_release_if(&dev, first) == UVC_SUCCESS && !dev.claimed);
+  CHECK(releases == 2 && attaches == 2 && detaches == 2 && claims == 2);
+}
+
 static int claim_rows(const char *name) {
   int rows = 0;
+  if (!strcmp(name, "claim_numbers") || !strcmp(name, "claim_pairs")) {
+    ++rows;
+    for (int first = 0; first < 32; ++first)
+      for (int second = 0; second < 32; ++second)
+        if (first != second)
+          claim_pair(first, second);
+  }
   for (size_t i = 0; i < sizeof(claim_numbers) / sizeof(claim_numbers[0]); ++i)
     if (!strcmp(name, "claim_numbers") || !strcmp(name, claim_numbers[i].name)) {
       ++rows;
@@ -4329,8 +4659,11 @@ static int claim_rows(const char *name) {
 
 int main(int argc, char **argv) {
   struct libusb_endpoint_descriptor ep = {.bEndpointAddress = 0x81, .wMaxPacketSize = 16};
+  struct libusb_endpoint_descriptor bulk = {.bEndpointAddress = TARGET,
+    .bmAttributes = LIBUSB_TRANSFER_TYPE_BULK};
   struct libusb_interface_descriptor alts[2] = {
-    {0}, {.bAlternateSetting = 1, .bNumEndpoints = 1, .endpoint = &ep}
+    {.bNumEndpoints = 1, .endpoint = &bulk},
+    {.bAlternateSetting = 1, .bNumEndpoints = 1, .endpoint = &ep}
   };
   struct libusb_config_descriptor config = {.bNumInterfaces = 1, .interface = &interface};
   uvc_device_info_t info = {.config = &config};
@@ -4339,6 +4672,7 @@ int main(int argc, char **argv) {
     .guidFormat = {'H','2','6','4',0,0,0x10,0,0x80,0,0,0xaa,0,0x38,0x9b,0x71}};
   uvc_frame_desc_t frame = {.parent = &format, .bFrameIndex = 1, .wWidth = 2, .wHeight = 2};
   interface.altsetting = alts;
+  interface.num_altsetting = 1;
   format.frame_descs = &frame;
   stream_if.format_descs = &format;
   info.stream_ifs = &stream_if;
@@ -4348,9 +4682,24 @@ int main(int argc, char **argv) {
   const char *name = argv[2];
   case_name = name;
   atexit(report_during);
-  if (!strcmp(name, "boundaries"))
+  if (!strcmp(name, "bulk_endpoints"))
+    bulk_endpoints();
+  else if (!strcmp(name, "unknown_maximum"))
+    unknown_maximum();
+  else if (!strcmp(name, "payload_fallback"))
+    payload_fallback();
+  else if (!strcmp(name, "high_timestamps"))
+    high_timestamps();
+  else if (!strcmp(name, "rollover"))
+    rollover();
+  else if (!strcmp(name, "damaged_tail"))
+    damaged_tail();
+  else if (!strcmp(name, "boundaries")) {
     boundaries();
-  else if (!strcmp(name, "wire_bounds"))
+    damaged_tail();
+    rollover();
+    high_timestamps();
+  } else if (!strcmp(name, "wire_bounds"))
     wire_bounds();
   else if (!strcmp(name, "error_fid"))
     error_fid();
@@ -4382,6 +4731,11 @@ int main(int argc, char **argv) {
     lost_named(name, 1);
   } else if (budget_named(name, 0)) {
     budget_named(name, 1);
+    if (!strcmp(name, "endpoint_budget")) {
+      payload_fallback();
+      unknown_maximum();
+      bulk_endpoints();
+    }
   } else if (lookup_rows(name) || claim_rows(name) || gone_named(name)) {
     ; /* ran */
   } else if (!strcmp(name, "stream_interface")) {
