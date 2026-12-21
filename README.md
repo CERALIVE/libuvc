@@ -197,6 +197,15 @@ content or the next EOF when none is open. It also fails the frame that a
 change of frame ID starts before any header shows the open frame continued,
 because the lost payload may have been that frame's first one.
 
+A bulk stream starts only if the first altsetting of its interface lists a
+bulk IN endpoint at the stream's exact address, direction bit included;
+otherwise `uvc_stream_start()` returns `UVC_ERROR_INVALID_MODE` before it
+allocates a request. The negotiated payload size is a byte count. A camera
+that answers 0 for it to `GET_MAX` sets no limit on its `GET_CUR` answer, and
+a 0 from `GET_CUR` keeps the size that was proposed; the frame descriptor's bit
+rate is never used instead. A camera that answers 0 to both cannot start:
+`uvc_stream_start()` returns `UVC_ERROR_INVALID_MODE`.
+
 Each bulk request asks for the negotiated payload size, so a request that
 starts on a payload carries exactly one. A bulk timeout that received nothing
 loses nothing, and one that filled the whole request cut nothing off. After
@@ -247,18 +256,37 @@ stopping or closing the stream ends the transfers. After an unplug, close the
 device too and open it again. `transfers_gone_bulk` and `transfers_gone_iso`
 cover this.
 
-Each loss that reaches the byte limit is also reported once as a warning on
-stderr; the end of the last transfer is not. Until the next frame is
-published, `uvc_stream_get_frame()` returns `UVC_ERROR_IO` without waiting, so
-a loop that ignores the error spins. A call that is already waiting wakes with
-the error. A frame published before the loss is still
+A stream is also lost when eight requests in a row end in a stall, as they do
+from a halted endpoint, whether or not they carried bytes. A request with any
+other result starts the count again; an empty request or a timeout is not a
+stall. The library keeps resubmitting and does not clear the halt.
+
+Only a loss that reaches the byte limit is also reported as a warning on
+stderr. Until the next frame is published, or the stream is restarted,
+`uvc_stream_get_frame()` returns `UVC_ERROR_IO` without waiting, so a loop
+that ignores the error spins. A frame published before the loss is still
 returned first, and a loss that a new frame ends before any poll saw it is
-returned once after that frame. A frame callback is only ever called with a
-frame, so a consumer that uses one sees silence and needs its own timeout. To
-recover, close and reopen the stream; opening it commits the format again,
-which starts the camera's stream. Stopping and starting the same handle also
-ends the loss and starts the count again, but an unknown payload start stays
-unknown.
+returned once after that frame. A call that is already waiting wakes when the
+stream is lost and returns the error. While transfers end one by one, it can
+first wake with success and no frame although others can still deliver: poll
+again. Stop is not a loss. A call waiting at Stop returns success with no
+frame, and one made after Stop returns `UVC_ERROR_INVALID_PARAM`. Make sure no
+thread still polls before closing the handle.
+
+By default a frame callback is only ever called with a frame, so a consumer
+that uses one sees silence and needs its own timeout. Pass
+`UVC_STREAM_NOTIFY_LOSS` as the flags of `uvc_start_streaming()` or
+`uvc_stream_start()` to also have it called with a NULL frame, on its usual
+thread, when a poll would report a loss. Check for NULL before reading the
+frame. Reports not yet delivered can merge into one, and stopping or
+restarting the stream drops them. Flags 0 and 1 (the reserved low bit) ask
+for no reports, and without a callback the flag changes nothing.
+
+To recover, close and reopen the stream; opening it commits the format again,
+which starts the camera's stream. From a callback, ask another thread to do
+it: the callback must not call libuvc. Stopping and starting the same handle
+also ends a reported loss and clears its count, while a count that has not
+reached a report is kept. An unknown payload start stays unknown either way.
 
 An isochronous transfer that times out or fails also lost whatever the camera
 sent after its last reported packet, so it fails the frame in progress or,
@@ -286,7 +314,11 @@ gaps count dropped attempts.
 A restart of the same stream handle counts from sequence 1 with nothing held,
 but stopping the host does not stop the camera. A bulk camera waits for
 requests and goes on where it was: a frame the stop interrupted fails, an
-unpaid loss still applies, and otherwise the next frame is delivered. An
+unpaid loss still applies, and otherwise the next frame is delivered. This
+holds even if the frame had only begun with a header-only payload: what
+follows with its frame ID is dropped, and a new ID starts a new frame. An
+empty EOF before the stop ends the frame, so the next payload starts a new
+one, even with the same ID. An
 isochronous camera keeps sending during the pause, so the first frame after a
 restart is always dropped: it may have begun unseen. The same holds after a
 start that failed once it had selected the streaming interface. A camera that

@@ -21,18 +21,48 @@ the upstream history, see `changelog.txt`.
   and the bytes of eight maximum-size frames pass without a published one, the
   library warns once on stderr, and `uvc_stream_get_frame()` returns
   `UVC_ERROR_IO` until a frame is published. Close and reopen the stream to
-  recover. Frame callbacks are unchanged: they are only called with a frame, so
-  they see silence.
+  recover. Frame callbacks receive only frames unless the stream was started
+  with `UVC_STREAM_NOTIFY_LOSS` (see Added).
 - **Polls report a running stream whose last transfer has ended.** After an
   unplug, or once libusb had refused to submit every request again,
   `uvc_stream_get_frame()` kept returning success without a frame, and a blocking
-  call could wait forever. It now returns `UVC_ERROR_IO`, after any frame not
-  polled yet, and wakes with it if it was waiting. Stopping or closing the
-  stream is not a loss, and a restart ends it.
+  call could wait forever. Once the last transfer ends, polls return any unread
+  frame first, then `UVC_ERROR_IO`. While transfers end one by one, a waiting
+  call can first return success with no frame. Stopping or closing the stream
+  is not a loss, and a restart ends it.
+- **Eight stalled requests in a row report a lost stream.** A halted endpoint
+  ends every request with a stall, often with no data, so the byte limit
+  counted nothing and polls kept returning success with no frame. The eighth
+  consecutive stall now reports the loss as the byte limit does, without the
+  stderr warning. A request with any other result starts the count again. The
+  library still resubmits and does not clear the halt.
+- **A restart keeps progress toward a loss report.** Stopping and starting the
+  same stream handle cleared the count of dropped bytes, so a program that
+  restarted it often enough never saw a report. A restart now clears the counts
+  of bytes and stalls only after a loss was reported.
 - **A restart of the same stream handle never delivers the end of a frame whose
   start it missed.** Stopping the host does not stop the camera.
+- **A payload size of 0 is no longer replaced by the descriptor's bit rate.**
+  When the camera answered 0 for `dwMaxPayloadTransferSize`, the probe used the
+  frame's `dwMaxBitRate`, which counts bits per second, as the payload size in
+  bytes that sizes bulk requests and picks the isochronous altsetting. A 0 from
+  `GET_MAX` now sets no limit on the camera's `GET_CUR` answer, and a 0 from
+  `GET_CUR` keeps the size that was proposed. A camera that answers 0 to both
+  now fails to start with `UVC_ERROR_INVALID_MODE`. This replaces the
+  descriptor part of the A7 fallback in ceralive-v0.0.7.3.
 
 ### Added
+
+- **Opt-in loss reports for frame callbacks.** `libuvc.h` adds
+  `UVC_STREAM_NOTIFY_LOSS` (0x02). Pass it as the flags of
+  `uvc_start_streaming()` or `uvc_stream_start()`, and the frame callback is
+  also called with a NULL frame, on its usual thread, when a poll would report
+  a loss: the byte limit, eight stalled requests or the end of the last
+  transfer. Reports not yet delivered can merge into one, and stopping or
+  restarting the stream drops them. Check for NULL before reading the frame,
+  and ask another thread to reopen the stream: the callback must not call
+  libuvc. Flags 0 and 1 (the reserved low bit) still deliver only frames, and
+  nothing else in the ABI changes.
 
 - **`uvc_get_stream_ctrl_format_size_interval()` requests one exact frame
   interval.** Whole frames per second cannot name 29.97 (333667) or 59.94
@@ -88,6 +118,26 @@ the upstream history, see `changelog.txt`.
   builds and tests the `OFF` variant too.
 
 ### Fixed
+
+- **Stopping a stream leaves no request or poll behind.** A request that
+  completed while `uvc_stream_stop()` ran could be submitted again after Stop
+  had cancelled the others. An untimed `uvc_stream_get_frame()` could sleep
+  forever if it checked the stream just before Stop, or while a start was
+  failing. Resubmission and the poll's check now hold the lock under which
+  Stop and start change the stream's state. A poll already waiting returns
+  success with no frame when the stream stops, and a later one returns
+  `UVC_ERROR_INVALID_PARAM`.
+
+- **Polls keep returning frames after the frame sequence wraps.** The 32-bit
+  sequence number goes from 4294967295 to 0 after about 2.3 years at 60 frames
+  per second, and `uvc_stream_get_frame()` compared it with less-than, so it
+  stopped returning frames. It now only checks that the number changed.
+
+- **A bulk stream starts only on a bulk IN endpoint of its interface.**
+  `uvc_stream_start()` submitted requests to the stream's endpoint address even
+  when the interface did not list it, or listed it as an OUT or interrupt
+  endpoint. It now returns `UVC_ERROR_INVALID_MODE` before allocating a request.
+  The address must match exactly, including its direction bit.
 
 - **Unusual descriptors are refused instead of crashing the caller.**
   `uvc_get_stream_ctrl_format_size()` divided by zero when an interval range had a
