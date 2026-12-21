@@ -292,7 +292,7 @@ struct uvc_stream_handle {
   uint8_t streamed; /* An isochronous start let the camera begin before. */
   uint8_t restarted; /* No readable header since the last start. */
   uint8_t short_header_logged;
-  uint8_t lost; /* Too many bytes without a published picture; read it under cb_mutex. */
+  uint8_t lost; /* Too many bytes without a picture, or no transfer left; read it under cb_mutex. */
   uint8_t loss_unpolled; /* No poll has returned the last loss; read it under cb_mutex. */
   uint64_t silent_bytes; /* Received since the last published picture. */
   uint32_t seq, hold_seq;

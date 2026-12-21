@@ -1257,6 +1257,36 @@ static int submit_stream_transfer(struct libusb_transfer *transfer) {
   return libusb_submit_transfer(transfer);
 }
 
+/* Frees a transfer that won't be submitted again, and wakes whoever waits for
+ * a picture or for the slots to drain. Once the last one is gone no picture
+ * can follow, so a stream that still runs is lost until it is started again.
+ * A stop clears running under cb_mutex before it cancels anything, so the end
+ * of its transfers is no loss. */
+static void retire_transfer(uvc_stream_handle_t *strmh, struct libusb_transfer *transfer) {
+  int i, found = 0, live = 0;
+
+  pthread_mutex_lock(&strmh->cb_mutex);
+  for (i = 0; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
+    if (strmh->transfers[i] == transfer) {
+      strmh->transfers[i] = NULL;
+      found = 1;
+    } else if (strmh->transfers[i]) {
+      live = 1;
+    }
+  }
+  if (found) {
+    UVC_DEBUG("Freeing transfer %p", (void *) transfer);
+    free(transfer->buffer);
+    libusb_free_transfer(transfer);
+  } else {
+    UVC_DEBUG("transfer %p not found; not freeing!", (void *) transfer);
+  }
+  if (strmh->running && !live)
+    strmh->lost = 1;
+  pthread_cond_broadcast(&strmh->cb_cond);
+  pthread_mutex_unlock(&strmh->cb_mutex);
+}
+
 /** @internal
  * @brief Stream transfer callback
  *
@@ -1267,8 +1297,6 @@ static int submit_stream_transfer(struct libusb_transfer *transfer) {
  */
 void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
   uvc_stream_handle_t *strmh = transfer->user_data;
-
-  int resubmit = 1;
 
   switch (transfer->status) {
   case LIBUSB_TRANSFER_COMPLETED:
@@ -1284,85 +1312,18 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
     break;
   case LIBUSB_TRANSFER_CANCELLED: 
   case LIBUSB_TRANSFER_ERROR:
-  case LIBUSB_TRANSFER_NO_DEVICE: {
-    int i;
+  case LIBUSB_TRANSFER_NO_DEVICE:
     UVC_DEBUG("not retrying transfer, status = %d", transfer->status);
     if (transfer->num_iso_packets)
       receive_unit(strmh, NULL, 0, UNIT_FAILED); /* Its packets go with the slot. */
     else
       receive_bulk(strmh, transfer);
-    pthread_mutex_lock(&strmh->cb_mutex);
-
-    /* Mark transfer as deleted. */
-    for(i=0; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
-      if(strmh->transfers[i] == transfer) {
-        UVC_DEBUG("Freeing transfer %d (%p)", i, transfer);
-        free(transfer->buffer);
-        libusb_free_transfer(transfer);
-        strmh->transfers[i] = NULL;
-        break;
-      }
-    }
-    if(i == LIBUVC_NUM_TRANSFER_BUFS ) {
-      UVC_DEBUG("transfer %p not found; not freeing!", transfer);
-    }
-
-    resubmit = 0;
-
-    pthread_cond_broadcast(&strmh->cb_cond);
-    pthread_mutex_unlock(&strmh->cb_mutex);
-
-    break;
+    retire_transfer(strmh, transfer);
+    return;
   }
-  }
-  
-  if ( resubmit ) {
-    if ( strmh->running ) {
-      int libusbRet = submit_stream_transfer(transfer);
-      if (libusbRet < 0)
-      {
-        int i;
-        pthread_mutex_lock(&strmh->cb_mutex);
 
-        /* Mark transfer as deleted. */
-        for (i = 0; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
-          if (strmh->transfers[i] == transfer) {
-            UVC_DEBUG("Freeing failed transfer %d (%p)", i, transfer);
-            free(transfer->buffer);
-            libusb_free_transfer(transfer);
-            strmh->transfers[i] = NULL;
-            break;
-          }
-        }
-        if (i == LIBUVC_NUM_TRANSFER_BUFS) {
-          UVC_DEBUG("failed transfer %p not found; not freeing!", transfer);
-        }
-
-        pthread_cond_broadcast(&strmh->cb_cond);
-        pthread_mutex_unlock(&strmh->cb_mutex);
-      }
-    } else {
-      int i;
-      pthread_mutex_lock(&strmh->cb_mutex);
-
-      /* Mark transfer as deleted. */
-      for(i=0; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
-        if(strmh->transfers[i] == transfer) {
-          UVC_DEBUG("Freeing orphan transfer %d (%p)", i, transfer);
-          free(transfer->buffer);
-          libusb_free_transfer(transfer);
-          strmh->transfers[i] = NULL;
-          break;
-        }
-      }
-      if(i == LIBUVC_NUM_TRANSFER_BUFS ) {
-        UVC_DEBUG("orphan transfer %p not found; not freeing!", transfer);
-      }
-
-      pthread_cond_broadcast(&strmh->cb_cond);
-      pthread_mutex_unlock(&strmh->cb_mutex);
-    }
-  }
+  if (!strmh->running || submit_stream_transfer(transfer) < 0)
+    retire_transfer(strmh, transfer);
 }
 
 /** Begin streaming video from the camera into the callback function.
@@ -1813,7 +1774,6 @@ uvc_error_t uvc_stream_start(
     ret = UVC_ERROR_IO;
     goto fail;
   }
-  pthread_mutex_unlock(&strmh->cb_mutex);
   ret = UVC_SUCCESS;
   goto release_unsubmitted;
 fail:
@@ -1822,8 +1782,10 @@ fail:
   strmh->user_ptr = NULL;
   if (alt_selected)
     libusb_set_interface_alt_setting(strmh->devh->usb_devh, interface_id, 0);
+  pthread_mutex_lock(&strmh->cb_mutex);
   transfer_id = 0;
 release_unsubmitted:
+  /* cb_mutex is held: no completion may count an unsubmitted slot as live. */
   for (; transfer_id < num_transfer_bufs; ++transfer_id) {
     transfer = strmh->transfers[transfer_id];
     if (transfer) {
@@ -1832,6 +1794,7 @@ release_unsubmitted:
       strmh->transfers[transfer_id] = NULL;
     }
   }
+  pthread_mutex_unlock(&strmh->cb_mutex);
   UVC_EXIT(ret);
   return ret;
 }

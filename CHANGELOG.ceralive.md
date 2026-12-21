@@ -23,6 +23,12 @@ the upstream history, see `changelog.txt`.
   `UVC_ERROR_IO` until a frame is published. Close and reopen the stream to
   recover. Frame callbacks are unchanged: they are only called with a frame, so
   they see silence.
+- **Polls report a running stream whose last transfer has ended.** After an
+  unplug, or once libusb had refused to submit every request again,
+  `uvc_stream_get_frame()` kept returning success without a frame, and a blocking
+  call could wait forever. It now returns `UVC_ERROR_IO`, after any frame not
+  polled yet, and wakes with it if it was waiting. Stopping or closing the
+  stream is not a loss, and a restart ends it.
 - **A restart of the same stream handle never delivers the end of a frame whose
   start it missed.** Stopping the host does not stop the camera.
 
