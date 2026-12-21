@@ -270,7 +270,7 @@ if(BUILD_TESTING)
     PROPERTIES TIMEOUT 2)
   foreach(case_name h264 h265 near_match probe_set_error probe_get_error
       interface_fallback exact_interval exact_refusal exact_competing exact_readback
-      integer_rates integer_refusal)
+      exact_set_error exact_get_error integer_rates integer_refusal)
     add_test(NAME libuvc.negotiation.${case_name}
       COMMAND uvc_negotiation_assertions --case ${case_name})
   endforeach()

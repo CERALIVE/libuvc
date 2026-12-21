@@ -89,19 +89,20 @@ Linux CTest suite. Configure, build, inspect, and run its static build with:
       -DBUILD_TESTING=ON
     cmake --build build/regression --parallel
     ctest --test-dir build/regression --show-only=json-v1 \
-      | jq -e '.tests | length == 103'
+      | jq -e '.tests | length == 105'
     ctest --test-dir build/regression --output-on-failure --no-tests=error
 
-The 103 cases are grouped as descriptor (19: `h264`, `h265`,
+The 105 cases are grouped as descriptor (19: `h264`, `h265`,
 `truncated_format`, `truncated_frame`, `degenerate_h26x`,
 `scanner_vc_header_short`, `scanner_vc_oversized`, `scanner_vc_zero`,
 `scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`,
 `interface_numbers`, `missing_altsetting`, `descriptor_lengths`,
 `missing_format`, `foreign_descriptor`, `high_values`, `diag_intervals`,
 `format_intervals`),
-negotiation (12: `h264`, `h265`, `near_match`, `probe_set_error`,
+negotiation (14: `h264`, `h265`, `near_match`, `probe_set_error`,
 `probe_get_error`, `interface_fallback`, `exact_interval`, `exact_refusal`,
-`exact_competing`, `exact_readback`, `integer_rates`, `integer_refusal`),
+`exact_competing`, `exact_readback`, `exact_set_error`, `exact_get_error`,
+`integer_rates`, `integer_refusal`),
 transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (50:
 `raw`, `compressed`, `metadata`, `image`,
 `wait_image`, `meta_failure`, `callback`, `open_buffers`, `sync`, `transfer`,
@@ -130,7 +131,7 @@ reattach (9: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 (1: `reopen_services_events`).
 
 The ten guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
-`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 93 guard-independent cases, and CI
+`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 95 guard-independent cases, and CI
 runs that configuration too so a rollback stays a real rollback. Four of the
 reattach cases really do `SIGKILL` a forked victim process — that is the point,
 since the defect is defined by cleanup code never running. One of those four
@@ -163,7 +164,9 @@ claims no interface and sends nothing to the camera.
 
 Success does not confirm the interval. The control block returns the one the
 camera answered with, which can differ from the request; 0 means that the camera
-gave none. Compare it before relying on the rate.
+gave none. Compare it before relying on the rate. A stream opened with that 0
+commits an interval of 0, and the camera may then choose its own rate or refuse:
+put the requested interval back into `dwFrameInterval` first, or give the mode up.
 
 With whole rates, 0 takes the first listed interval. A frame descriptor whose
 range cannot answer is passed over: the rate is 0, or the range has a step of 0

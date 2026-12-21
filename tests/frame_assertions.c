@@ -325,8 +325,10 @@ int __wrap_libusb_release_interface(libusb_device_handle *h, int i) {
   return 0;
 }
 
+static uint32_t also_held; /* claims that outlive the one being released */
+
 int __wrap_libusb_attach_kernel_driver(libusb_device_handle *h, int i) {
-  CHECK(h == dev.usb_devh && i == ctrl.bInterfaceNumber && !dev.claimed);
+  CHECK(h == dev.usb_devh && i == ctrl.bInterfaceNumber && dev.claimed == also_held);
   ++attaches;
   return 0;
 }
@@ -4613,8 +4615,34 @@ static void claim_number(int n) {
   dev.claimed = 0;
 }
 
+/* Two interfaces held at once, in both orders: neither claim nor release may
+ * take the other's bit for its own. */
+static void claim_pair(int first, int second) {
+  detaches = claims = releases = attaches = 0;
+  ctrl.bInterfaceNumber = first;
+  CHECK(uvc_claim_if(&dev, first) == UVC_SUCCESS && dev.claimed == 1u << first);
+  ctrl.bInterfaceNumber = second;
+  CHECK(uvc_release_if(&dev, second) == UVC_SUCCESS && !releases && !attaches);
+  CHECK(uvc_claim_if(&dev, second) == UVC_SUCCESS && detaches == 2 && claims == 2);
+  CHECK(dev.claimed == (1u << first | 1u << second));
+  also_held = 1u << first;
+  CHECK(uvc_release_if(&dev, second) == UVC_SUCCESS && dev.claimed == 1u << first);
+  CHECK(releases == 1 && attaches == 1);
+  also_held = 0;
+  ctrl.bInterfaceNumber = first;
+  CHECK(uvc_release_if(&dev, first) == UVC_SUCCESS && !dev.claimed);
+  CHECK(releases == 2 && attaches == 2 && detaches == 2 && claims == 2);
+}
+
 static int claim_rows(const char *name) {
   int rows = 0;
+  if (!strcmp(name, "claim_numbers") || !strcmp(name, "claim_pairs")) {
+    ++rows;
+    for (int first = 0; first < 32; ++first)
+      for (int second = 0; second < 32; ++second)
+        if (first != second)
+          claim_pair(first, second);
+  }
   for (size_t i = 0; i < sizeof(claim_numbers) / sizeof(claim_numbers[0]); ++i)
     if (!strcmp(name, "claim_numbers") || !strcmp(name, claim_numbers[i].name)) {
       ++rows;
