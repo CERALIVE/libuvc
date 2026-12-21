@@ -514,6 +514,8 @@ uvc_frame_desc_t *uvc_find_frame_desc(uvc_device_handle_t *devh,
  *   over: it has an interval range, and the rate is 0, or the range has a step of
  *   0 and the rate is inside it but not its minimum interval. Nothing is claimed
  *   or sent for a frame that is passed over.
+ *   The claim's error, such as UVC_ERROR_BUSY, if the streaming interface cannot
+ *   be claimed. Nothing is sent then.
  */
 uvc_error_t uvc_get_stream_ctrl_format_size(
     uvc_device_handle_t *devh,
@@ -556,7 +558,9 @@ uvc_error_t uvc_get_stream_ctrl_format_size(
 
         ctrl->bInterfaceNumber = stream_if->bInterfaceNumber;
         UVC_DEBUG("claiming streaming interface %d", stream_if->bInterfaceNumber );
-        uvc_claim_if(devh, ctrl->bInterfaceNumber);
+        uvc_error_t claimed = uvc_claim_if(devh, ctrl->bInterfaceNumber);
+        if (claimed != UVC_SUCCESS)
+          return claimed;
         /* get the max values */
         uvc_query_stream_ctrl( devh, ctrl, 1, UVC_GET_MAX);
 

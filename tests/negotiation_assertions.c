@@ -498,7 +498,8 @@ static int check_integer_rates(void) {
 
 /* Whole rates that a range cannot answer by dividing: rate 0, and a step of 0.
  * Requests that never needed the step, and rate 0 in a list, keep their answer.
- * Such a frame is passed over, so a second one of the same size can still serve. */
+ * Such a frame is passed over, so a second one of the same size can still serve.
+ * A claim that fails ends the request with its error before the camera is asked. */
 static const struct refusal_row {
   const char *name;
   int fps;
@@ -506,6 +507,7 @@ static const struct refusal_row {
   uint32_t next[4]; /* what frame 2 lists, if there is one */
   uvc_error_t result;
   uint32_t sent; /* the interval requested, 0 if none */
+  int claim; /* the claim's result */
 } refusals[] = {
   {"rate_no_step", 30, .range = {166666, 400000, 0}, .result = UVC_ERROR_INVALID_PARAM},
   {"rate_no_step_max", 25, .range = {166666, 400000, 0}, .result = UVC_ERROR_INVALID_PARAM},
@@ -517,6 +519,8 @@ static const struct refusal_row {
   {"rate_zero_stepped", 0, .range = {166666, 400000, 1}, .result = UVC_ERROR_INVALID_PARAM},
   {"rate_zero_single", 0, .range = {333333, 333333, 0}, .result = UVC_ERROR_INVALID_PARAM},
   {"rate_zero_listed", 0, .list = {400000, 333333}, .sent = 400000},
+  {"rate_busy_interface", 30, .list = {333333}, .claim = LIBUSB_ERROR_BUSY, .result = UVC_ERROR_BUSY},
+  {"rate_unplugged", 30, .range = {166666, 400000, 1}, .claim = LIBUSB_ERROR_NO_DEVICE, .result = UVC_ERROR_NO_DEVICE},
   {"rate_no_step_then_listed", 30, .range = {166666, 400000, 0}, .next = {333333}, .sent = 333333},
   {"rate_no_step_then_other", 30, .range = {166666, 400000, 0}, .next = {400000}, .result = UVC_ERROR_INVALID_PARAM},
   {"rate_zero_then_listed", 0, .range = {166666, 400000, 1}, .next = {400000}, .sent = 400000},
@@ -543,6 +547,7 @@ static int check_refusal(const struct refusal_row *r) {
   if (r->next[0])
     DL_APPEND(formats[0].frame_descs, &second);
   reset_mock(MOCK_SUCCESS);
+  claim_result = r->claim;
   memset(&ctrl, 0x5a, sizeof(ctrl));
   memcpy(&before, &ctrl, sizeof(ctrl));
   result = uvc_get_stream_ctrl_format_size(&devh, &ctrl, UVC_FRAME_FORMAT_H264,
@@ -556,6 +561,9 @@ static int check_refusal(const struct refusal_row *r) {
   if (result == UVC_ERROR_INVALID_PARAM && !r->next[0]) {
     CHECK(!call_count && !detaches && !claims && !devh.claimed);
     CHECK(!memcmp(&ctrl, &before, sizeof(ctrl)));
+  } else if (r->claim) {
+    /* The driver is given back and nothing is sent. */
+    CHECK(!call_count && claims == 1 && detaches == 1 && attaches == 1 && !devh.claimed);
   } else {
     CHECK(call_count == (r->sent ? 3 : 1) && claims == 1 && devh.claimed == 1U << 2);
   }

@@ -167,6 +167,9 @@ range cannot answer is passed over: the rate is 0, or the range has a step of 0
 and the rate is inside it but not its minimum. If no other descriptor of that size
 serves the rate, the call returns `UVC_ERROR_INVALID_PARAM`. Older builds divided
 by zero here, which ended the process on x86; on AArch64 they skipped the frame.
+If the streaming interface cannot be claimed, for example because another
+program holds it, the call returns the claim's error, such as `UVC_ERROR_BUSY`,
+and sends nothing to the camera. Older builds sent the probe anyway.
 
 Upstream libuvc and older builds of this fork do not have the function. Detect it
 with a link check, as for `uvc_set_transfer_buffers()`.

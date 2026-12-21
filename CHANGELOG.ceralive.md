@@ -119,6 +119,13 @@ the upstream history, see `changelog.txt`.
 
 ### Fixed
 
+- **`uvc_get_stream_ctrl_format_size()` stops at a failed claim.** It ignored
+  a streaming interface it could not claim, for example one another program
+  held, and still sent the probe, so it could return success for an interface
+  this process does not hold. It now returns the claim's error, such as
+  `UVC_ERROR_BUSY` or `UVC_ERROR_NO_DEVICE`, and sends nothing, as
+  `uvc_get_stream_ctrl_format_size_interval()` already did.
+
 - **Stopping a stream leaves no request or poll behind.** A request that
   completed while `uvc_stream_stop()` ran could be submitted again after Stop
   had cancelled the others. An untimed `uvc_stream_get_frame()` could sleep
