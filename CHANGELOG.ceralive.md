@@ -175,7 +175,8 @@ the upstream history, see `changelog.txt`.
   crashed the caller, and most descriptor parsers read past a short descriptor.
   Interfaces are now found by number, and a descriptor too short for its fields
   makes the open return `UVC_ERROR_INVALID_DEVICE`. A broken still image
-  descriptor is ignored, and so is one that is not class-specific.
+  descriptor is ignored, and so is one that is not class-specific. Closing a camera
+  also frees its selector units, which were leaked.
 
 - **A stream takes its limits and packet size from its own interface and
   endpoint.** A camera that reports no frame size or payload limit got the one of
