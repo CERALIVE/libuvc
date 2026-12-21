@@ -269,9 +269,9 @@ device too and open it again. `transfers_gone_bulk` and `transfers_gone_iso`
 cover this.
 
 A stream is also lost when eight requests in a row end in a stall, as they do
-from a halted endpoint, whether or not they carried bytes. A request with any
-other result starts the count again; an empty request or a timeout is not a
-stall. The library keeps resubmitting and does not clear the halt.
+from a halted endpoint, whether or not they carried bytes. A request that
+completes, times out or overflows starts the count again; an empty request or a
+timeout is not a stall. The library keeps resubmitting and does not clear the halt.
 
 Only a loss that reaches the byte limit is also reported as a warning on
 stderr. Until the next frame is published, or the stream is restarted,

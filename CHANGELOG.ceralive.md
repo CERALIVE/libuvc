@@ -34,8 +34,8 @@ the upstream history, see `changelog.txt`.
   ends every request with a stall, often with no data, so the byte limit
   counted nothing and polls kept returning success with no frame. The eighth
   consecutive stall now reports the loss as the byte limit does, without the
-  stderr warning. A request with any other result starts the count again. The
-  library still resubmits and does not clear the halt.
+  stderr warning. A request that completes, times out or overflows starts the
+  count again. The library still resubmits and does not clear the halt.
 - **A restart keeps progress toward a loss report.** Stopping and starting the
   same stream handle cleared the count of dropped bytes, so a program that
   restarted it often enough never saw a report. A restart now clears the counts
