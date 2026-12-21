@@ -1714,6 +1714,11 @@ static void restart(int late) {
     CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_ERROR_BUSY);
     CHECK(s->hold_seq == 3 && s->seq == 5 && !releases && !attaches);
     printf("timeout: pending and drained quarantine busy; retained until process exit\n");
+    /* Only process exit frees a quarantined handle. Its transfers have drained,
+     * so hand it back to the normal close to free it for the leak check. */
+    dev.has_quarantined_stream = 0;
+    DL_APPEND(dev.streams, s);
+    close_stream(s);
     return;
   }
   drain_transfers();
