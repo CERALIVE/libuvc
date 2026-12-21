@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 uvc_error_t uvc_parse_vs_frame_format(uvc_streaming_interface_t *,
                                       const unsigned char *, size_t);
@@ -17,6 +18,14 @@ uvc_error_t uvc_parse_vs(uvc_device_t *, uvc_device_info_t *,
                          uvc_streaming_interface_t *,
                          const unsigned char *, size_t);
 void uvc_free_device_info(uvc_device_info_t *);
+void uvc_print_frameformats(uvc_device_handle_t *);
+
+uvc_error_t __wrap_uvc_get_device_descriptor(uvc_device_t *device,
+                                             uvc_device_descriptor_t **desc) {
+  (void) device;
+  *desc = calloc(1, sizeof(**desc));
+  return *desc ? UVC_SUCCESS : UVC_ERROR_NO_MEM;
+}
 
 int __wrap_libusb_get_device_descriptor(
     libusb_device *device, struct libusb_device_descriptor *descriptor) {
@@ -495,6 +504,76 @@ static int check_rows(const char *name) {
   return failed ? -1 : rows;
 }
 
+/* Four-byte fields with the top bit set. Decoding them must not shift into the
+ * sign bit of an int, which only an undefined-behaviour sanitizer reports. */
+static int check_high_values(void) {
+  unsigned char header[12] = {12, 0x24, UVC_VC_HEADER, 0x10, 0x01};
+  unsigned char block[38] = {38, 0x24, UVC_VS_FRAME_MJPEG, 1};
+  uvc_device_info_t info = {0};
+  uvc_format_desc_t format = {.prev = &format};
+  uvc_streaming_interface_t stream_if = {.format_descs = &format};
+  uvc_frame_desc_t *frame;
+
+  put_u32(header + 7, 0x80000000u);
+  CHECK(uvc_parse_vc(NULL, &info, header, sizeof(header)) == UVC_SUCCESS);
+  CHECK(info.ctrl_if.dwClockFrequency == 0x80000000u);
+
+  put_u32(block + 13, UINT32_MAX);
+  put_u32(block + 26, 0x80000000u);
+  put_u32(block + 30, UINT32_MAX);
+  put_u32(block + 34, 0x80000001u);
+  CHECK(uvc_parse_vs(NULL, &info, &stream_if, block, sizeof(block)) == UVC_SUCCESS);
+  frame = format.frame_descs;
+  CHECK(frame != NULL && frame->dwMaxBitRate == UINT32_MAX);
+  CHECK(frame->dwMinFrameInterval == 0x80000000u);
+  CHECK(frame->dwMaxFrameInterval == UINT32_MAX);
+  CHECK(frame->dwFrameIntervalStep == 0x80000001u);
+  free(frame);
+  return EXIT_SUCCESS;
+}
+
+/* A camera can leave every interval at 0. Both listings still describe it, and a
+ * rate of 0 is what they already print for an interval above one second. */
+static int check_zero_intervals(int formats_only) {
+  uvc_frame_desc_t frames[2] = {
+    {0}, {.dwDefaultFrameInterval = 333333, .dwMinFrameInterval = 166666,
+          .dwMaxFrameInterval = 0x80000000u, .dwFrameIntervalStep = 100000}
+  };
+  uvc_format_desc_t format = {.bDescriptorSubtype = UVC_VS_FORMAT_MJPEG};
+  uvc_streaming_interface_t stream_if = {.format_descs = &format};
+  uvc_device_info_t info = {.stream_ifs = &stream_if};
+  uvc_device_handle_t handle = {.info = &info};
+  char text[4096] = {0};
+  FILE *out = tmpfile();
+  int saved;
+
+  CHECK(out != NULL);
+  DL_APPEND(format.frame_descs, &frames[0]);
+  DL_APPEND(format.frame_descs, &frames[1]);
+  info.ctrl_if.bcdUVC = 0x0110;
+  if (formats_only) {
+    fflush(stdout);
+    saved = dup(STDOUT_FILENO);
+    CHECK(saved >= 0 && dup2(fileno(out), STDOUT_FILENO) >= 0);
+    uvc_print_frameformats(&handle);
+    fflush(stdout);
+    CHECK(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
+  } else {
+    uvc_print_diag(&handle, out);
+  }
+  rewind(out);
+  CHECK(fread(text, 1, sizeof(text) - 1, out) > 0);
+  fclose(out);
+  CHECK(strstr(text, "default interval: 1/0\n") != NULL);
+  CHECK(strstr(text, "min interval[0] = 1/0\n") != NULL);
+  CHECK(strstr(text, "max interval[0] = 1/0\n") != NULL);
+  CHECK(strstr(text, "default interval: 1/30\n") != NULL);
+  CHECK(strstr(text, "min interval[166666] = 1/60\n") != NULL);
+  CHECK(strstr(text, "max interval[2147483648] = 1/0\n") != NULL);
+  CHECK(strstr(text, "interval step[100000] = 1/100\n") != NULL);
+  return EXIT_SUCCESS;
+}
+
 int main(int argc, char **argv) {
   int rows;
 
@@ -521,6 +600,12 @@ int main(int argc, char **argv) {
     return check_scanner_vc_zero();
   if (strcmp(argv[2], "scanner_vc_header_short") == 0)
     return check_scanner_vc_header_short();
+  if (strcmp(argv[2], "high_values") == 0)
+    return check_high_values();
+  if (strcmp(argv[2], "diag_intervals") == 0)
+    return check_zero_intervals(0);
+  if (strcmp(argv[2], "format_intervals") == 0)
+    return check_zero_intervals(1);
   if ((rows = check_rows(argv[2])) != 0)
     return rows > 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   fprintf(stderr, "unknown case: %s\n", argv[2]);

@@ -109,9 +109,12 @@ jobs:
             ([.tests[].name] | sort) == ([
               "libuvc.descriptor.degenerate_h26x",
               "libuvc.descriptor.descriptor_lengths",
+              "libuvc.descriptor.diag_intervals",
               "libuvc.descriptor.foreign_descriptor",
+              "libuvc.descriptor.format_intervals",
               "libuvc.descriptor.h264",
               "libuvc.descriptor.h265",
+              "libuvc.descriptor.high_values",
               "libuvc.descriptor.interface_numbers",
               "libuvc.descriptor.missing_altsetting",
               "libuvc.descriptor.missing_format",
@@ -207,7 +210,7 @@ jobs:
               "libuvc.reattach.detach_failure_leaves_nothing_armed",
               "libuvc.race.close_races_status_callback",
               "libuvc.event_thread.reopen_services_events"
-            ] | sort) and (.tests | length == 100)
+            ] | sort) and (.tests | length == 103)
           ' "$result_dir/inventory.json" \
             2>&1 | tee "$result_dir/inventory-check.log"
 
@@ -261,7 +264,7 @@ jobs:
           inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
           ctest --test-dir build-noguard --show-only=json-v1 \
             | jq -e --slurpfile full "$inventory" '
-                     (.tests | length == 90)
+                     (.tests | length == 93)
                      and (([.tests[].name] | sort) ==
                           ([$full[0].tests[].name | select(
                             (startswith("libuvc.reattach.") or
@@ -319,14 +322,14 @@ jobs:
       - name: Build
         run: cmake --build build/tsan --parallel
 
-      # Scoped to the concurrent teardown cases on purpose: the frame
+      # Scoped to the cases that share a handle or context between threads: the frame
       # and transfer suites --wrap free(), which a sanitized build
       # replaces, so routing those calls back to __real_free would report a
       # mismatched allocator rather than anything about this code.
-      - name: Run teardown, race and reattach cases under TSan
+      - name: Run teardown, race, reattach and event thread cases under TSan
         run: |
-          ctest --test-dir build/tsan --output-on-failure \
-            -R 'libuvc\.(teardown|race|reattach)\.'
+          ctest --test-dir build/tsan --output-on-failure --no-tests=error \
+            -R 'libuvc\.(teardown|race|reattach|event_thread)\.'
 
       - name: Fail on any ThreadSanitizer report
         run: |
@@ -338,3 +341,37 @@ jobs:
             exit 1
           fi
           echo "PASS: no ThreadSanitizer reports"
+
+  # Our compilers give the expected value for some undefined operations, such as
+  # a shift into the sign bit of an int, so the assertions alone cannot see them.
+  undefined-behavior-sanitizer:
+    name: UndefinedBehaviorSanitizer (full suite)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y \
+            build-essential cmake pkg-config libusb-1.0-0-dev libjpeg-dev
+
+      - name: Configure with -fsanitize=undefined
+        run: |
+          cmake -S . -B build/ubsan \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_BUILD_TARGET=Static \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_EXAMPLE=OFF \
+            -DBUILD_TEST=OFF \
+            -DBUILD_TESTING=ON \
+            -DLIBUVC_SANITIZE=undefined
+
+      - name: Build
+        run: cmake --build build/ubsan --parallel
+
+      # A report ends the test process with an error, see CMakeLists.txt.
+      - name: Run the whole suite under UBSan
+        run: ctest --test-dir build/ubsan --output-on-failure --no-tests=error

@@ -175,7 +175,9 @@ the upstream history, see `changelog.txt`.
   crashed the caller, and most descriptor parsers read past a short descriptor.
   Interfaces are now found by number, and a descriptor too short for its fields
   makes the open return `UVC_ERROR_INVALID_DEVICE`. A broken still image
-  descriptor is ignored, and so is one that is not class-specific. Closing a camera
+  descriptor is ignored, and so is one that is not class-specific.
+  `uvc_print_diag()` divided by zero for an interval of 0; it now prints a rate
+  of `1/0`, as it already did for intervals above one second. Closing a camera
   also frees its selector units, which were leaked.
 
 - **A stream takes its limits and packet size from its own interface and
