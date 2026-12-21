@@ -290,6 +290,10 @@ if(BUILD_TESTING)
       COMMAND uvc_frame_assertions --case ${case_name})
     set_tests_properties(libuvc.frame.${case_name} PROPERTIES TIMEOUT 5)
   endforeach()
+  # cost_bulk replays 231,336 single losses, each through a stream open, start,
+  # stop and close. That takes about a second of CPU in a Debug build, and a
+  # slow shared runner needed more than 5 s. Bound it for a hang, not the work.
+  set_tests_properties(libuvc.frame.cost_bulk PROPERTIES TIMEOUT 60)
   foreach(case_name
       status_xfer_stops_before_control_release
       every_claimed_interface_released_control_last
