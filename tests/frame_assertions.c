@@ -2669,6 +2669,44 @@ static void notify_loss(uvc_stream_handle_t *s) {
   alarm(0);
 }
 
+/* The low bit is reserved, not the opt-in: the same losses reach no callback. */
+static void picture_only(uvc_frame_t *frame, void *arg) {
+  (void) arg;
+  CHECK(frame && !callbacks);
+  check_picture(frame, 2, 12);
+  ++callbacks;
+  rendezvous();
+}
+
+static int loss_pending(uvc_stream_handle_t *s) {
+  CHECK(!pthread_mutex_lock(&s->cb_mutex));
+  int pending = s->lost && s->loss_unpolled;
+  CHECK(!pthread_mutex_unlock(&s->cb_mutex));
+  return pending;
+}
+
+static void reserved_bit(uvc_stream_handle_t *s) {
+  waiting = NULL;
+  close_stream(s);
+  alarm(3);
+  CHECK(!pthread_barrier_init(&gate, NULL, 2));
+  callbacks = 0;
+  s = open_stream();
+  CHECK(uvc_stream_start(s, picture_only, s, 1) == UVC_SUCCESS);
+  for (int i = 0; i < LOST_AT; ++i)
+    full_payload(LIBUSB_TRANSFER_COMPLETED, UVC_STREAM_ERR, 11, 16);
+  CHECK(loss_pending(s));
+  send_packet(UVC_STREAM_EOF, 11);
+  send_packet(UVC_STREAM_FID | UVC_STREAM_EOF, 12);
+  rendezvous();
+  unplug();
+  unplug();
+  CHECK(loss_pending(s));
+  CHECK(uvc_stream_stop(s) == UVC_SUCCESS && callbacks == 1);
+  CHECK(!pthread_barrier_destroy(&gate));
+  alarm(0);
+}
+
 static const struct lost_row {
   const char *name;
   void (*run)(uvc_stream_handle_t *);
@@ -2692,6 +2730,7 @@ static const struct lost_row {
   {"l17 a healthy camera with long headers is not reported lost", lost_nothing},
   {"l18 consecutive stalled requests report loss even without data", stall_run},
   {"l19 opted-in callbacks receive loss, recovery and unplug", notify_loss},
+  {"l20 the reserved low bit asks for no loss report", reserved_bit},
 };
 
 static int lost_named(const char *name, int run) {
