@@ -11,6 +11,12 @@ uvc_error_t uvc_parse_vs_frame_frame(uvc_streaming_interface_t *,
                                      const unsigned char *, size_t);
 uvc_error_t uvc_scan_control(uvc_device_handle_t *, uvc_device_info_t *);
 uvc_error_t uvc_scan_streaming(uvc_device_t *, uvc_device_info_t *, int);
+uvc_error_t uvc_parse_vc(uvc_device_t *, uvc_device_info_t *,
+                         const unsigned char *, size_t);
+uvc_error_t uvc_parse_vs(uvc_device_t *, uvc_device_info_t *,
+                         uvc_streaming_interface_t *,
+                         const unsigned char *, size_t);
+void uvc_free_device_info(uvc_device_info_t *);
 
 int __wrap_libusb_get_device_descriptor(
     libusb_device *device, struct libusb_device_descriptor *descriptor) {
@@ -294,7 +300,204 @@ static int check_scanner_vc_header_short(void) {
   return EXIT_SUCCESS;
 }
 
+enum { NONE = -1 };
+
+/* A camera names an interface by its number, which need not be its position in the
+ * configuration. Every interface has its own endpoint, so reading another shows. */
+static const struct scan_row {
+  const char *group, *name;
+  int numbers[3]; /* in descriptor order; NONE is an interface without altsettings */
+  int control;    /* position of the VideoControl interface */
+  int named;      /* the number its header gives for the stream */
+  int found;      /* position of the interface to read; NONE refuses the camera */
+} scan_rows[] = {
+  {"interface_numbers", "scan_position", {0, 1, 2}, 0, 1, 1},
+  {"interface_numbers", "scan_after_gap", {0, 2, 3}, 0, 2, 1},
+  {"interface_numbers", "scan_past_count", {0, 1, 7}, 0, 7, 2},
+  {"interface_numbers", "scan_offset", {4, 5, 6}, 0, 5, 1},
+  {"interface_numbers", "scan_control_last", {5, 6, 7}, 2, 5, 0},
+  {"interface_numbers", "scan_in_gap", {0, 2, 3}, 0, 1, NONE},
+  {"interface_numbers", "scan_repeated", {0, 1, 1}, 0, 1, 1},
+  {"missing_altsetting", "scan_empty_first", {NONE, 1, 2}, 1, 2, 2},
+  {"missing_altsetting", "scan_empty_between", {0, NONE, 2}, 0, 2, 2},
+  {"missing_altsetting", "scan_empty_named", {0, NONE, 2}, 0, 1, NONE},
+  {"missing_altsetting", "scan_all_empty", {NONE, NONE, NONE}, NONE, 0, NONE},
+};
+
+static int check_scan(const struct scan_row *r) {
+  const unsigned char control[13] = {13, 0x24, UVC_VC_HEADER, 0x10, 0x01, 13, 0,
+                                     0, 0, 0, 0, 1, (unsigned char) r->named};
+  unsigned char headers[3][13] = {{0}};
+  struct libusb_interface_descriptor altsettings[3] = {{0}};
+  struct libusb_interface interfaces[3] = {{0}};
+  struct libusb_config_descriptor config = {0};
+  uvc_device_info_t *info = calloc(1, sizeof(*info));
+  uvc_device_t device = {0};
+  uvc_device_handle_t handle = {.dev = &device};
+  uvc_error_t result;
+  int i;
+
+  CHECK(info != NULL);
+  for (i = 0; i < 3; ++i) {
+    if (r->numbers[i] == NONE)
+      continue;
+    headers[i][0] = 13;
+    headers[i][1] = 0x24;
+    headers[i][2] = UVC_VS_INPUT_HEADER;
+    headers[i][6] = (unsigned char) (0x81 + i);
+    altsettings[i].bInterfaceNumber = (uint8_t) r->numbers[i];
+    altsettings[i].bInterfaceClass = 14;
+    altsettings[i].bInterfaceSubClass = i == r->control ? 1 : 2;
+    altsettings[i].extra = i == r->control ? control : headers[i];
+    altsettings[i].extra_length = 13;
+    interfaces[i].altsetting = &altsettings[i];
+    interfaces[i].num_altsetting = 1;
+  }
+  config.interface = interfaces;
+  config.bNumInterfaces = 3;
+  info->config = &config;
+
+  result = uvc_scan_control(&handle, info);
+  printf("%s: result=%d control=%d endpoint=%02x\n", r->name, result,
+         info->ctrl_if.bInterfaceNumber,
+         info->stream_ifs ? info->stream_ifs->bEndpointAddress : 0);
+  CHECK(result == (r->found == NONE ? UVC_ERROR_INVALID_DEVICE : UVC_SUCCESS));
+  CHECK(r->control == NONE ||
+        info->ctrl_if.bInterfaceNumber == r->numbers[r->control]);
+  if (r->found == NONE) {
+    CHECK(info->stream_ifs == NULL);
+  } else {
+    CHECK(info->stream_ifs != NULL && info->stream_ifs->next == NULL);
+    CHECK(info->stream_ifs->bInterfaceNumber == r->named);
+    CHECK(info->stream_ifs->bEndpointAddress == 0x81 + r->found);
+  }
+  info->config = NULL;
+  uvc_free_device_info(info);
+  return EXIT_SUCCESS;
+}
+
+/* One descriptor for each parser. Every length up to need is tried, and need is
+ * the first that holds all the fields the parser reads. A shorter one refuses the
+ * camera, except that a still image frame is skipped, and records nothing. */
+static const struct length_row {
+  const char *group, *name;
+  int is_control;
+  unsigned char block[38]; /* the length is filled in */
+  size_t need;
+  uvc_error_t shorter;
+  int records; /* whether the complete descriptor is recorded */
+  int bare;    /* no format comes first, so not even that one is accepted */
+} length_rows[] = {
+  {"descriptor_lengths", "length_vc_header", 1,
+    {0, 0x24, UVC_VC_HEADER, 0x10, 0x01}, 12, UVC_ERROR_INVALID_DEVICE, 1, 0},
+  {"descriptor_lengths", "length_camera_terminal", 1,
+    {0, 0x24, UVC_VC_INPUT_TERMINAL, 1, 0x01, 0x02, [14] = 2, 1, 2}, 17, UVC_ERROR_INVALID_DEVICE, 1, 0},
+  {"descriptor_lengths", "length_other_terminal", 1,
+    {0, 0x24, UVC_VC_INPUT_TERMINAL, 1, 0x00, 0x02}, 6, UVC_ERROR_INVALID_DEVICE, 0, 0},
+  {"descriptor_lengths", "length_selector", 1,
+    {0, 0x24, UVC_VC_SELECTOR_UNIT, 4}, 4, UVC_ERROR_INVALID_DEVICE, 1, 0},
+  {"descriptor_lengths", "length_processing", 1,
+    {0, 0x24, UVC_VC_PROCESSING_UNIT, 2, 1, [7] = 2, 1, 2}, 10, UVC_ERROR_INVALID_DEVICE, 1, 0},
+  {"descriptor_lengths", "length_extension", 1,
+    {0, 0x24, UVC_VC_EXTENSION_UNIT, 3, [21] = 1, 2, 2, 1, 2}, 26, UVC_ERROR_INVALID_DEVICE, 1, 0},
+  {"descriptor_lengths", "length_vs_header", 0,
+    {0, 0x24, UVC_VS_INPUT_HEADER, 1, [6] = 0x81, 0, 3, 2}, 10, UVC_ERROR_INVALID_DEVICE, 1, 0},
+  {"descriptor_lengths", "length_uncompressed", 0,
+    {0, 0x24, UVC_VS_FORMAT_UNCOMPRESSED, 2}, 27, UVC_ERROR_INVALID_DEVICE, 1, 0},
+  {"descriptor_lengths", "length_mjpeg", 0,
+    {0, 0x24, UVC_VS_FORMAT_MJPEG, 2}, 11, UVC_ERROR_INVALID_DEVICE, 1, 0},
+  {"descriptor_lengths", "length_frame_based", 0,
+    {0, 0x24, UVC_VS_FORMAT_FRAME_BASED, 2}, 28, UVC_ERROR_INVALID_DEVICE, 1, 0},
+  {"descriptor_lengths", "length_uncompressed_list", 0,
+    {0, 0x24, UVC_VS_FRAME_UNCOMPRESSED, 1, [25] = 2}, 34, UVC_ERROR_INVALID_DEVICE, 1, 0},
+  {"descriptor_lengths", "length_uncompressed_range", 0,
+    {0, 0x24, UVC_VS_FRAME_UNCOMPRESSED, 1}, 38, UVC_ERROR_INVALID_DEVICE, 1, 0},
+  {"descriptor_lengths", "length_mjpeg_list", 0,
+    {0, 0x24, UVC_VS_FRAME_MJPEG, 1, [25] = 2}, 34, UVC_ERROR_INVALID_DEVICE, 1, 0},
+  {"descriptor_lengths", "length_mjpeg_range", 0,
+    {0, 0x24, UVC_VS_FRAME_MJPEG, 1}, 38, UVC_ERROR_INVALID_DEVICE, 1, 0},
+  {"descriptor_lengths", "length_frame_based_list", 0,
+    {0, 0x24, UVC_VS_FRAME_FRAME_BASED, 1, [21] = 2}, 34, UVC_ERROR_INVALID_DEVICE, 1, 0},
+  {"descriptor_lengths", "length_frame_based_range", 0,
+    {0, 0x24, UVC_VS_FRAME_FRAME_BASED, 1}, 38, UVC_ERROR_INVALID_DEVICE, 1, 0},
+  {"descriptor_lengths", "length_still", 0,
+    {0, 0x24, UVC_VS_STILL_IMAGE_FRAME, 0, 1, 0x80, 2, 0xe0, 1, 1, 5}, 11, UVC_SUCCESS, 1, 0},
+  {"missing_format", "bare_uncompressed", 0,
+    {0, 0x24, UVC_VS_FRAME_UNCOMPRESSED, 1}, 38, UVC_ERROR_INVALID_DEVICE, 0, 1},
+  {"missing_format", "bare_mjpeg", 0,
+    {0, 0x24, UVC_VS_FRAME_MJPEG, 1}, 38, UVC_ERROR_INVALID_DEVICE, 0, 1},
+  {"missing_format", "bare_frame_based", 0,
+    {0, 0x24, UVC_VS_FRAME_FRAME_BASED, 1}, 38, UVC_ERROR_INVALID_DEVICE, 0, 1},
+  {"missing_format", "bare_still", 0,
+    {0, 0x24, UVC_VS_STILL_IMAGE_FRAME, 0, 0, 0}, 6, UVC_SUCCESS, 0, 1},
+  /* Not class-specific, so its third byte is not a frame subtype. */
+  {"foreign_descriptor", "foreign_frame", 0,
+    {0, 0x41, UVC_VS_FRAME_UNCOMPRESSED, 0}, 4, UVC_SUCCESS, 0, 0},
+};
+
+static int check_length(const struct length_row *r) {
+  size_t size;
+
+  for (size = 3; size <= r->need; ++size) {
+    uvc_device_info_t *info = calloc(1, sizeof(*info)), info_before;
+    uvc_streaming_interface_t *stream_if = calloc(1, sizeof(*stream_if)), stream_before;
+    uvc_format_desc_t *format = calloc(1, sizeof(*format)), format_before;
+    unsigned char *block = malloc(size); /* no slack, so a sanitizer sees a read past it */
+    uvc_error_t result, wanted;
+    int recorded;
+
+    CHECK(info && stream_if && format && block);
+    DL_APPEND(info->stream_ifs, stream_if);
+    if (r->bare)
+      free(format);
+    else
+      DL_APPEND(stream_if->format_descs, format);
+    memcpy(block, r->block, size);
+    block[0] = (unsigned char) size;
+    memcpy(&info_before, info, sizeof(info_before));
+    memcpy(&stream_before, stream_if, sizeof(stream_before));
+    if (!r->bare)
+      memcpy(&format_before, format, sizeof(format_before));
+
+    result = r->is_control ? uvc_parse_vc(NULL, info, block, size)
+                           : uvc_parse_vs(NULL, info, stream_if, block, size);
+    recorded = memcmp(&info_before, info, sizeof(info_before)) != 0
+        || memcmp(&stream_before, stream_if, sizeof(stream_before)) != 0
+        || (!r->bare && memcmp(&format_before, format, sizeof(format_before)) != 0);
+    free(block);
+    uvc_free_device_info(info);
+
+    wanted = size < r->need || r->bare ? r->shorter : UVC_SUCCESS;
+    if (result != wanted || recorded != (size == r->need && r->records))
+      fprintf(stderr, "%s: %zu of %zu bytes: result=%d recorded=%d\n", r->name,
+              size, r->need, result, recorded);
+    CHECK(result == wanted);
+    CHECK(recorded == (size == r->need && r->records));
+  }
+  return EXIT_SUCCESS;
+}
+
+/* Runs a group, or one row by name. Returns the number of rows, or -1. */
+static int check_rows(const char *name) {
+  int rows = 0, failed = 0;
+  size_t i;
+
+  for (i = 0; i < sizeof(scan_rows) / sizeof(scan_rows[0]); ++i)
+    if (!strcmp(name, scan_rows[i].group) || !strcmp(name, scan_rows[i].name)) {
+      ++rows;
+      failed |= check_scan(&scan_rows[i]) != EXIT_SUCCESS;
+    }
+  for (i = 0; i < sizeof(length_rows) / sizeof(length_rows[0]); ++i)
+    if (!strcmp(name, length_rows[i].group) || !strcmp(name, length_rows[i].name)) {
+      ++rows;
+      failed |= check_length(&length_rows[i]) != EXIT_SUCCESS;
+    }
+  return failed ? -1 : rows;
+}
+
 int main(int argc, char **argv) {
+  int rows;
+
   CHECK(argc == 3 && strcmp(argv[1], "--case") == 0);
   if (strcmp(argv[2], "h264") == 0)
     return check_codec(h264_guid);
@@ -318,6 +521,8 @@ int main(int argc, char **argv) {
     return check_scanner_vc_zero();
   if (strcmp(argv[2], "scanner_vc_header_short") == 0)
     return check_scanner_vc_header_short();
+  if ((rows = check_rows(argv[2])) != 0)
+    return rows > 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   fprintf(stderr, "unknown case: %s\n", argv[2]);
   return EXIT_FAILURE;
 }

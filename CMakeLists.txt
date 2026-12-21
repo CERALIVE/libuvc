@@ -250,7 +250,12 @@ if(BUILD_TESTING)
       scanner_vs_header_short
       scanner_vc_oversized
       scanner_vc_zero
-      scanner_vc_header_short)
+      scanner_vc_header_short
+      interface_numbers
+      missing_altsetting
+      descriptor_lengths
+      missing_format
+      foreign_descriptor)
     add_test(NAME libuvc.descriptor.${case_name}
       COMMAND uvc_descriptor_assertions --case ${case_name})
   endforeach()

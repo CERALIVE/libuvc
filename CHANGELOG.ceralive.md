@@ -167,6 +167,16 @@ the upstream history, see `changelog.txt`.
   `uvc_release_if()` return the same error for an interface number above 31, which
   the 32-bit record of claims cannot hold.
 
+- **Opening a camera reads its descriptors by number and within their length.**
+  `uvc_open()` used an interface number as a position in the configuration. A
+  camera whose numbers have a gap was refused or got another interface's formats,
+  and its controls went to the wrong interface. An interface without altsettings
+  listed before the control interface, or a frame descriptor before any format,
+  crashed the caller, and most descriptor parsers read past a short descriptor.
+  Interfaces are now found by number, and a descriptor too short for its fields
+  makes the open return `UVC_ERROR_INVALID_DEVICE`. A broken still image
+  descriptor is ignored, and so is one that is not class-specific.
+
 - **A stream takes its limits and packet size from its own interface and
   endpoint.** A camera that reports no frame size or payload limit got the one of
   the first interface with the same format and frame index, which can belong to

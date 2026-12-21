@@ -108,8 +108,13 @@ jobs:
           jq -e '
             ([.tests[].name] | sort) == ([
               "libuvc.descriptor.degenerate_h26x",
+              "libuvc.descriptor.descriptor_lengths",
+              "libuvc.descriptor.foreign_descriptor",
               "libuvc.descriptor.h264",
               "libuvc.descriptor.h265",
+              "libuvc.descriptor.interface_numbers",
+              "libuvc.descriptor.missing_altsetting",
+              "libuvc.descriptor.missing_format",
               "libuvc.descriptor.scanner_vc_header_short",
               "libuvc.descriptor.scanner_vc_oversized",
               "libuvc.descriptor.scanner_vc_zero",
@@ -202,7 +207,7 @@ jobs:
               "libuvc.reattach.detach_failure_leaves_nothing_armed",
               "libuvc.race.close_races_status_callback",
               "libuvc.event_thread.reopen_services_events"
-            ] | sort) and (.tests | length == 95)
+            ] | sort) and (.tests | length == 100)
           ' "$result_dir/inventory.json" \
             2>&1 | tee "$result_dir/inventory-check.log"
 
@@ -256,7 +261,7 @@ jobs:
           inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
           ctest --test-dir build-noguard --show-only=json-v1 \
             | jq -e --slurpfile full "$inventory" '
-                     (.tests | length == 85)
+                     (.tests | length == 90)
                      and (([.tests[].name] | sort) ==
                           ([$full[0].tests[].name | select(
                             (startswith("libuvc.reattach.") or
