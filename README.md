@@ -89,17 +89,17 @@ Linux CTest suite. Configure, build, inspect, and run its static build with:
       -DBUILD_TESTING=ON
     cmake --build build/regression --parallel
     ctest --test-dir build/regression --show-only=json-v1 \
-      | jq -e '.tests | length == 93'
+      | jq -e '.tests | length == 95'
     ctest --test-dir build/regression --output-on-failure --no-tests=error
 
-The 93 cases are grouped as descriptor (11: `h264`, `h265`,
+The 95 cases are grouped as descriptor (11: `h264`, `h265`,
 `truncated_format`, `truncated_frame`, `degenerate_h26x`,
 `scanner_vc_header_short`, `scanner_vc_oversized`, `scanner_vc_zero`,
 `scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`),
 negotiation (12: `h264`, `h265`, `near_match`, `probe_set_error`,
 `probe_get_error`, `interface_fallback`, `exact_interval`, `exact_refusal`,
 `exact_competing`, `exact_readback`, `integer_rates`, `integer_refusal`),
-transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (48:
+transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (50:
 `raw`, `compressed`, `metadata`, `image`,
 `wait_image`, `meta_failure`, `callback`, `open_buffers`, `sync`, `transfer`,
 `buffer`, `thread`, `submission`, `bounds`, `boundaries`, `wire_bounds`,
@@ -110,7 +110,8 @@ transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (48:
 `spec_bulk`, `spec_iso`, `bulk_sync`, `header_fields`, `stream_lost`,
 `restart_inside`, `header_warning`, `live_bulk`, `live_iso`,
 `live_model`, `cost_bulk`, `cost_iso`, `stream_interface`,
-`endpoint_budget`, `interface_lookup`, `claim_numbers`), teardown (8:
+`endpoint_budget`, `interface_lookup`, `claim_numbers`,
+`transfers_gone_bulk`, `transfers_gone_iso`), teardown (8:
 `status_xfer_stops_before_control_release`,
 `every_claimed_interface_released_control_last`,
 `no_status_endpoint_unchanged`, `sparse_interfaces_control_released_last`,
@@ -126,7 +127,7 @@ reattach (9: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 (1: `reopen_services_events`).
 
 The ten guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
-`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 83 guard-independent cases, and CI
+`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 85 guard-independent cases, and CI
 runs that configuration too so a rollback stays a real rollback. Four of the
 reattach cases really do `SIGKILL` a forked victim process — that is the point,
 since the defect is defined by cleanup code never running. One of those four
@@ -238,9 +239,19 @@ the report; a consumer that must react sooner needs its own timeout. A request
 that expires part-filled counts only the bytes it received, an overflow counts
 as a full request, and empty requests and header-only payloads count nothing.
 
-Each loss is reported once, as a warning on stderr. Until the next frame is
+A running stream is also lost, whatever it received, when its last transfer
+ends: each one failed, as after an unplug, or could not be submitted again. No
+frame can follow, so this loss lasts until the stream is stopped and started,
+or closed. It is not reported while another transfer can still deliver, or when
+stopping or closing the stream ends the transfers. After an unplug, close the
+device too and open it again. `transfers_gone_bulk` and `transfers_gone_iso`
+cover this.
+
+Each loss that reaches the byte limit is also reported once as a warning on
+stderr; the end of the last transfer is not. Until the next frame is
 published, `uvc_stream_get_frame()` returns `UVC_ERROR_IO` without waiting, so
-a loop that ignores the error spins. A frame published before the loss is still
+a loop that ignores the error spins. A call that is already waiting wakes with
+the error. A frame published before the loss is still
 returned first, and a loss that a new frame ends before any poll saw it is
 returned once after that frame. A frame callback is only ever called with a
 frame, so a consumer that uses one sees silence and needs its own timeout. To

@@ -275,7 +275,7 @@ if(BUILD_TESTING)
       bulk_timeouts iso_timeouts restart late_completion bulk_rest spec_bulk spec_iso
       bulk_sync header_fields stream_lost restart_inside header_warning live_bulk live_iso
       live_model cost_bulk cost_iso stream_interface endpoint_budget
-      interface_lookup claim_numbers)
+      interface_lookup claim_numbers transfers_gone_bulk transfers_gone_iso)
     add_test(NAME libuvc.frame.${case_name}
       COMMAND uvc_frame_assertions --case ${case_name})
     set_tests_properties(libuvc.frame.${case_name} PROPERTIES TIMEOUT 5)

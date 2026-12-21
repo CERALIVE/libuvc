@@ -69,6 +69,12 @@ static int kept_position; /* the restart under test interrupted a cut payload */
 /* uvc_stream_stop() owns cb_mutex when the event thread next asks for it,
  * so its write to running is visible once the lock is granted. */
 static uvc_stream_handle_t *stopping;
+/* How a slot ends, see gone_rows. */
+static void unplug(void);
+static void drain_transfers(void);
+static uvc_stream_handle_t *stop_at_end; /* A stop takes cb_mutex just before the slot goes. */
+static int unplug_after_start; /* at the start's first unlock with a request in flight */
+static int stop_completes; /* Cancelled requests complete while a stop waits for them. */
 /* A restart resets the held frame only under cb_mutex: whoever takes the
  * lock must find it as the last unlock left it. */
 struct held_view { size_t v[7]; };
@@ -89,7 +95,12 @@ static void watch_restart(const uvc_stream_handle_t *s) {
 int __wrap_pthread_mutex_unlock(pthread_mutex_t *m) {
   if (restart_lock(m))
     last_unlock = held_view(dev.streams);
-  return __real_pthread_mutex_unlock(m);
+  int rc = __real_pthread_mutex_unlock(m);
+  if (unplug_after_start && submits && m == &dev.streams->cb_mutex) {
+    unplug_after_start = 0;
+    unplug();
+  }
+  return rc;
 }
 int __wrap_pthread_mutex_lock(pthread_mutex_t *m) {
   if (restart_lock(m)) {
@@ -114,10 +125,29 @@ int __wrap_libusb_cancel_transfer(struct libusb_transfer *t) {
   return 0;
 }
 
+/* Set for a poll that must sleep, and cleared under cb_mutex as it does: once
+ * the lock is free again, the poll is asleep. */
+static int awaited;
+static pthread_cond_t asleep = PTHREAD_COND_INITIALIZER;
+static void falls_asleep(void) {
+  awaited = 0;
+  CHECK(!pthread_cond_signal(&asleep));
+}
+
 int __wrap_pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m,
                                   const struct timespec *deadline) {
   CHECK(c == &dev.streams->cb_cond && m == &dev.streams->cb_mutex);
+  if (awaited) { /* The deadline never comes, so only a signal can end this. */
+    falls_asleep();
+    return __real_pthread_cond_wait(c, m);
+  }
   CHECK(deadline && cancellations == 2);
+  if (stop_completes) {
+    CHECK(!pthread_mutex_unlock(m));
+    drain_transfers();
+    CHECK(!pthread_mutex_lock(m));
+    return 0;
+  }
   ++timeouts;
   return ETIMEDOUT;
 }
@@ -285,6 +315,15 @@ int __wrap_libusb_submit_transfer(struct libusb_transfer *t) {
     CHECK(!stopping); /* Never resubmit before meeting a stop that owns cb_mutex. */
     CHECK(submits == 2 - retired && t == pending[0]);
     completing = 0;
+    if (refuse(&fail_submit)) {
+      pending[0] = pending[1];
+      pending[1] = NULL;
+      --submits;
+      ++retired;
+      stopping = stop_at_end;
+      stop_at_end = NULL;
+      return LIBUSB_ERROR_IO;
+    }
     return 0;
   }
   CHECK(t && t->buffer && t->length > 0 && submits < 2);
@@ -418,6 +457,8 @@ int __wrap_pthread_cond_broadcast(pthread_cond_t *c) {
 static int waits;
 static void (*on_wait)(uvc_stream_handle_t *);
 int __wrap_pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {
+  if (awaited)
+    falls_asleep();
   if (!waiting)
     return __real_pthread_cond_wait(c, m);
   CHECK(c == &waiting->cb_cond && ++waits <= (replay ? 7 : 2));
@@ -2535,6 +2576,189 @@ static int lost_named(const char *name, int run) {
   return rows;
 }
 
+/* The camera is unplugged: the oldest request fails and its slot goes. */
+static void unplug(void) {
+  struct libusb_transfer *t = pending[0];
+  pending[0] = pending[1];
+  pending[1] = NULL;
+  --submits;
+  ++retired;
+  t->status = LIBUSB_TRANSFER_NO_DEVICE;
+  t->actual_length = 0;
+  stopping = stop_at_end;
+  stop_at_end = NULL;
+  t->callback(t);
+}
+
+/* A request that delivers a picture is the last one of its slot: it can't be
+ * submitted again, or the camera is unplugged right after it. */
+static void end_slot(int refused, uint8_t flags, uint8_t value) {
+  fail_submit = refused;
+  send_packet(flags, value);
+  CHECK(!fail_submit);
+  if (!refused)
+    unplug();
+}
+
+static void poll_gone(uvc_stream_handle_t *s) {
+  static const int32_t limits[] = {-1, 0, 1000000, -1};
+  waiting = s;
+  on_wait = forbid_wait;
+  for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); ++i) {
+    uvc_frame_t *f = &s->frame;
+    CHECK(uvc_stream_get_frame(s, &f, limits[i]) == UVC_ERROR_IO && !f);
+  }
+  waiting = NULL;
+  on_wait = NULL;
+}
+
+/* One slot that ends is no loss while the other can deliver. Once both have
+ * ended, the last picture is still polled first. A restart ends the loss. */
+static void gone_polled(int iso, int first, int last) {
+  uvc_frame_t *f;
+  uvc_stream_handle_t *s = start_stream(iso);
+  end_slot(first, UVC_STREAM_EOF, 11);
+  CHECK(transfers == 1);
+  picture(s, 1, 11);
+  send_packet(UVC_STREAM_FID | UVC_STREAM_EOF, 12); /* pays for an unplugged request */
+  send_packet(UVC_STREAM_EOF, 13);
+  picture(s, 3, 13);
+  end_slot(last, UVC_STREAM_FID | UVC_STREAM_EOF, 14);
+  CHECK(!transfers && uvc_stream_get_frame(s, &f, -1) == UVC_SUCCESS);
+  check_picture(f, 4, 14);
+  poll_gone(s);
+  restart_stream(s, NULL, 0);
+  CHECK(uvc_stream_get_frame(s, &f, -1) == UVC_SUCCESS && !f);
+  send_packet(UVC_STREAM_EOF, 15);
+  send_packet(UVC_STREAM_FID | UVC_STREAM_EOF, 16);
+  picture(s, 2, 16);
+  close_stream(s);
+}
+
+struct sleeper { uvc_stream_handle_t *s; int32_t limit; uvc_error_t result; uvc_frame_t *f; };
+static void *sleep_in_poll(void *arg) {
+  struct sleeper *p = arg;
+  p->result = uvc_stream_get_frame(p->s, &p->f, p->limit);
+  return NULL;
+}
+
+/* A poll on its own thread really sleeps until the last slot goes, which it
+ * reports, or until uvc_stream_stop() has drained both, which is no loss. */
+static void gone_asleep(int iso, int timed, int stop) {
+  uvc_stream_handle_t *s = start_stream(iso);
+  struct sleeper p = {s, timed ? 1000000 : 0, UVC_ERROR_OTHER, &s->frame};
+  pthread_t thread;
+  if (!stop)
+    unplug();
+  awaited = 1;
+  CHECK(!pthread_create(&thread, NULL, sleep_in_poll, &p));
+  CHECK(!pthread_mutex_lock(&s->cb_mutex));
+  while (awaited)
+    CHECK(!__real_pthread_cond_wait(&asleep, &s->cb_mutex));
+  CHECK(!pthread_mutex_unlock(&s->cb_mutex));
+  if (stop) {
+    cancellations = 0;
+    stop_completes = 1;
+    CHECK(uvc_stream_stop(s) == UVC_SUCCESS);
+    stop_completes = 0;
+  } else {
+    unplug();
+  }
+  CHECK(!pthread_join(thread, NULL) && !transfers);
+  CHECK(p.result == (stop ? UVC_SUCCESS : UVC_ERROR_IO) && !p.f);
+  CHECK(s->lost == !stop);
+  close_stream(s);
+}
+
+/* A stop that gets cb_mutex just before the last slot goes has stopped it. */
+static void gone_stopped(int iso, int refused, int unused) {
+  uvc_stream_handle_t *s = start_stream(iso);
+  (void)unused;
+  unplug();
+  stop_at_end = s;
+  end_slot(refused, UVC_STREAM_EOF, 11);
+  CHECK(!stop_at_end && !stopping && !s->running && !transfers && !s->lost);
+  close_stream(s);
+}
+
+/* Only one request was submitted, and it fails before the start returns: the
+ * slots that never were in flight don't hide that the last one is gone. */
+static void gone_at_start(int iso, int unused, int also_unused) {
+  (void)unused, (void)also_unused;
+  interface.num_altsetting = iso + 1;
+  uvc_stream_handle_t *s = open_stream();
+  fail_submit = 2;
+  unplug_after_start = 1;
+  CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_SUCCESS);
+  CHECK(!fail_submit && !unplug_after_start && !transfers);
+  poll_gone(s);
+  close_stream(s);
+}
+
+static void gone_callback(uvc_frame_t *f, void *arg) {
+  check_picture(f, callbacks ? 3 : 1, callbacks ? 13 : 11);
+  ++callbacks;
+  (void)arg;
+}
+
+static void gone_callback_wait(uvc_stream_handle_t *s) {
+  if (waits == 1) {
+    end_slot(1, UVC_STREAM_FID | UVC_STREAM_EOF, 12);
+    end_slot(0, UVC_STREAM_EOF, 13);
+  } else {
+    s->running = 0;
+  }
+}
+
+/* A callback gets the last picture and then nothing, not a NULL frame. */
+static void gone_told(int iso, int unused, int also_unused) {
+  uvc_stream_handle_t *s = start_stream(iso);
+  (void)unused, (void)also_unused;
+  send_packet(UVC_STREAM_EOF, 11);
+  s->user_cb = gone_callback;
+  s->user_ptr = s;
+  waits = callbacks = 0;
+  waiting = s;
+  on_wait = gone_callback_wait;
+  _uvc_user_caller(s);
+  CHECK(callbacks == 2 && waits == 2 && !transfers);
+  waiting = NULL;
+  on_wait = NULL;
+  close_stream(s);
+}
+
+/* When the last transfer slot goes while the stream runs, no picture can
+ * follow. A slot goes when its request fails because the camera was unplugged,
+ * or when its next submission is refused. Polls report it; it is no warning. */
+static const struct gone_row {
+  const char *name;
+  void (*run)(int iso, int a, int b);
+  int a, b;
+} gone_rows[] = {
+  {"gone_unplugged_unplugged", gone_polled, 0, 0}, {"gone_refused_unplugged", gone_polled, 1, 0},
+  {"gone_unplugged_refused", gone_polled, 0, 1}, {"gone_refused_refused", gone_polled, 1, 1},
+  {"gone_wakes", gone_asleep, 0, 0}, {"gone_wakes_timed", gone_asleep, 1, 0},
+  {"gone_stop_wakes", gone_asleep, 0, 1}, {"gone_stop_wakes_timed", gone_asleep, 1, 1},
+  {"gone_stop_unplugged", gone_stopped, 0, 0}, {"gone_stop_refused", gone_stopped, 1, 0},
+  {"gone_at_start", gone_at_start, 0, 0}, {"gone_told", gone_told, 0, 0}
+};
+
+static int gone_named(const char *name) {
+  int rows = 0;
+  for (int iso = 0; iso <= 1; ++iso)
+    for (size_t i = 0; i < sizeof(gone_rows) / sizeof(gone_rows[0]); ++i) {
+      snprintf(during, sizeof(during), "%s_%s", gone_rows[i].name, iso ? "iso" : "bulk");
+      if (strcmp(name, iso ? "transfers_gone_iso" : "transfers_gone_bulk") && strcmp(name, during))
+        continue;
+      ++rows;
+      gone_rows[i].run(iso, gone_rows[i].a, gone_rows[i].b);
+      CHECK(!library_logs);
+      printf("%s\n", during);
+    }
+  during[0] = 0;
+  return rows;
+}
+
 /* Payloads dropped for a header shorter than its flags declare are logged
  * once per stream handle, with the header length and flags seen. Other lost
  * payloads, cut or with a header longer than they are, are not. */
@@ -4158,7 +4382,7 @@ int main(int argc, char **argv) {
     lost_named(name, 1);
   } else if (budget_named(name, 0)) {
     budget_named(name, 1);
-  } else if (lookup_rows(name) || claim_rows(name)) {
+  } else if (lookup_rows(name) || claim_rows(name) || gone_named(name)) {
     ; /* ran */
   } else if (!strcmp(name, "stream_interface")) {
     stream_interface();
