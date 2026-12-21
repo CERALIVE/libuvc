@@ -510,6 +510,7 @@ uvc_frame_desc_t *uvc_find_frame_desc(uvc_device_handle_t *devh,
  * @param[in] width Desired frame width
  * @param[in] height Desired frame height
  * @param[in] fps Frame rate, frames per second. 0 takes the first listed rate.
+ *   A negative rate matches no frame: UVC_ERROR_INVALID_MODE.
  * @return UVC_ERROR_INVALID_PARAM if no frame serves the rate and one was passed
  *   over: it has an interval range, and the rate is 0, or the range has a step of
  *   0 and the rate is inside it but not its minimum interval. Nothing is claimed
@@ -544,7 +545,8 @@ uvc_error_t uvc_get_stream_ctrl_format_size(
         uint32_t interval_100ns = 0;
 
         if (!frame->intervals) {
-          if (fps != 0)
+          /* Only a positive rate names an interval; a negative one would wrap. */
+          if (fps > 0)
             interval_100ns = 10000000 / fps;
           /* A range has no first rate and, without a step, offers nothing above
            * its minimum. Another frame of this size may still serve the rate. */
@@ -580,7 +582,8 @@ uvc_error_t uvc_get_stream_ctrl_format_size(
         } else {
           uint32_t interval_offset = interval_100ns - frame->dwMinFrameInterval;
 
-          if (interval_100ns >= frame->dwMinFrameInterval
+          if (fps > 0
+              && interval_100ns >= frame->dwMinFrameInterval
               && interval_100ns <= frame->dwMaxFrameInterval
               && !(interval_offset
                    && (interval_offset % frame->dwFrameIntervalStep))) {

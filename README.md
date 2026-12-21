@@ -169,7 +169,10 @@ serves the rate, the call returns `UVC_ERROR_INVALID_PARAM`. Older builds divide
 by zero here, which ended the process on x86; on AArch64 they skipped the frame.
 If the streaming interface cannot be claimed, for example because another
 program holds it, the call returns the claim's error, such as `UVC_ERROR_BUSY`,
-and sends nothing to the camera. Older builds sent the probe anyway.
+and sends nothing to the camera. Older builds sent the probe anyway. A negative
+rate matches no frame, so the call returns `UVC_ERROR_INVALID_MODE`; older
+builds divided by it and could request an interval of about seven minutes from
+a wide range.
 
 Upstream libuvc and older builds of this fork do not have the function. Detect it
 with a link check, as for `uvc_set_transfer_buffers()`.

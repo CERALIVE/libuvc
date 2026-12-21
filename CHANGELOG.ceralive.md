@@ -119,6 +119,12 @@ the upstream history, see `changelog.txt`.
 
 ### Fixed
 
+- **A negative whole rate is refused.** `uvc_get_stream_ctrl_format_size()`
+  divided by the rate, so a negative one wrapped into an interval of about seven
+  minutes, which a wide enough range accepted and sent to the camera. A
+  negative rate now matches no frame, and the call returns
+  `UVC_ERROR_INVALID_MODE`.
+
 - **`uvc_get_stream_ctrl_format_size()` stops at a failed claim.** It ignored
   a streaming interface it could not claim, for example one another program
   held, and still sent the probe, so it could return success for an interface
