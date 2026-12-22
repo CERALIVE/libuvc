@@ -30,11 +30,11 @@ Forked from libuvc v0.0.7; upstream release tags are merged, last v0.0.10.
 - `test/` — upstream's GoogleTest suite and fuzz targets (`LIBUVC_BUILD_GTEST`).
 - `docs/` — engineering evidence; `docs/upstream/` has one ledger per merged upstream tag.
 - `cameras/` — camera data.
-- `.github/workflows/` — build, regression, ThreadSanitizer, AddressSanitizer (with leaks), UndefinedBehaviorSanitizer and clang (upstream's suite) gates.
+- `.github/workflows/` — build, warnings, generated controls, regression, ThreadSanitizer, AddressSanitizer (with leaks), UndefinedBehaviorSanitizer and clang (upstream's suite) gates.
 
 ## COMMANDS
 
-Prerequisites: CMake 3.21, a C compiler, pkg-config, libusb 1.0.21 or newer, libjpeg and jq.
+Prerequisites: CMake 3.21, a C compiler, pkg-config, libusb 1.0.21 or newer, libjpeg and jq. The CTest suite also needs Bash, Python 3 and PyYAML.
 Local builds do not require ccache. Run both shared-library auto-detach variants:
 
 ```bash
@@ -50,15 +50,15 @@ Hardware-independent suite, guard-off rollback and JPEG-off build:
 ```bash
 cmake -S . -B build/regression -DCMAKE_BUILD_TYPE=Debug -DCMAKE_BUILD_TARGET=Static -DBUILD_SHARED_LIBS=OFF -DBUILD_EXAMPLE=OFF -DBUILD_TEST=OFF -DBUILD_TESTING=ON
 cmake --build build/regression --parallel
-ctest --test-dir build/regression --show-only=json-v1 | jq -e '.tests | length == 184'
+ctest --test-dir build/regression --show-only=json-v1 | jq -e '.tests | length == 187'
 ctest --test-dir build/regression --output-on-failure --no-tests=error
 cmake -S . -B build-noguard -DCMAKE_BUILD_TYPE=Debug -DCMAKE_BUILD_TARGET=Static -DBUILD_SHARED_LIBS=OFF -DBUILD_EXAMPLE=OFF -DBUILD_TEST=OFF -DBUILD_TESTING=ON -DLIBUVC_REATTACH_GUARD=OFF
 cmake --build build-noguard --parallel
-ctest --test-dir build-noguard --show-only=json-v1 | jq -e '(.tests | length == 169) and ([.tests[].name] | map(startswith("libuvc.reattach.")) | any | not)'
+ctest --test-dir build-noguard --show-only=json-v1 | jq -e '(.tests | length == 172) and ([.tests[].name] | map(startswith("libuvc.reattach.")) | any | not)'
 ctest --test-dir build-noguard --output-on-failure --no-tests=error
 cmake -S . -B build-nojpeg -DCMAKE_BUILD_TYPE=Debug -DCMAKE_BUILD_TARGET=Static -DBUILD_SHARED_LIBS=OFF -DBUILD_EXAMPLE=OFF -DBUILD_TEST=OFF -DBUILD_TESTING=ON -DDISABLE_JPEG=ON
 cmake --build build-nojpeg --parallel
-ctest --test-dir build-nojpeg --show-only=json-v1 | jq -e '(.tests | length == 178) and ([.tests[].name] | map(startswith("libuvc.mjpeg.")) | any | not)'
+ctest --test-dir build-nojpeg --show-only=json-v1 | jq -e '(.tests | length == 181) and ([.tests[].name] | map(startswith("libuvc.mjpeg.")) | any | not)'
 ctest --test-dir build-nojpeg --output-on-failure --no-tests=error
 ```
 

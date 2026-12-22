@@ -1030,6 +1030,7 @@ const uvc_input_terminal_t *uvc_get_input_terminals(uvc_device_handle_t *devh) {
  * @param devh Device handle to an open UVC device
  */
 const uvc_output_terminal_t *uvc_get_output_terminals(uvc_device_handle_t *devh) {
+  (void) devh;
   return NULL; /* @todo */
 }
 
@@ -1482,6 +1483,7 @@ uvc_error_t uvc_parse_vc_input_terminal(uvc_device_t *dev,
   uvc_input_terminal_t *term;
   size_t i;
 
+  (void) dev;
   UVC_ENTER();
 
   if (block_size < 6) {
@@ -1531,6 +1533,7 @@ uvc_error_t uvc_parse_vc_processing_unit(uvc_device_t *dev,
   uvc_processing_unit_t *unit;
   size_t i;
 
+  (void) dev;
   UVC_ENTER();
 
   if (block_size < 8 || block_size < 8 + (size_t) block[7]) {
@@ -1564,6 +1567,7 @@ uvc_error_t uvc_parse_vc_selector_unit(uvc_device_t *dev,
 					 const unsigned char *block, size_t block_size) {
   uvc_selector_unit_t *unit;
 
+  (void) dev;
   UVC_ENTER();
 
   /* bUnitID is at offset 3. */
@@ -1597,6 +1601,7 @@ uvc_error_t uvc_parse_vc_extension_unit(uvc_device_t *dev,
   int size_of_controls, num_in_pins;
   int i;
 
+  (void) dev;
   UVC_ENTER();
 
   /* bControlSize, at 22 + bNrInPins, gives the length of the controls after it. */
@@ -2216,6 +2221,8 @@ uvc_error_t uvc_parse_vs(
   uvc_error_t ret;
   int descriptor_subtype;
 
+  (void) dev;
+  (void) info;
   UVC_ENTER();
 
   ret = UVC_SUCCESS;

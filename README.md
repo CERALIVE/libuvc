@@ -76,6 +76,15 @@ To build, you can just run these shell commands:
 and you're set! If you want to change the build configuration, you can edit `CMakeCache.txt`
 in the build directory, or use a CMake GUI to make the desired changes.
 
+`ENABLE_WARNINGS` enables `-Wall -Wextra` by default with GCC and Clang. Warnings are
+non-fatal unless you set `-DWARNINGS_AS_ERRORS=ON`. CI uses that option with and
+without JPEG, and checks the short-header warning with debug messages enabled.
+
+Run `bash tests/check-controls.sh` from the repository root to compare the outputs of
+`python3 src/ctrl-gen.py -i standard-units.yaml` (modes `def`, `decl` and `yaml`) with
+`src/ctrl-gen.c`, the marked declarations in `include/libuvc/libuvc.h` and the YAML
+itself. The check requires one ordered marker pair and writes only to temporary files.
+
 `LIBUVC_INSTALL` (on by default) generates the install rules. A project that uses libuvc with
 `add_subdirectory()` and builds libusb itself, providing it as a target of its own, has to turn
 it off: libuvc's installed CMake package could not refer to that target.
@@ -90,7 +99,8 @@ is set at run time instead, with `uvc_set_transfer_buffers()`.
 `BUILD_EXAMPLE` enables the example program. `BUILD_TEST` enables `uvc_test`, an
 interactive OpenCV demo that needs a real UVC camera and a display; it is not the
 automated test suite. `BUILD_TESTING` enables the default-off, hardware-independent
-Linux CTest suite. Configure, build, inspect, and run its static build with:
+Linux CTest suite. It also needs Bash, Python 3 and PyYAML (`python3-yaml` on Debian).
+Configure, build, inspect, and run its static build with:
 
     cmake -S . -B build/regression \
       -DCMAKE_BUILD_TYPE=Debug \
@@ -101,10 +111,11 @@ Linux CTest suite. Configure, build, inspect, and run its static build with:
       -DBUILD_TESTING=ON
     cmake --build build/regression --parallel
     ctest --test-dir build/regression --show-only=json-v1 \
-      | jq -e '.tests | length == 184'
+      | jq -e '.tests | length == 187'
     ctest --test-dir build/regression --output-on-failure --no-tests=error
 
-The 184 cases are grouped as descriptor (36: `h264`, `h265`,
+The 187 cases are grouped as generated (3: `current`, `stale`, `missing_marker`),
+descriptor (36: `h264`, `h265`,
 `truncated_format`, `truncated_frame`, `degenerate_h26x`,
 `scanner_vc_header_short`, `scanner_vc_oversized`, `scanner_vc_zero`,
 `scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`,
@@ -172,7 +183,7 @@ reattach (12: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 `close_stops_thread`).
 
 The fifteen guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
-`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 169 guard-independent cases, and CI
+`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 172 guard-independent cases, and CI
 runs that configuration too so a rollback stays a real rollback. Four of the
 reattach cases really do `SIGKILL` a forked victim process — that is the point,
 since the defect is defined by cleanup code never running. One of those four
@@ -184,7 +195,7 @@ the same symptom. What such a process still owes the kernel does not depend on t
 guard, so the two `claim` cases run in both configurations.
 
 The six mjpeg cases exist only when the library can decode JPEG. With
-`-DDISABLE_JPEG=ON` the other 178 remain, and CI runs that configuration too.
+`-DDISABLE_JPEG=ON` the other 181 remain, and CI runs that configuration too.
 
 CI runs this suite without camera hardware on Ubuntu 22.04
 and Ubuntu 24.04. It also builds the two projects in `tests/package/`: one links the

@@ -37,15 +37,49 @@ int __real_pthread_cond_broadcast(pthread_cond_t *);
 /* The sweeps open thousands of streams; don't log each one's first bad
  * header. header_warning checks the log itself. */
 static int mute_library, library_logs;
-int __wrap_fprintf(FILE *f, const char *format, ...) {
-  va_list args;
+static FILE *debug_stream;
+static FILE *log_destination(FILE *f, const char *format) {
+#ifdef LIBUVC_TEST_DEBUG_TRACES
+  /* Keep debug traces on the original stderr while capturing warnings. */
+  if (debug_stream && f == stderr && !strncmp(format, "[%s:%d", 6))
+    f = debug_stream;
+#endif
   if (!strncmp(format, "libuvc: ", 8)) {
     ++library_logs;
     if (mute_library)
-      return 0;
+      return NULL;
   }
+  return f;
+}
+
+/* Optimized glibc builds can lower fprintf to either checked entry point.
+ * Forward the original flag and bypass the wrapper after counting once. */
+#if defined(__GLIBC__) && __USE_FORTIFY_LEVEL > 1
+int __real___vfprintf_chk(FILE *, int, const char *, va_list);
+
+int __wrap___vfprintf_chk(FILE *f, int flag, const char *format, va_list args) {
+  f = log_destination(f, format);
+  return f ? __real___vfprintf_chk(f, flag, format, args) : 0;
+}
+
+int __wrap___fprintf_chk(FILE *f, int flag, const char *format, ...) {
+  va_list args;
   va_start(args, format);
-  int n = vfprintf(f, format, args);
+  int n = __wrap___vfprintf_chk(f, flag, format, args);
+  va_end(args);
+  return n;
+}
+#endif
+
+int __wrap_fprintf(FILE *f, const char *format, ...) {
+  va_list args;
+  va_start(args, format);
+#if defined(__GLIBC__) && __USE_FORTIFY_LEVEL > 1
+  int n = __wrap___vfprintf_chk(f, 0, format, args);
+#else
+  f = log_destination(f, format);
+  int n = f ? vfprintf(f, format, args) : 0;
+#endif
   va_end(args);
   return n;
 }
@@ -1203,8 +1237,8 @@ static void send_bytes(const uint8_t *p, int n) {
   struct libusb_transfer *t = pending[0];
   memcpy(t->buffer, p, n);
   if (t->num_iso_packets)
-    report_packets(t, (struct iso_packet){LIBUSB_TRANSFER_COMPLETED, n},
-                   (struct iso_packet){LIBUSB_TRANSFER_COMPLETED});
+    report_packets(t, (struct iso_packet){.status = LIBUSB_TRANSFER_COMPLETED, .n = n},
+                   (struct iso_packet){.status = LIBUSB_TRANSFER_COMPLETED});
   else
     t->actual_length = n;
   t->status = LIBUSB_TRANSFER_COMPLETED;
@@ -1510,7 +1544,7 @@ static void iso_damage(int idle) {
   packet(s, UVC_STREAM_EOF, 1);
   report_packets(t, (struct iso_packet){LIBUSB_TRANSFER_COMPLETED, 3,
                                         (uint8_t[]){2, UVC_STREAM_FID, 2}},
-                 (struct iso_packet){LIBUSB_TRANSFER_ERROR});
+                 (struct iso_packet){.status = LIBUSB_TRANSFER_ERROR});
   t->status = LIBUSB_TRANSFER_COMPLETED;
   completing = 1;
   t->callback(t);
@@ -1527,7 +1561,7 @@ static void iso_damage(int idle) {
   /* Loss before the first readable FID must still suppress the tail. */
   if (idle) /* A header-only packet of the finished picture doesn't claim the loss. */
     _uvc_process_payload(s, (uint8_t[]){2, UVC_STREAM_EOH}, 2);
-  report_packets(t, (struct iso_packet){LIBUSB_TRANSFER_ERROR},
+  report_packets(t, (struct iso_packet){.status = LIBUSB_TRANSFER_ERROR},
                  (struct iso_packet){LIBUSB_TRANSFER_COMPLETED, 3,
                                      (uint8_t[]){2, UVC_STREAM_FID | UVC_STREAM_EOF, 4}});
   t->status = LIBUSB_TRANSFER_COMPLETED;
@@ -1558,8 +1592,8 @@ static void complete(struct libusb_transfer *t, enum event event, uint8_t bits) 
   t->status = LIBUSB_TRANSFER_COMPLETED;
   if (t->num_iso_packets) {
     report_packets(t, (struct iso_packet){event == LOSS ? LIBUSB_TRANSFER_ERROR
-                                                        : LIBUSB_TRANSFER_COMPLETED, length},
-                   (struct iso_packet){LIBUSB_TRANSFER_COMPLETED});
+                                                        : LIBUSB_TRANSFER_COMPLETED, .n = length},
+                   (struct iso_packet){.status = LIBUSB_TRANSFER_COMPLETED});
   } else {
     if (event == LOSS) /* Keeps the payload boundary, unlike an overflow. */
       t->status = LIBUSB_TRANSFER_STALL;
@@ -1715,7 +1749,7 @@ static void wire(struct libusb_transfer *t, int status, uint8_t flags,
   if (!t->num_iso_packets)
     t->actual_length = n;
   else
-    report_packets(t, (struct iso_packet){packet_status, n}, (struct iso_packet){cut});
+    report_packets(t, (struct iso_packet){.status = packet_status, .n = n}, (struct iso_packet){.status = cut});
   t->status = status;
   completing = 1;
   t->callback(t);
@@ -1818,7 +1852,7 @@ static void regression(const struct regression *r) {
     wire(t, done, r->buffer, r->buffered, 3, done);
   int status = r->complete ? done : LIBUSB_TRANSFER_TIMED_OUT;
   if (r->stale) {
-    report_packets(t, (struct iso_packet){NOT_REPORTED}, (struct iso_packet){NOT_REPORTED});
+    report_packets(t, (struct iso_packet){.status = NOT_REPORTED}, (struct iso_packet){.status = NOT_REPORTED});
     t->status = status;
     completing = 1;
     t->callback(t);
@@ -1889,18 +1923,18 @@ static const struct retry_shape {
   int len, headerless;               /* bulk: bytes of {2, flags, 9, 9, 9} */
   struct { int status, data; } pkt[2]; /* ISO: {2, flags, 9 - i} per packet */
 } bulk_shapes[] = {
-  {"timeout, nothing", LIBUSB_TRANSFER_TIMED_OUT},
-  {"timeout, readable prefix", LIBUSB_TRANSFER_TIMED_OUT, 1, 1, 3},
-  {"timeout, all data", LIBUSB_TRANSFER_TIMED_OUT, 1, 1, 5},
-  {"timeout, cut header", LIBUSB_TRANSFER_TIMED_OUT, 0, 0, 1},
-  {"timeout, headerless prefix", LIBUSB_TRANSFER_TIMED_OUT, 0, 0, 3, 1},
-  {"stall with data", LIBUSB_TRANSFER_STALL, 0, 0, 5},
-  {"overflow with data", LIBUSB_TRANSFER_OVERFLOW, 0, 0, 5},
-  {"stall without data", LIBUSB_TRANSFER_STALL},
-  {"overflow without data", LIBUSB_TRANSFER_OVERFLOW},
-  {"terminal error with data", LIBUSB_TRANSFER_ERROR, 0, 0, 5},
+  {"timeout, nothing", .status = LIBUSB_TRANSFER_TIMED_OUT},
+  {"timeout, readable prefix", LIBUSB_TRANSFER_TIMED_OUT, 1, 1, .len = 3},
+  {"timeout, all data", LIBUSB_TRANSFER_TIMED_OUT, 1, 1, .len = 5},
+  {"timeout, cut header", LIBUSB_TRANSFER_TIMED_OUT, .len = 1},
+  {"timeout, headerless prefix", LIBUSB_TRANSFER_TIMED_OUT, .len = 3, .headerless = 1},
+  {"stall with data", LIBUSB_TRANSFER_STALL, .len = 5},
+  {"overflow with data", LIBUSB_TRANSFER_OVERFLOW, .len = 5},
+  {"stall without data", .status = LIBUSB_TRANSFER_STALL},
+  {"overflow without data", .status = LIBUSB_TRANSFER_OVERFLOW},
+  {"terminal error with data", LIBUSB_TRANSFER_ERROR, .len = 5},
 }, iso_shapes[] = {
-  {"timeout, nothing", LIBUSB_TRANSFER_TIMED_OUT},
+  {"timeout, nothing", .status = LIBUSB_TRANSFER_TIMED_OUT},
   {"timeout, first packet", LIBUSB_TRANSFER_TIMED_OUT, 1, 1,
    .pkt = {{LIBUSB_TRANSFER_COMPLETED, 1}}},
   {"timeout, second packet", LIBUSB_TRANSFER_TIMED_OUT, 1, 1,
@@ -1915,8 +1949,8 @@ static const struct retry_shape {
    .pkt = {{LIBUSB_TRANSFER_COMPLETED, 1}, {LIBUSB_TRANSFER_ERROR, 1}}},
   {"stall with data", LIBUSB_TRANSFER_STALL, 0, 1, .pkt = {{LIBUSB_TRANSFER_COMPLETED, 1}}},
   {"overflow with data", LIBUSB_TRANSFER_OVERFLOW, 0, 1, .pkt = {{LIBUSB_TRANSFER_COMPLETED, 1}}},
-  {"stall without data", LIBUSB_TRANSFER_STALL},
-  {"overflow without data", LIBUSB_TRANSFER_OVERFLOW},
+  {"stall without data", .status = LIBUSB_TRANSFER_STALL},
+  {"overflow without data", .status = LIBUSB_TRANSFER_OVERFLOW},
   {"terminal error with data", LIBUSB_TRANSFER_ERROR, .pkt = {{LIBUSB_TRANSFER_COMPLETED, 1}}},
 };
 
@@ -2312,185 +2346,185 @@ static const struct script_row {
 } sync_rows[] = {
   {"s1 abandoned rest, a fresh full payload follows",
    {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x83, X6(33)), STEP(0, 2, 0x80, X14(44)),
-    STEP(0, 2, 0x82, 55), STEP(0, 2, 0x83, 66), STEP(0, 2, 0x82, 77), {-1}},
-   {{1, 11, 1}, {4, 77, 1}}},
+    STEP(0, 2, 0x82, 55), STEP(0, 2, 0x83, 66), STEP(0, 2, 0x82, 77), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {4, 77, 1}}},
   {"s2 a timeout that filled the request leaves no rest",
    {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x83, X14(33)), STEP(0, 2, 0x80, X14(44)),
-    STEP(0, 2, 0x82, 55), STEP(0, 2, 0x83, 66), {-1}},
-   {{1, 11, 1}, {3, 44, 15}, {4, 66, 1}}},
+    STEP(0, 2, 0x82, 55), STEP(0, 2, 0x83, 66), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {3, 44, 15}, {4, 66, 1}}},
   {"s3 the rest shares a completion with the next payload",
    {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x83, X6(33)),
     STEP(0, X6(33), 33, 33, 2, 0x80, X6(44)), STEP(0, 2, 0x82, 55, 55, 55, 55, 55),
-    STEP(0, 2, 0x83, 66), STEP(0, 2, 0x82, 77), {-1}},
-   {{1, 11, 1}, {4, 77, 1}}},
+    STEP(0, 2, 0x83, 66), STEP(0, 2, 0x82, 77), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {4, 77, 1}}},
   {"s4 a stall before the rest",
    {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x83, X6(33)), EMPTY(4), STEP(0, 2, 0x82, 44),
-    STEP(0, 2, 0x83, 55), STEP(0, 2, 0x82, 66), {-1}},
-   {{1, 11, 1}, {4, 66, 1}}},
+    STEP(0, 2, 0x83, 55), STEP(0, 2, 0x82, 66), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {4, 66, 1}}},
   {"s5 a failed slot's continuation on the other slot",
    {STEP(0, 2, 0x82, 11), STEP(1, 2, 0x81, X6(33)), STEP(0, 2, 0x83, X6(0xee)),
-    STEP(0, 2, 0x83, 55), STEP(0, 2, 0x82, 66), {-1}},
-   {{1, 11, 1}, {3, 66, 1}}},
+    STEP(0, 2, 0x83, 55), STEP(0, 2, 0x82, 66), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {3, 66, 1}}},
   {"s6 an empty timeout keeps the payload start unknown",
    {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x83, X6(33)), EMPTY(2),
     STEP(0, 2, 0x83, 0xee, 0xee, 0xee, 0xee, 0xee), STEP(0, 2, 0x82, 44),
-    STEP(0, 2, 0x83, 55), {-1}},
-   {{1, 11, 1}, {4, 55, 1}}},
+    STEP(0, 2, 0x83, 55), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {4, 55, 1}}},
   {"s7 a mid-picture cut on an EOF-less camera, the rest resent",
    {STEP(0, 2, 0x80, 0x11), STEP(0, 2, 0x81, 0x21), STEP(2, 2, 0x81, X6(0x22)), STEP(0, X6(0x22)),
     STEP(0, 2, 0x81, 0x23), STEP(0, 2, 0x80, 0x31), STEP(0, 2, 0x81, 0x41), STEP(0, 2, 0x80, 0x51),
-    {-1}},
-   {{1, 0x11, 1}, {4, 0x41, 1}}},
+    EMPTY(-1)},
+   .pubs = {{1, 0x11, 1}, {4, 0x41, 1}}},
   {"s8 a slot that fails with nothing received",
-   {STEP(0, 2, 0x82, 11), EMPTY(1), STEP(0, 2, 0x83, 22), STEP(0, 2, 0x82, 33), {-1}},
-   {{1, 11, 1}, {3, 33, 1}}},
+   {STEP(0, 2, 0x82, 11), EMPTY(1), STEP(0, 2, 0x83, 22), STEP(0, 2, 0x82, 33), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {3, 33, 1}}},
   {"s9 the rest and a short payload fill a request together",
    {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x81, X6(22)), STEP(0, X6(22), 22, 22, 2, 0x83, X6(23)),
-    STEP(0, 2, 0x82, 33), STEP(0, 2, 0x83, 44), STEP(0, 2, 0x82, 55), STEP(0, 2, 0x83, 66), {-1}},
-   {{1, 11, 1}, {4, 66, 1}}},
+    STEP(0, 2, 0x82, 33), STEP(0, 2, 0x83, 44), STEP(0, 2, 0x82, 55), STEP(0, 2, 0x83, 66), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {4, 66, 1}}},
   {"s10 five pictures fill their requests after a cut, then one ends short",
    {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x83, X6(22)), STEP(0, 2, 0x82, X14(40)),
     STEP(0, 2, 0x83, X14(41)), STEP(0, 2, 0x82, X14(42)), STEP(0, 2, 0x83, X14(43)),
     STEP(0, 2, 0x82, X14(44)), STEP(0, 2, 0x83, X6(45)), STEP(0, 2, 0x82, X14(46)),
-    STEP(0, 2, 0x83, X14(47)), {-1}},
-   {{1, 11, 1}, {4, 47, 14}}},
+    STEP(0, 2, 0x83, X14(47)), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {4, 47, 14}}},
   {"s11 eight pictures unread after a cut: thirteen lost",
    {STEP(0, 2, 0x83, 11), STEP(0, 2, 0x80, 12), STEP(2, 2), STEP(0, 2, 0x82, X14(40)),
     STEP(0, 2, 0x83, X14(41)), STEP(0, 2, 0x82, X14(42)), STEP(0, 2, 0x83, X14(43)),
     STEP(0, 2, 0x82, X14(44)), STEP(0, 2, 0x83, X14(45)), STEP(0, 2, 0x82, X14(46)),
     STEP(0, 2, 0x83, X6(47)), STEP(0, 2, 0x82, 48), STEP(0, 2, 0x83, 49), STEP(0, 2, 0x82, 50),
-    {-1}},
-   {{1, 11, 1}, {4, 50, 1}}},
+    EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {4, 50, 1}}},
   {"m1 ISO: a loss joins two maximum-size pictures, the second one's end follows",
    {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, X14(21)), EMPTY(4), STEP(0, 2, 0x81, X14(31)),
-    STEP(0, 2, 0x81, X14(32)), STEP(0, 2, 0x83, 33, 33, 33, 33), STEP(0, 2, 0x82, 44), {-1}},
+    STEP(0, 2, 0x81, X14(32)), STEP(0, 2, 0x83, 33, 33, 33, 33), STEP(0, 2, 0x82, 44), EMPTY(-1)},
    {{1, 11, 1}, {3, 44, 1}}, 1},
   {"m2 bulk: the same loss on an EOF-less camera",
    {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, X14(21)), EMPTY(4), STEP(0, 2, 0x81, X14(31)),
-    STEP(0, 2, 0x81, X14(32)), STEP(0, 2, 0x81, 33, 33, 33, 33), STEP(0, 2, 0x82, 44), {-1}},
-   {{1, 11, 1}, {3, 44, 1}}},
+    STEP(0, 2, 0x81, X14(32)), STEP(0, 2, 0x81, 33, 33, 33, 33), STEP(0, 2, 0x82, 44), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {3, 44, 1}}},
   {"o1 an overflow that reports nothing hides a cut payload",
    {STEP(0, 2, 0x82, 11), EMPTY(6), STEP(0, 2, 0x83, X6(0xee)), STEP(0, 2, 0x83, 33),
-    STEP(0, 2, 0x82, 44), {-1}},
-   {{1, 11, 1}, {3, 44, 1}}},
+    STEP(0, 2, 0x82, 44), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {3, 44, 1}}},
   {"o2 an overflow inside a picture",
    {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, 22), EMPTY(6), STEP(0, X6(0xee)), STEP(0, 2, 0x83, 23),
-    STEP(0, 2, 0x82, 33), STEP(0, 2, 0x83, 44), {-1}},
-   {{1, 11, 1}, {4, 44, 1}}},
+    STEP(0, 2, 0x82, 33), STEP(0, 2, 0x83, 44), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {4, 44, 1}}},
   {"e1 an empty EOF after a cut and its rest doesn't pay the charge",
    {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x83, X6(33)), STEP(0, X6(0xee), 0xee), STEP(0, 2, 0x83),
-    STEP(0, 2, 0x82, 44), STEP(0, 2, 0x83, 55), {-1}},
-   {{1, 11, 1}, {4, 55, 1}}},
+    STEP(0, 2, 0x82, 44), STEP(0, 2, 0x83, 55), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {4, 55, 1}}},
   {"e2 an empty EOF with the error bit doesn't pay it either",
    {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x83, X6(33)), STEP(0, X6(0xee), 0xee), STEP(0, 2, 0xc3),
-    STEP(0, 2, 0x82, 44), STEP(0, 2, 0x83, 55), {-1}},
-   {{1, 11, 1}, {5, 55, 1}}},
+    STEP(0, 2, 0x82, 44), STEP(0, 2, 0x83, 55), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {5, 55, 1}}},
   {"e3 an empty payload with the error bit leaves the charge to its picture's data",
    {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x83, X6(33)), STEP(0, X6(0xee), 0xee), STEP(0, 2, 0xc0),
-    STEP(0, 2, 0x82, 44), STEP(0, 2, 0x83, 55), STEP(0, 2, 0x82, 66), {-1}},
-   {{1, 11, 1}, {4, 55, 1}, {5, 66, 1}}},
+    STEP(0, 2, 0x82, 44), STEP(0, 2, 0x83, 55), STEP(0, 2, 0x82, 66), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {4, 55, 1}, {5, 66, 1}}},
   {"a1 abandoned rest after a cut EOF payload",
    {STEP(0, 2, 0x82, 0x11), STEP(2, 2, 0x83), STEP(0, 2, 0x80, 0x31), STEP(0, 2, 0x82, 0x32),
-    STEP(0, 2, 0x83, 0x44), {-1}},
-   {{1, 0x11, 1}, {4, 0x44, 1}}},
+    STEP(0, 2, 0x83, 0x44), EMPTY(-1)},
+   .pubs = {{1, 0x11, 1}, {4, 0x44, 1}}},
   {"a2 abandoned rest on an EOF-less camera",
    {STEP(0, 2, 0x80, 0x11), STEP(2, 2, 0x80), STEP(0, 2, 0x81, 0x21), STEP(0, 2, 0x81, 0x22),
-    STEP(0, 2, 0x80, 0x31), STEP(0, 2, 0x81, 0x41), STEP(0, 2, 0x80, 0x51), {-1}},
-   {{3, 0x31, 1}, {4, 0x41, 1}}},
+    STEP(0, 2, 0x80, 0x31), STEP(0, 2, 0x81, 0x41), STEP(0, 2, 0x80, 0x51), EMPTY(-1)},
+   .pubs = {{3, 0x31, 1}, {4, 0x41, 1}}},
 }, restart_rows[] = {
   {"p1 bulk restart inside a picture",
    {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, 22), EMPTY(RESTART), STEP(0, 2, 0x83, 33),
-    STEP(0, 2, 0x82, 44), {-1}},
-   {{1, 11, 1}, {2, 44, 1}}},
+    STEP(0, 2, 0x82, 44), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {2, 44, 1}}},
   {"p2 bulk restart after a cut, its rest reads like a header",
    {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x83, X6(33)), EMPTY(RESTART), STEP(0, 2, 0x83, X6(0xee)),
-    STEP(0, 2, 0x82, 44), STEP(0, 2, 0x83, 55), {-1}},
-   {{1, 11, 1}, {2, 55, 1}}},
+    STEP(0, 2, 0x82, 44), STEP(0, 2, 0x83, 55), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {2, 55, 1}}},
   {"p3 bulk restart inside a picture, a fresh one follows",
-   {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, 22), EMPTY(RESTART), STEP(0, 2, 0x82, 33), {-1}},
-   {{1, 11, 1}, {1, 33, 1}}},
+   {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, 22), EMPTY(RESTART), STEP(0, 2, 0x82, 33), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {1, 33, 1}}},
   {"p4 bulk restart between pictures",
-   {STEP(0, 2, 0x82, 11), EMPTY(RESTART), STEP(0, 2, 0x82, 22), {-1}},
-   {{1, 11, 1}, {1, 22, 1}}},
+   {STEP(0, 2, 0x82, 11), EMPTY(RESTART), STEP(0, 2, 0x82, 22), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {1, 22, 1}}},
   {"p5 ISO restart inside a picture",
    {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, 22), EMPTY(RESTART), STEP(0, 2, 0x83, 33),
-    STEP(0, 2, 0x82, 44), {-1}},
+    STEP(0, 2, 0x82, 44), EMPTY(-1)},
    {{1, 11, 1}, {2, 44, 1}}, 1},
   {"p6 ISO restart, the next picture began during the pause",
-   {STEP(0, 2, 0x82, 11), EMPTY(RESTART), STEP(0, 2, 0x83, 33), STEP(0, 2, 0x82, 44), {-1}},
+   {STEP(0, 2, 0x82, 11), EMPTY(RESTART), STEP(0, 2, 0x83, 33), STEP(0, 2, 0x82, 44), EMPTY(-1)},
    {{1, 11, 1}, {2, 44, 1}}, 1},
   {"p7 bulk restart after a loss no header placed",
    {STEP(0, 2, 0x82, 11), EMPTY(4), EMPTY(RESTART), STEP(0, 2, 0x83, 33), STEP(0, 2, 0x82, 44),
-    {-1}},
-   {{1, 11, 1}, {2, 44, 1}}},
+    EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {2, 44, 1}}},
   {"p8 bulk restart after a picture's header-only start",
    {STEP(0, 2, 0x82, 11), STEP(0, 6, 0x85, 1, 2, 3, 4), EMPTY(RESTART), STEP(0, 2, 0x83, 33),
-    STEP(0, 2, 0x82, 44), {-1}},
-   {{1, 11, 1}, {2, 44, 1}}},
+    STEP(0, 2, 0x82, 44), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {2, 44, 1}}},
   {"p9 ISO restart, an empty EOF doesn't pay the charge",
    {STEP(0, 2, 0x82, 11), EMPTY(RESTART), STEP(0, 2, 0x83), STEP(0, 2, 0x82, 33),
-    STEP(0, 2, 0x83, 44), {-1}},
+    STEP(0, 2, 0x83, 44), EMPTY(-1)},
    {{1, 11, 1}, {2, 44, 1}}, 1},
   {"p10 bulk stop cuts a payload",
    {STEP(0, 2, 0x82, 11), STEP(RESTART, 2, 0x83, X6(33)), STEP(0, 2, 0x83, X6(0xee)),
-    STEP(0, 2, 0x82, 44), STEP(0, 2, 0x83, 55), {-1}},
-   {{1, 11, 1}, {2, 55, 1}}},
+    STEP(0, 2, 0x82, 44), STEP(0, 2, 0x83, 55), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {2, 55, 1}}},
   {"p11 bulk, two restarts inside one picture",
    {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, 22), EMPTY(RESTART), EMPTY(RESTART),
-    STEP(0, 2, 0x83, 33), STEP(0, 2, 0x82, 44), {-1}},
-   {{1, 11, 1}, {2, 44, 1}}},
+    STEP(0, 2, 0x83, 33), STEP(0, 2, 0x82, 44), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {2, 44, 1}}},
   {"p13 bulk restart after a loss inside a picture",
    {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, 22), EMPTY(4), EMPTY(RESTART), STEP(0, 2, 0x82, 33),
-    STEP(0, 2, 0x83, 44), {-1}},
-   {{1, 11, 1}, {2, 44, 1}}},
+    STEP(0, 2, 0x83, 44), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {2, 44, 1}}},
   {"p14 bulk restart after a loss and an idle header",
    {STEP(0, 2, 0x82, 11), EMPTY(4), STEP(0, 2, 0x80), EMPTY(RESTART), STEP(0, 2, 0x83, 33),
-    STEP(0, 2, 0x82, 44), {-1}},
-   {{1, 11, 1}, {2, 44, 1}}},
+    STEP(0, 2, 0x82, 44), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {2, 44, 1}}},
   {"p15 ISO restart whose requests all completed first",
-   {STEP(0, 2, 0x82, 11), EMPTY(RACED_RESTART), STEP(0, 2, 0x83, 33), STEP(0, 2, 0x82, 44), {-1}},
+   {STEP(0, 2, 0x82, 11), EMPTY(RACED_RESTART), STEP(0, 2, 0x83, 33), STEP(0, 2, 0x82, 44), EMPTY(-1)},
    {{1, 11, 1}, {2, 44, 1}}, 1},
   {"p16 ISO restart, an empty payload with the error bit, then its picture's data",
    {STEP(0, 2, 0x82, 11), EMPTY(RESTART), STEP(0, 2, 0xc1), STEP(0, 2, 0x83, 44),
-    STEP(0, 2, 0x82, 55), STEP(0, 2, 0x83, 66), {-1}},
+    STEP(0, 2, 0x82, 55), STEP(0, 2, 0x83, 66), EMPTY(-1)},
    {{1, 11, 1}, {2, 55, 1}, {3, 66, 1}}, 1},
   {"p17 bulk restart inside a cut picture: the next one is still charged",
    {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, 22), STEP(2, 2, 0x81, X6(23)), EMPTY(RESTART),
-    STEP(0, X6(0xee), 0xee), STEP(0, 2, 0x83, 24), STEP(0, 2, 0x82, 33), STEP(0, 2, 0x83, 44), {-1}},
-   {{1, 11, 1}, {3, 44, 1}}},
+    STEP(0, X6(0xee), 0xee), STEP(0, 2, 0x83, 24), STEP(0, 2, 0x82, 33), STEP(0, 2, 0x83, 44), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {3, 44, 1}}},
   {"p18 bulk restart after a loss and a header-only start: that picture pays",
    {STEP(0, 2, 0x82, 11), EMPTY(4), STEP(0, 2, 0x81), EMPTY(RESTART), STEP(0, 2, 0x83, 33),
-    STEP(0, 2, 0x82, 44), {-1}},
-   {{1, 11, 1}, {2, 44, 1}}},
+    STEP(0, 2, 0x82, 44), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {2, 44, 1}}},
   {"p21 bulk restart right after an empty EOF: the same ID starts a new picture",
    {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, 22), STEP(0, 2, 0x83), EMPTY(RESTART),
-    STEP(0, 2, 0x83, 33), {-1}},
-   {{1, 11, 1}, {2, 22, 1}, {1, 33, 1}}},
+    STEP(0, 2, 0x83, 33), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {2, 22, 1}, {1, 33, 1}}},
 }, field_rows[] = {
   {"h1 PTS declared with two field bytes",
-   {STEP(0, 2, 0x82, 11), STEP(0, 4, 0x87, 1, 2, 22), STEP(0, 2, 0x82, 33), {-1}},
-   {{1, 11, 1}, {3, 33, 1}}},
+   {STEP(0, 2, 0x82, 11), STEP(0, 4, 0x87, 1, 2, 22), STEP(0, 2, 0x82, 33), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {3, 33, 1}}},
   {"h2 SCR declared without its SOF counter",
-   {STEP(0, 2, 0x82, 11), STEP(0, 6, 0x8b, 1, 2, 3, 4, 22), STEP(0, 2, 0x82, 33), {-1}},
-   {{1, 11, 1}, {3, 33, 1}}},
+   {STEP(0, 2, 0x82, 11), STEP(0, 6, 0x8b, 1, 2, 3, 4, 22), STEP(0, 2, 0x82, 33), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {3, 33, 1}}},
   {"h3 PTS and SCR declared with eight field bytes",
    {STEP(0, 2, 0x82, 11), STEP(0, 10, 0x8f, 1, 2, 3, 4, 5, 6, 7, 8, 22),
-    STEP(0, 2, 0x82, 33), {-1}},
-   {{1, 11, 1}, {3, 33, 1}}},
+    STEP(0, 2, 0x82, 33), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {3, 33, 1}}},
   {"h4 header length 2 with PTS declared",
-   {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x87, 66), STEP(0, 2, 0x82, 33), {-1}},
-   {{1, 11, 1}, {3, 33, 1}}},
+   {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x87, 66), STEP(0, 2, 0x82, 33), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {3, 33, 1}}},
   {"h5 header-only EOF with an invalid SCR",
-   {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, 22), STEP(0, 2, 0x8b), STEP(0, 2, 0x82, 33), {-1}},
-   {{1, 11, 1}, {3, 33, 1}}},
+   {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, 22), STEP(0, 2, 0x8b), STEP(0, 2, 0x82, 33), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {3, 33, 1}}},
   {"h6 malformed fields inside a picture",
    {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, 22), STEP(0, 4, 0x85, 1, 2, 23),
-    STEP(0, 2, 0x83, 24), STEP(0, 2, 0x82, 33), {-1}},
-   {{1, 11, 1}, {3, 33, 1}}},
+    STEP(0, 2, 0x83, 24), STEP(0, 2, 0x82, 33), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {3, 33, 1}}},
   {"h7 complete optional fields still publish",
    {STEP(0, 2, 0x82, 11), STEP(0, 12, 0x8f, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 22),
-    STEP(0, 2, 0x82, 33), {-1}},
-   {{1, 11, 1}, {2, 22, 1}, {3, 33, 1}}},
+    STEP(0, 2, 0x82, 33), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {2, 22, 1}, {3, 33, 1}}},
 };
 
 /* What the event thread does while uvc_stream_stop() waits. */
@@ -2531,8 +2565,8 @@ static void script_row(const struct script_row *r) {
     int terminal = p->status == LIBUSB_TRANSFER_ERROR;
     memcpy(t->buffer, p->b, p->n);
     if (r->iso)
-      report_packets(t, (struct iso_packet){p->status, p->n},
-                     (struct iso_packet){LIBUSB_TRANSFER_COMPLETED});
+      report_packets(t, (struct iso_packet){.status = p->status, .n = p->n},
+                     (struct iso_packet){.status = LIBUSB_TRANSFER_COMPLETED});
     t->status = p->status;
     t->actual_length = p->n;
     if (terminal) {
@@ -3877,7 +3911,7 @@ static void header_warning(void) {
   static const uint8_t good[] = {2, 0x82, 11}, bad[] = {4, 0x87, 1, 2, 22};
   char *log = NULL;
   size_t size = 0, lines = 0;
-  FILE *err = stderr;
+  debug_stream = stderr;
   uvc_stream_handle_t *s = start_stream(0);
   stderr = open_memstream(&log, &size);
   send_bytes(good, sizeof(good));
@@ -3892,11 +3926,14 @@ static void header_warning(void) {
   uvc_error_t started = uvc_stream_start(s, NULL, NULL, 0);
   send_bytes(bad, sizeof(bad));
   fclose(stderr);
-  stderr = err;
+  stderr = debug_stream;
+  debug_stream = NULL;
   for (size_t i = 0; i < size; ++i)
     lines += log[i] == '\n';
   CHECK(stopped == UVC_SUCCESS && started == UVC_SUCCESS);
-  CHECK(!before && lines == 1 && strstr(log, "bHeaderLength 4") && strstr(log, "0x87"));
+  CHECK(!before && lines == 1 && !strcmp(log,
+        "libuvc: dropping payloads whose header is shorter than its flags "
+        "declare: bHeaderLength 4, bmHeaderInfo 0x87\n"));
   printf("4 short headers, 1 restart, logged once: %s", log);
   __real_free(log);
   close_stream(s);
@@ -4203,17 +4240,17 @@ static void spec_compare(uvc_stream_handle_t *s, int iso) {
  * header length arrived. */
 static struct spec_unit spec_cut(const uint8_t *b, size_t m, struct spec_unit u) {
   if (m >= 2 && b[0] >= 2)
-    return (struct spec_unit){SPEC_NAMED, u.picture, b[1], 1};
-  return (struct spec_unit){SPEC_UNNAMED};
+    return (struct spec_unit){SPEC_NAMED, u.picture, b[1], 1, 0};
+  return (struct spec_unit){.kind = SPEC_UNNAMED};
 }
 
 /* What one isochronous packet that reported n bytes of payload u tells. */
 static struct spec_unit spec_packet(int status, const uint8_t *b, size_t n, struct spec_unit u) {
   if (status == LIBUSB_TRANSFER_COMPLETED)
-    return n ? u : (struct spec_unit){SPEC_NONE};
+    return n ? u : (struct spec_unit){.kind = SPEC_NONE};
   if (n && (status == LIBUSB_TRANSFER_TIMED_OUT || status == LIBUSB_TRANSFER_CANCELLED))
     return spec_cut(b, n, u);
-  return (struct spec_unit){SPEC_UNNAMED};
+  return (struct spec_unit){.kind = SPEC_UNNAMED};
 }
 
 /* Bytes the device puts into one bulk request from its position: up to the
@@ -4295,7 +4332,7 @@ static void spec_bulk_rule(int status, const uint8_t *buf, size_t k, int start_p
     spec_rest();
     spec_silence(overflow ? size : k);
   } else {
-    spec_apply((struct spec_unit){SPEC_UNNAMED}, 0);
+    spec_apply((struct spec_unit){.kind = SPEC_UNNAMED}, 0);
   }
 }
 
@@ -4468,7 +4505,7 @@ static void spec_iso_fire(uvc_stream_handle_t *s) {
   for (int i = 0; i < t->num_iso_packets; ++i)
     spec_apply(spec_iso.units[i], spec_iso.bytes[i]);
   if (status != LIBUSB_TRANSFER_COMPLETED) {
-    spec_apply((struct spec_unit){SPEC_UNNAMED}, 0);
+    spec_apply((struct spec_unit){.kind = SPEC_UNNAMED}, 0);
     spec_iso.drop = spec_random(3);
     ++spec_covered[COVER_OUTAGE];
   }
@@ -4546,7 +4583,7 @@ static void spec_iso_unit(uvc_stream_handle_t *s, const uint8_t *b, size_t n,
   }
   spec_iso.bytes[spec_iso.slot] = reported ? d->actual_length : 0;
   spec_iso.units[spec_iso.slot++] = reported
-      ? spec_packet(d->status, b, d->actual_length, u) : (struct spec_unit){SPEC_UNNAMED};
+      ? spec_packet(d->status, b, d->actual_length, u) : (struct spec_unit){.kind = SPEC_UNNAMED};
   if (spec_iso.slot == t->num_iso_packets)
     spec_iso_fire(s);
 }
@@ -4566,7 +4603,7 @@ static void spec_iso_run(uvc_stream_handle_t *s) {
     spec_iso_unit(s, u->b, u->n, u->meaning, u->first, u->last);
   }
   while (spec_iso.slot)
-    spec_iso_unit(s, nothing, 0, (struct spec_unit){SPEC_NONE}, 0, 0);
+    spec_iso_unit(s, nothing, 0, (struct spec_unit){.kind = SPEC_NONE}, 0, 0);
 }
 
 /* Builds payload j of picture k (or an idle header) with data bytes, or as
@@ -4623,15 +4660,15 @@ static void spec_impair(int k, int error) {
   unsigned r = error ? 0 : spec_random(100);
   if (r < 4) {
     u->b[1] |= UVC_STREAM_ERR;
-    u->meaning = (struct spec_unit){SPEC_NAMED, k, u->b[1], u->meaning.data};
+    u->meaning = (struct spec_unit){SPEC_NAMED, k, u->b[1], u->meaning.data, 0};
     ++spec_covered[COVER_ERR];
   } else if (r < 7) {
     u->b[0] = u->n + 1 + spec_random(8);
-    u->meaning = (struct spec_unit){SPEC_NAMED, k, u->b[1], 1};
+    u->meaning = (struct spec_unit){SPEC_NAMED, k, u->b[1], 1, 0};
     ++spec_covered[COVER_TRUNCATED];
   } else if (r < 9) {
     u->b[0] = spec_random(2);
-    u->meaning = (struct spec_unit){SPEC_UNNAMED};
+    u->meaning = (struct spec_unit){.kind = SPEC_UNNAMED};
     ++spec_covered[COVER_SHORT_HEADER];
   } else if (r < 12) { /* Declare a field the header has no room for. */
     if (!(u->b[1] & UVC_STREAM_PTS))
@@ -4640,7 +4677,7 @@ static void spec_impair(int k, int error) {
       u->b[1] |= UVC_STREAM_SCR;
     else
       u->b[0] = 10; /* PTS and a 4-byte SCR, without the SOF counter */
-    u->meaning = (struct spec_unit){SPEC_NAMED, k, u->b[1], 1};
+    u->meaning = (struct spec_unit){SPEC_NAMED, k, u->b[1], 1, 0};
     ++spec_covered[COVER_FIELDS];
   }
 }
@@ -4701,7 +4738,7 @@ static void spec_sequence(int iso, unsigned index) {
         if (!spec_random(10)) { /* a broken payload between pictures */
           spec_payload(k, 0, fid, 0, 0, 1, 0, 0);
           spec_stream[spec_units - 1].b[0] = spec_random(2);
-          spec_stream[spec_units - 1].meaning = (struct spec_unit){SPEC_UNNAMED};
+          spec_stream[spec_units - 1].meaning = (struct spec_unit){.kind = SPEC_UNNAMED};
           ++spec_covered[COVER_SHORT_HEADER];
         }
         spec_payload(k, 0, fid, 0, 0, 1, 0, 0);
@@ -4711,7 +4748,7 @@ static void spec_sequence(int iso, unsigned index) {
         }
       } else {
         CHECK(spec_units < SPEC_UNITS);
-        spec_stream[spec_units++] = (struct spec_payload){.meaning = {SPEC_NONE}};
+        spec_stream[spec_units++] = (struct spec_payload){.meaning = {.kind = SPEC_NONE}};
       }
     }
   }
@@ -4778,8 +4815,8 @@ static const struct camera {
   const char *name;
   int payloads, eof, full; /* eof 2: a header-only last payload carries it */
 } cameras[] = {
-  {"one payload", 1, 1}, {"three payloads", 3, 1}, {"header-only EOF", 3, 2},
-  {"no EOF", 2, 0}, {"full payloads", 2, 1, 1}, {"full payloads, no EOF", 2, 0, 1},
+  {"one payload", 1, 1, 0}, {"three payloads", 3, 1, 0}, {"header-only EOF", 3, 2, 0},
+  {"no EOF", 2, 0, 0}, {"full payloads", 2, 1, 1}, {"full payloads, no EOF", 2, 0, 1},
   {"one full payload", 1, 1, 1}
 };
 
@@ -4787,8 +4824,8 @@ static const struct camera {
 enum style { FULL, FULL_NO_EOF, TWO_FULL, SHORT, SHORT_NO_EOF, TWO, STYLES };
 static const struct camera styles[STYLES] = {
   {"one full payload", 1, 1, 1}, {"one full payload, no EOF", 1, 0, 1},
-  {"two full payloads", 2, 1, 1}, {"one short payload", 1, 1},
-  {"one short payload, no EOF", 1, 0}, {"two payloads", 2, 1}
+  {"two full payloads", 2, 1, 1}, {"one short payload", 1, 1, 0},
+  {"one short payload, no EOF", 1, 0, 0}, {"two payloads", 2, 1, 0}
 };
 
 static struct {
@@ -4890,8 +4927,8 @@ static void live_deliver(int iso, int status, const uint8_t *b, size_t n, size_t
   memcpy(t->buffer, b, n);
   t->status = iso ? LIBUSB_TRANSFER_COMPLETED : status;
   if (iso)
-    report_packets(t, (struct iso_packet){status, reported},
-                   (struct iso_packet){LIBUSB_TRANSFER_COMPLETED});
+    report_packets(t, (struct iso_packet){.status = status, .n = reported},
+                   (struct iso_packet){.status = LIBUSB_TRANSFER_COMPLETED});
   else
     t->actual_length = reported;
   if (terminal) {
@@ -5011,7 +5048,7 @@ static void live_loss(int iso, int kind, size_t n, enum after after, int paused)
       b[0] = 10; /* no SOF counter */
     if (shadow)
       shadow_payload(cam.k, cam.j)->meaning =
-          (struct spec_unit){SPEC_NAMED, cam.k, b[1], kind == ERR_BIT ? size - 12 : 1};
+          (struct spec_unit){SPEC_NAMED, cam.k, b[1], kind == ERR_BIT ? size - 12 : 1, 0};
     live_next();
     live_deliver(iso, LIBUSB_TRANSFER_COMPLETED, b, size, size);
     return;
@@ -5026,13 +5063,13 @@ static void live_loss(int iso, int kind, size_t n, enum after after, int paused)
       live_next();
     if (kind == UNREPORTED || kind == EARLY_END) {
       for (int i = 0; kind == EARLY_END && i < t->num_iso_packets; ++i)
-        report_packet(t, i, (struct iso_packet){LIBUSB_TRANSFER_COMPLETED});
+        report_packet(t, i, (struct iso_packet){.status = LIBUSB_TRANSFER_COMPLETED});
       t->status = kind == EARLY_END ? LIBUSB_TRANSFER_TIMED_OUT : LIBUSB_TRANSFER_COMPLETED;
       completing = 1;
       t->callback(t);
       CHECK(!completing);
       if (shadow)
-        spec_apply((struct spec_unit){SPEC_UNNAMED}, 0);
+        spec_apply((struct spec_unit){.kind = SPEC_UNNAMED}, 0);
     } else if (kind != RESTART) {
       live_deliver(1, kind, b, n, n);
     }

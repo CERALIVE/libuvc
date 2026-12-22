@@ -19,6 +19,10 @@ upstream change behaves differently here. For the upstream history, see
 
 ## Unreleased
 
+- CI treats warnings as errors with GCC and Clang and checks generated controls.
+  The extra warnings and statement-safe debug macros are based on
+  libuvc/libuvc#376 by Nicolas Boichat (@drinkcat), commit `743a729f`.
+
 ### Merged upstream v0.0.10
 
 The version is now 0.0.10. The library is still `libuvc.so.0`, and every value of
