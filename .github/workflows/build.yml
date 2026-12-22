@@ -64,7 +64,6 @@ jobs:
       - name: Configure (auto-detach ON)
         run: |
           cmake -B build \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DBUILD_SHARED_LIBS=ON \
             -DBUILD_EXAMPLE=OFF \
             -DBUILD_TEST=OFF \
@@ -81,7 +80,6 @@ jobs:
           set -o pipefail
           result_dir="test-results/libuvc-regression-${{ matrix.os }}"
           cmake -S . -B "$result_dir/build" \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_BUILD_TARGET=Static \
             -DBUILD_SHARED_LIBS=OFF \
@@ -122,6 +120,13 @@ jobs:
               "libuvc.descriptor.scanner_vs_zero",
               "libuvc.descriptor.truncated_format",
               "libuvc.descriptor.truncated_frame",
+              "libuvc.descriptor.no_match",
+              "libuvc.descriptor.unreadable_device",
+              "libuvc.descriptor.no_camera_terminal",
+              "libuvc.descriptor.encoding_unit",
+              "libuvc.descriptor.after_endpoint",
+              "libuvc.descriptor.parser_short_block",
+              "libuvc.descriptor.format_fields",
               "libuvc.negotiation.exact_competing",
               "libuvc.negotiation.exact_get_error",
               "libuvc.negotiation.exact_interval",
@@ -136,6 +141,8 @@ jobs:
               "libuvc.negotiation.near_match",
               "libuvc.negotiation.probe_get_error",
               "libuvc.negotiation.probe_set_error",
+              "libuvc.negotiation.null_format_id",
+              "libuvc.negotiation.format_ids",
               "libuvc.transfer.retry_failure",
               "libuvc.transfer.retry_success",
               "libuvc.transfer.terminal_statuses",
@@ -189,6 +196,8 @@ jobs:
               "libuvc.frame.claim_numbers",
               "libuvc.frame.transfers_gone_bulk",
               "libuvc.frame.transfers_gone_iso",
+              "libuvc.frame.frame_source",
+              "libuvc.frame.empty_frame",
               "libuvc.teardown.status_xfer_stops_before_control_release",
               "libuvc.teardown.every_claimed_interface_released_control_last",
               "libuvc.teardown.no_status_endpoint_unchanged",
@@ -206,6 +215,10 @@ jobs:
               "libuvc.reattach.claim_failure_after_detach_reattaches",
               "libuvc.reattach.failed_reattach_after_failed_claim_stays_armed",
               "libuvc.reattach.detach_failure_leaves_nothing_armed",
+              "libuvc.control.power_mode",
+              "libuvc.control.short_transfer",
+              "libuvc.status.short_error_packet",
+              "libuvc.status.reserved_attribute",
               "libuvc.race.close_races_status_callback",
               "libuvc.event_thread.reopen_services_events"
             ]
@@ -215,7 +228,7 @@ jobs:
           ctest --test-dir "$result_dir/build" --show-only=json-v1 \
             > "$result_dir/inventory.json"
           jq -e --argjson expected "$REGRESSION_TESTS" '
-            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 105)
+            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 120)
           ' "$result_dir/inventory.json" \
             2>&1 | tee "$result_dir/inventory-check.log"
 
@@ -239,7 +252,6 @@ jobs:
       - name: Configure + build (auto-detach OFF — rollback path)
         run: |
           cmake -B build-off \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DBUILD_SHARED_LIBS=ON \
             -DBUILD_EXAMPLE=OFF \
             -DBUILD_TEST=OFF \
@@ -254,7 +266,6 @@ jobs:
         run: |
           set -o pipefail
           cmake -S . -B build-noguard \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_BUILD_TARGET=Static \
             -DBUILD_SHARED_LIBS=OFF \
@@ -269,7 +280,7 @@ jobs:
           inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
           ctest --test-dir build-noguard --show-only=json-v1 \
             | jq -e --slurpfile full "$inventory" '
-                     (.tests | length == 95)
+                     (.tests | length == 110)
                      and (([.tests[].name] | sort) ==
                           ([$full[0].tests[].name | select(
                             (startswith("libuvc.reattach.") or
@@ -315,7 +326,6 @@ jobs:
       - name: Configure with -fsanitize=thread
         run: |
           cmake -S . -B build/tsan \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_BUILD_TARGET=Static \
             -DBUILD_SHARED_LIBS=OFF \
@@ -386,7 +396,6 @@ jobs:
         run: |
           ccache --zero-stats
           cmake -S . -B build/asan \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_BUILD_TARGET=Static \
             -DBUILD_SHARED_LIBS=OFF \
@@ -408,7 +417,7 @@ jobs:
           ctest --test-dir build/asan --show-only=json-v1 \
             | jq -er --argjson regression "$REGRESSION_TESTS" '
                 ($regression + ["libuvc.sanitizer.leak_is_reported"] | sort) as $expected
-                | if (.tests | length == 106) and ([.tests[].name] | sort) == $expected
+                | if (.tests | length == 121) and ([.tests[].name] | sort) == $expected
                   then $expected[]
                   else error("Unexpected ASan test inventory") end
               ' > build/asan/expected.txt
@@ -447,7 +456,6 @@ jobs:
       - name: Configure with -fsanitize=undefined
         run: |
           cmake -S . -B build/ubsan \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_BUILD_TARGET=Static \
             -DBUILD_SHARED_LIBS=OFF \
@@ -463,6 +471,41 @@ jobs:
       - name: Run the whole suite under UBSan
         run: ctest --test-dir build/ubsan --output-on-failure --no-tests=error
 
+  # Upstream's GoogleTest suite, built with clang. Our C suite stays out of this
+  # build: see the address-sanitizer job for why clang cannot run it.
+  clang:
+    name: Clang (upstream tests + ASan + UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang libgtest-dev libusb-1.0-0-dev libjpeg-dev
+          cmake --version
+          clang --version
+
+      - name: Configure with clang and both sanitizers
+        run: |
+          cmake -S . -B build/clang \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TARGET=Static \
+            -DBUILD_EXAMPLE=OFF \
+            -DBUILD_TESTING=OFF \
+            -DLIBUVC_BUILD_GTEST=ON \
+            -DLIBUVC_SANITIZE=address,undefined
+
+      - name: Build
+        run: cmake --build build/clang --parallel
+
+      - name: Run upstream's suite
+        run: ctest --test-dir build/clang --output-on-failure --no-tests=error
+
   # The one check to require: red unless every job above succeeded.
   summary:
     name: Summary
@@ -472,6 +515,7 @@ jobs:
       - thread-sanitizer
       - address-sanitizer
       - undefined-behavior-sanitizer
+      - clang
     runs-on: ubuntu-24.04
     timeout-minutes: 5
 

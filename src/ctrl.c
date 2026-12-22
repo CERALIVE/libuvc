@@ -70,8 +70,10 @@ int uvc_get_ctrl_len(uvc_device_handle_t *devh, uint8_t unit, uint8_t ctrl) {
 
   if (ret < 0)
     return ret;
-  else
-    return (unsigned short)SW_TO_SHORT(buf);
+  if (ret != sizeof(buf))
+    return UVC_ERROR_IO;
+
+  return (unsigned short)SW_TO_SHORT(buf);
 }
 
 /**
@@ -122,7 +124,15 @@ int uvc_set_ctrl(uvc_device_handle_t *devh, uint8_t unit, uint8_t ctrl, void *da
 }
 
 /***** INTERFACE CONTROLS *****/
-uvc_error_t uvc_get_power_mode(uvc_device_handle_t *devh, enum uvc_device_power_mode *mode, enum uvc_req_code req_code) {
+
+/** @brief Reads the whole bDevicePowerMode bitmap (UVC 1.5, 4.2.1.1)
+ *
+ * D3..0 is the power mode (UVC_VC_VIDEO_POWER_MODE_MASK); D7..4 are the
+ * read-only flags of enum uvc_device_power_mode_bitmap: whether
+ * UVC_VC_VIDEO_POWER_MODE_DEVICE_DEPENDENT is supported, and the power
+ * source. For UVC_GET_INFO, the GET_INFO bitmap is returned instead.
+ */
+uvc_error_t uvc_get_power_mode_bitmap(uvc_device_handle_t *devh, uint8_t *bitmap, enum uvc_req_code req_code) {
   uint8_t mode_char;
   uvc_error_t ret;
 
@@ -135,17 +145,60 @@ uvc_error_t uvc_get_power_mode(uvc_device_handle_t *devh, enum uvc_device_power_
     sizeof(mode_char),
     0);
 
-  if (ret == 1) {
-    *mode = mode_char;
-    return UVC_SUCCESS;
-  } else {
+  if (ret < 0)
     return ret;
-  }
+  if (ret != 1)
+    return UVC_ERROR_IO;
+
+  *bitmap = mode_char;
+  return UVC_SUCCESS;
 }
 
-uvc_error_t uvc_set_power_mode(uvc_device_handle_t *devh, enum uvc_device_power_mode mode) {
-  uint8_t mode_char = mode;
+/** @brief Reads the device power mode
+ *
+ * Returns the whole bDevicePowerMode byte, not only the mode: D7..4 hold the
+ * read-only flags of enum uvc_device_power_mode_bitmap. Built programs rely on
+ * it, so the result need not equal a constant of enum uvc_device_power_mode.
+ *
+ * @deprecated Use uvc_get_power_mode_bitmap(), which returns the same byte
+ * under its own type. The mode is in UVC_VC_VIDEO_POWER_MODE_MASK.
+ */
+uvc_error_t uvc_get_power_mode(uvc_device_handle_t *devh, enum uvc_device_power_mode *mode, enum uvc_req_code req_code) {
+  uint8_t bitmap;
   uvc_error_t ret;
+
+  ret = uvc_get_power_mode_bitmap(devh, &bitmap, req_code);
+  if (ret != UVC_SUCCESS)
+    return ret;
+
+  *mode = bitmap;
+  return UVC_SUCCESS;
+}
+
+/** @brief Sets the device power mode
+ *
+ * The spec's modes are 0 (full power) and 1 (device dependent), which is what
+ * the camera is sent. The constants of enum uvc_device_power_mode keep the
+ * values that built programs contain, so both spellings are accepted.
+ *
+ * @return UVC_ERROR_INVALID_PARAM for any other mode. Nothing is sent then.
+ */
+uvc_error_t uvc_set_power_mode(uvc_device_handle_t *devh, enum uvc_device_power_mode mode) {
+  uint8_t mode_char;
+  uvc_error_t ret;
+
+  switch ((int) mode) {
+  case 0:
+  case UVC_VC_VIDEO_POWER_MODE_FULL:
+    mode_char = 0;
+    break;
+  case 1:
+  case UVC_VC_VIDEO_POWER_MODE_DEVICE_DEPENDENT:
+    mode_char = 1;
+    break;
+  default:
+    return UVC_ERROR_INVALID_PARAM;
+  }
 
   ret = libusb_control_transfer(
     devh->usb_devh,
@@ -156,10 +209,12 @@ uvc_error_t uvc_set_power_mode(uvc_device_handle_t *devh, enum uvc_device_power_
     sizeof(mode_char),
     0);
 
-  if (ret == 1)
-    return UVC_SUCCESS;
-  else
+  if (ret < 0)
     return ret;
+  if (ret != 1)
+    return UVC_ERROR_IO;
+
+  return UVC_SUCCESS;
 }
 
 /** @todo Request Error Code Control (UVC 1.5, 4.2.1.2) */

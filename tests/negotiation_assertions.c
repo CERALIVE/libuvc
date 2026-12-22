@@ -7,6 +7,37 @@
 
 uvc_frame_desc_t *uvc_find_frame_desc(uvc_device_handle_t *, uint16_t, uint16_t);
 
+/* Built programs contain these numbers. Upstream has no H.265, so every value
+ * after H.264 is one lower there: a sync must not renumber ours, and a new
+ * format goes after the last one. */
+#define KEEPS(name, value) _Static_assert(name == value, #name " changed")
+KEEPS(UVC_FRAME_FORMAT_UNKNOWN, 0);
+KEEPS(UVC_FRAME_FORMAT_ANY, 0);
+KEEPS(UVC_FRAME_FORMAT_UNCOMPRESSED, 1);
+KEEPS(UVC_FRAME_FORMAT_COMPRESSED, 2);
+KEEPS(UVC_FRAME_FORMAT_YUYV, 3);
+KEEPS(UVC_FRAME_FORMAT_UYVY, 4);
+KEEPS(UVC_FRAME_FORMAT_RGB, 5);
+KEEPS(UVC_FRAME_FORMAT_BGR, 6);
+KEEPS(UVC_FRAME_FORMAT_MJPEG, 7);
+KEEPS(UVC_FRAME_FORMAT_H264, 8);
+KEEPS(UVC_FRAME_FORMAT_H265, 9);
+KEEPS(UVC_FRAME_FORMAT_GRAY8, 10);
+KEEPS(UVC_FRAME_FORMAT_GRAY16, 11);
+KEEPS(UVC_FRAME_FORMAT_BY8, 12);
+KEEPS(UVC_FRAME_FORMAT_BA81, 13);
+KEEPS(UVC_FRAME_FORMAT_SGRBG8, 14);
+KEEPS(UVC_FRAME_FORMAT_SGBRG8, 15);
+KEEPS(UVC_FRAME_FORMAT_SRGGB8, 16);
+KEEPS(UVC_FRAME_FORMAT_SBGGR8, 17);
+KEEPS(UVC_FRAME_FORMAT_NV12, 18);
+KEEPS(UVC_FRAME_FORMAT_P010, 19);
+KEEPS(UVC_FRAME_FORMAT_I420, 20);
+KEEPS(UVC_FRAME_FORMAT_NV21, 21);
+KEEPS(UVC_FRAME_FORMAT_COUNT, 22);
+KEEPS(UVC_VC_VIDEO_POWER_MODE_FULL, 0x0b);
+KEEPS(UVC_VC_VIDEO_POWER_MODE_DEVICE_DEPENDENT, 0x1b);
+
 #define CHECK(expression) do { \
   if (!(expression)) { \
     fprintf(stderr, "CHECK failed at %s:%d: %s\n", \
@@ -260,6 +291,57 @@ static int check_near_match(void) {
   return EXIT_SUCCESS;
 }
 
+/* A format whose id is all zeros is none we know, so no request may select it,
+ * not even one for a whole group of formats. Nothing is claimed or sent. */
+static int check_null_format_id(void) {
+  static const enum uvc_frame_format groups[] = {
+    UVC_FRAME_FORMAT_ANY, UVC_FRAME_FORMAT_UNCOMPRESSED, UVC_FRAME_FORMAT_COMPRESSED
+  };
+  uvc_device_handle_t devh;
+  uvc_device_info_t info;
+  uvc_streaming_interface_t stream_if;
+  uvc_format_desc_t formats[2];
+  uvc_frame_desc_t frames[2];
+  size_t i;
+
+  make_graph(&devh, &info, &stream_if, formats, frames);
+  devh.claimed = 0;
+  memset(formats[0].guidFormat, 0, 16);
+  memset(formats[1].guidFormat, 0, 16);
+  for (i = 0; i < sizeof(groups) / sizeof(groups[0]); ++i) {
+    uvc_stream_ctrl_t ctrl = {0};
+
+    reset_mock(MOCK_SUCCESS);
+    CHECK(uvc_get_stream_ctrl_format_size(&devh, &ctrl, groups[i], 1920, 1080, 30) ==
+          UVC_ERROR_INVALID_MODE);
+    CHECK(call_count == 0 && claims == 0 && devh.claimed == 0);
+  }
+  return EXIT_SUCCESS;
+}
+
+/* The public lookup from the id in a format descriptor to our format value. */
+static int check_format_ids(void) {
+  static const struct { char code[5]; enum uvc_frame_format format; } ids[] = {
+    {"H264", UVC_FRAME_FORMAT_H264}, {"H265", UVC_FRAME_FORMAT_H265},
+    {"YUY2", UVC_FRAME_FORMAT_YUYV}, {"NV12", UVC_FRAME_FORMAT_NV12},
+    {"P010", UVC_FRAME_FORMAT_P010}, {"I420", UVC_FRAME_FORMAT_I420},
+    {"NV21", UVC_FRAME_FORMAT_NV21}, {"Y800", UVC_FRAME_FORMAT_GRAY8},
+    {"Y8  ", UVC_FRAME_FORMAT_GRAY8}, {"Y16 ", UVC_FRAME_FORMAT_GRAY16},
+    {"Y8 X", UVC_FRAME_FORMAT_UNKNOWN}
+  };
+  uint8_t id[16] = {0, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71};
+  uint8_t none[16] = {0};
+  size_t i;
+
+  for (i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+    memcpy(id, ids[i].code, 4);
+    printf("%s: format %d\n", ids[i].code, uvc_frame_format_for_guid(id));
+    CHECK(uvc_frame_format_for_guid(id) == ids[i].format);
+  }
+  CHECK(uvc_frame_format_for_guid(none) == UVC_FRAME_FORMAT_UNKNOWN);
+  return EXIT_SUCCESS;
+}
+
 static int check_probe_error(enum mock_mode selected_mode,
                              uvc_error_t expected) {
   uvc_device_handle_t devh;
@@ -443,7 +525,7 @@ static int check_exact(const struct exact_row *r) {
       r->format ? r->format : UVC_FRAME_FORMAT_H264, r->width ? r->width : 1920,
       r->height ? r->height : 1080, r->ask);
   printf("%s: asked %u, sent %u, result %d, handed back %u\n", r->name, r->ask,
-         (unsigned) DW_TO_INT(last_interval), result, ctrl.dwFrameInterval);
+         (unsigned) DW_TO_UINT32(last_interval), result, ctrl.dwFrameInterval);
   CHECK(result == r->result && unexpected_call == 0);
   if (!r->frame) {
     /* Refused before the camera is asked. Only a busy interface is tried, and
@@ -455,7 +537,7 @@ static int check_exact(const struct exact_row *r) {
   }
   CHECK(call_count == 3 && claims == 1 && attaches == 0 && devh.claimed == 1U << 2);
   CHECK(last_hint == 1 && last_format == 4 && last_frame == r->frame);
-  CHECK((uint32_t) DW_TO_INT(last_interval) == r->ask);
+  CHECK((uint32_t) DW_TO_UINT32(last_interval) == r->ask);
   CHECK(ctrl.bInterfaceNumber == 2 && ctrl.dwFrameInterval == r->got);
   CHECK(result != UVC_SUCCESS || (ctrl.bFormatIndex == 4 && ctrl.bFrameIndex == r->frame));
   CHECK(r->answer == EMPTY || ctrl.dwMaxPayloadTransferSize == cur_payload);
@@ -511,7 +593,7 @@ static int check_integer_rates(void) {
         CHECK(uvc_get_stream_ctrl_format_size(&devh, &ctrl, UVC_FRAME_FORMAT_H264,
                                               1920, 1080, rates[i].fps) == UVC_SUCCESS);
         CHECK(call_count == 3 && unexpected_call == 0 && last_hint == 1);
-        CHECK((uint32_t) DW_TO_INT(last_interval) == want);
+        CHECK((uint32_t) DW_TO_UINT32(last_interval) == want);
         CHECK(ctrl.dwFrameInterval == (a == OTHER_INTERVAL ? 400000 :
                                        a == ZERO_INTERVAL ? 0 : want));
       }
@@ -585,9 +667,9 @@ static int check_refusal(const struct refusal_row *r) {
   result = uvc_get_stream_ctrl_format_size(&devh, &ctrl, UVC_FRAME_FORMAT_H264,
                                            1920, 1080, r->fps);
   printf("%s: fps=%d result=%d sent=%u transfers=%d\n", r->name, r->fps, result,
-         (unsigned) DW_TO_INT(last_interval), call_count);
+         (unsigned) DW_TO_UINT32(last_interval), call_count);
   CHECK(result == r->result && unexpected_call == 0);
-  CHECK((uint32_t) DW_TO_INT(last_interval) == r->sent);
+  CHECK((uint32_t) DW_TO_UINT32(last_interval) == r->sent);
   CHECK(last_frame == (!r->sent ? 0 : r->next[0] ? 2 : 1));
   /* Only frame 2 is ever claimed or asked when frame 1 is passed over. */
   if (result == UVC_ERROR_INVALID_PARAM && !r->next[0]) {
@@ -629,6 +711,10 @@ int main(int argc, char **argv) {
     return check_interface_fallback();
   if (strcmp(argv[2], "near_match") == 0)
     return check_near_match();
+  if (strcmp(argv[2], "null_format_id") == 0)
+    return check_null_format_id();
+  if (strcmp(argv[2], "format_ids") == 0)
+    return check_format_ids();
   if (strcmp(argv[2], "probe_set_error") == 0)
     return check_probe_error(MOCK_SET_ERROR, LIBUSB_ERROR_PIPE);
   if (strcmp(argv[2], "probe_get_error") == 0)

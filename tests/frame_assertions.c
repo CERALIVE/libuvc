@@ -212,8 +212,10 @@ void *__wrap_malloc(size_t n) {
   return p;
 }
 
+static int empty_conversion; /* A converter asks for the 0 bytes of a 0x0 picture. */
+
 void *__wrap_realloc(void *old, size_t n) {
-  CHECK(n);
+  CHECK(n || empty_conversion);
   if (refuse(&fail_alloc)) {
     if (expected_refusal) {
       CHECK(old == expected_refusal);
@@ -293,7 +295,7 @@ int __wrap_libusb_control_transfer(libusb_device_handle *h, uint8_t type,
   CHECK(h == dev.usb_devh && type == 0x21 && index == ctrl.bInterfaceNumber);
   CHECK(length == 26 && data[2] == ctrl.bFormatIndex && !timeout);
   if (track_resize && dev.streams) {
-    CHECK(live == 6 && (uint32_t)DW_TO_INT(data + 18) == 2 * ctrl.dwMaxVideoFrameSize);
+    CHECK(live == 6 && (uint32_t)DW_TO_UINT32(data + 18) == 2 * ctrl.dwMaxVideoFrameSize);
     ++resize_attempts;
     if (refuse(&reject_commit))
       return LIBUSB_ERROR_IO;
@@ -585,8 +587,14 @@ static void delivery(const char *name) {
       {UVC_FRAME_FORMAT_YUYV, 4, 8}, {UVC_FRAME_FORMAT_BGR, 6, 12},
       {UVC_FRAME_FORMAT_NV12, 2, 6}, {UVC_FRAME_FORMAT_P010, 4, 12},
       {UVC_FRAME_FORMAT_UYVY, 4, 8}, {UVC_FRAME_FORMAT_RGB, 6, 12},
-      {UVC_FRAME_FORMAT_GRAY8, 2, 4}, {UVC_FRAME_FORMAT_GRAY16, 4, 8}
+      {UVC_FRAME_FORMAT_GRAY8, 2, 4}, {UVC_FRAME_FORMAT_GRAY16, 4, 8},
+      {UVC_FRAME_FORMAT_I420, 2, 6}, {UVC_FRAME_FORMAT_NV21, 2, 6}
     };
+    /* Their chroma has half the picture's width and height. */
+    static const enum uvc_frame_format halved[] = {
+      UVC_FRAME_FORMAT_NV12, UVC_FRAME_FORMAT_P010, UVC_FRAME_FORMAT_I420, UVC_FRAME_FORMAT_NV21
+    };
+    uvc_frame_desc_t *desc = dev.info->stream_ifs->format_descs->frame_descs;
     for (size_t j = 0; j < sizeof(raw) / sizeof(raw[0]); ++j) {
       s->frame_format = raw[j].format;
       CHECK(poll_frame(s, raw[j].size, 0)->data_bytes == raw[j].size);
@@ -598,6 +606,15 @@ static void delivery(const char *name) {
           CHECK(((uint8_t *)frame->data)[i] == 0);
       }
     }
+    for (size_t j = 0; j < 2 * sizeof(halved) / sizeof(halved[0]); ++j) {
+      uvc_frame_t *frame = &s->frame;
+      desc->wWidth = j % 2 ? 2 : 3;
+      desc->wHeight = j % 2 ? 3 : 2;
+      s->frame_format = halved[j / 2];
+      publish(s, 12, 0);
+      CHECK(uvc_stream_get_frame(s, &frame, -1) == UVC_ERROR_INVALID_MODE && !frame);
+    }
+    desc->wWidth = desc->wHeight = 2;
   } else if (!strcmp(name, "compressed")) {
     enum uvc_frame_format formats[] = {
       UVC_FRAME_FORMAT_H264, UVC_FRAME_FORMAT_H265, UVC_FRAME_FORMAT_MJPEG
@@ -658,6 +675,44 @@ static void delivery(const char *name) {
   int callback = !strcmp(name, "callback"), wait = !strcmp(name, "wait_image");
   if (callback || wait || !strcmp(name, "metadata"))
     delivery_transitions(callback, wait);
+}
+
+/* One callback can serve several cameras: each frame names its own. */
+static void frame_source(void) {
+  uvc_device_handle_t second = dev; /* another camera of the same model */
+  uvc_device_handle_t *cameras[] = {&dev, &second};
+  uvc_stream_handle_t *streams[2];
+
+  for (int i = 0; i < 2; ++i) {
+    cameras[i]->claimed = 1;
+    CHECK(uvc_stream_open_ctrl(cameras[i], &streams[i], &ctrl) == UVC_SUCCESS);
+    streams[i]->running = 1;
+    streams[i]->seq = 1;
+    streams[i]->frame_format = UVC_FRAME_FORMAT_H264;
+  }
+  for (int i = 0; i < 4; ++i)
+    CHECK(poll_frame(streams[i % 2], 3, 0)->source == cameras[i % 2]);
+  also_held = 1; /* The first camera keeps its claim while the second closes. */
+  uvc_stream_close(streams[1]);
+  CHECK(!second.streams && !second.claimed);
+  also_held = 0;
+  close_stream(streams[0]);
+}
+
+/* A camera can announce a 0x0 picture. The output of converting one still has a
+ * block of memory, which must go when the frame does. */
+static void empty_frame(void) {
+  uvc_frame_t *in = uvc_allocate_frame(0), *out = uvc_allocate_frame(0);
+
+  CHECK(in && out && buffers == 2);
+  in->frame_format = UVC_FRAME_FORMAT_YUYV;
+  empty_conversion = 1;
+  CHECK(uvc_yuyv2bgr(in, out) == UVC_SUCCESS);
+  empty_conversion = 0;
+  CHECK(out->data && !out->data_bytes && buffers == 3);
+  uvc_free_frame(out);
+  uvc_free_frame(in);
+  CHECK(!buffers);
 }
 
 static void failed_open(int sync, int index, int preclaimed) {
@@ -4751,6 +4806,10 @@ int main(int argc, char **argv) {
     ; /* ran */
   } else if (!strcmp(name, "stream_interface")) {
     stream_interface();
+  } else if (!strcmp(name, "frame_source")) {
+    frame_source();
+  } else if (!strcmp(name, "empty_frame")) {
+    empty_frame();
   } else if (!strcmp(name, "header_warning")) {
     header_warning();
   } else if (!strcmp(name, "leak_control")) {

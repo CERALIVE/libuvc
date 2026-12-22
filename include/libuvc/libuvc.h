@@ -88,6 +88,10 @@ enum uvc_frame_format {
   UVC_FRAME_FORMAT_NV12,
   /** YUV: P010 */
   UVC_FRAME_FORMAT_P010,
+  /** YUV420: I420 (planar Y, U, V) */
+  UVC_FRAME_FORMAT_I420,
+  /** YUV420: NV21 */
+  UVC_FRAME_FORMAT_NV21,
   /** Number of formats understood */
   UVC_FRAME_FORMAT_COUNT,
 };
@@ -239,9 +243,27 @@ enum uvc_req_code {
   UVC_GET_DEF = 0x87
 };
 
+/** Device power mode. The spec's own values are 0 and 1 (UVC 1.5, 4.2.1.1).
+ * These stay as they are because built programs contain them;
+ * uvc_set_power_mode() translates them, and also accepts 0 and 1. */
 enum uvc_device_power_mode {
   UVC_VC_VIDEO_POWER_MODE_FULL = 0x000b,
   UVC_VC_VIDEO_POWER_MODE_DEVICE_DEPENDENT = 0x001b,
+};
+
+/** Fields of bDevicePowerMode (UVC 1.5, 4.2.1.1), as returned by
+ * uvc_get_power_mode_bitmap(). D7..4 are read-only. */
+enum uvc_device_power_mode_bitmap {
+  /** D3..0: the power mode, 0 for full power and 1 for device dependent */
+  UVC_VC_VIDEO_POWER_MODE_MASK = 0x0f,
+  /** D4: the device supports the device dependent power mode */
+  UVC_VC_VIDEO_POWER_MODE_DEVICE_DEPENDENT_SUPPORTED = 0x10,
+  /** D5: the device uses power supplied by USB */
+  UVC_VC_VIDEO_POWER_SOURCE_USB = 0x20,
+  /** D6: the device uses power supplied by a battery */
+  UVC_VC_VIDEO_POWER_SOURCE_BATTERY = 0x40,
+  /** D7: the device uses power supplied by AC */
+  UVC_VC_VIDEO_POWER_SOURCE_AC = 0x80,
 };
 
 /** Camera terminal control selector (A.9.4) */
@@ -411,6 +433,9 @@ enum uvc_status_attribute {
   UVC_STATUS_ATTRIBUTE_VALUE_CHANGE = 0x00,
   UVC_STATUS_ATTRIBUTE_INFO_CHANGE = 0x01,
   UVC_STATUS_ATTRIBUTE_FAILURE_CHANGE = 0x02,
+  UVC_STATUS_ATTRIBUTE_MIN_CHANGE = 0x03,
+  UVC_STATUS_ATTRIBUTE_MAX_CHANGE = 0x04,
+  /** Reserved bAttribute value reported by the device */
   UVC_STATUS_ATTRIBUTE_UNKNOWN = 0xff
 };
 
@@ -440,7 +465,7 @@ typedef struct uvc_device_descriptor {
   uint16_t idVendor;
   /** Product ID */
   uint16_t idProduct;
-  /** UVC compliance level, e.g. 0x0100 (1.0), 0x0110 */
+  /** Never filled, always 0. Use uvc_get_spec_version() on an open handle. */
   uint16_t bcdUVC;
   /** Serial number (null if unavailable) */
   const char *serialNumber;
@@ -595,6 +620,7 @@ const uvc_output_terminal_t *uvc_get_output_terminals(uvc_device_handle_t *devh)
 const uvc_selector_unit_t *uvc_get_selector_units(uvc_device_handle_t *devh);
 const uvc_processing_unit_t *uvc_get_processing_units(uvc_device_handle_t *devh);
 const uvc_extension_unit_t *uvc_get_extension_units(uvc_device_handle_t *devh);
+uint16_t uvc_get_spec_version(uvc_device_handle_t *devh);
 
 uvc_error_t uvc_get_stream_ctrl_format_size(
     uvc_device_handle_t *devh,
@@ -623,6 +649,8 @@ uvc_error_t uvc_trigger_still(
 
 const uvc_format_desc_t *uvc_get_format_descs(uvc_device_handle_t* );
 
+enum uvc_frame_format uvc_frame_format_for_guid(uint8_t guid[16]);
+
 uvc_error_t uvc_probe_stream_ctrl(
     uvc_device_handle_t *devh,
     uvc_stream_ctrl_t *ctrl);
@@ -650,6 +678,7 @@ uvc_error_t uvc_set_transfer_buffers(uvc_device_handle_t *devh, uint8_t count);
 
 uvc_error_t uvc_stream_open_ctrl(uvc_device_handle_t *devh, uvc_stream_handle_t **strmh, uvc_stream_ctrl_t *ctrl);
 uvc_error_t uvc_stream_ctrl(uvc_stream_handle_t *strmh, uvc_stream_ctrl_t *ctrl);
+uvc_error_t uvc_stream_get_current_ctrl(uvc_stream_handle_t *strmh, uvc_stream_ctrl_t *ctrl);
 uvc_error_t uvc_stream_start(uvc_stream_handle_t *strmh,
     uvc_frame_callback_t *cb,
     void *user_ptr,
@@ -670,6 +699,7 @@ int uvc_get_ctrl(uvc_device_handle_t *devh, uint8_t unit, uint8_t ctrl, void *da
 int uvc_set_ctrl(uvc_device_handle_t *devh, uint8_t unit, uint8_t ctrl, void *data, int len);
 
 uvc_error_t uvc_get_power_mode(uvc_device_handle_t *devh, enum uvc_device_power_mode *mode, enum uvc_req_code req_code);
+uvc_error_t uvc_get_power_mode_bitmap(uvc_device_handle_t *devh, uint8_t *bitmap, enum uvc_req_code req_code);
 uvc_error_t uvc_set_power_mode(uvc_device_handle_t *devh, enum uvc_device_power_mode mode);
 
 /* AUTO-GENERATED control accessors! Update them with the output of `ctrl-gen.py decl`. */
@@ -816,6 +846,7 @@ uvc_error_t uvc_yuyv2y(uvc_frame_t *in, uvc_frame_t *out);
 uvc_error_t uvc_yuyv2uv(uvc_frame_t *in, uvc_frame_t *out);
 
 #ifdef LIBUVC_HAS_JPEG
+uvc_error_t uvc_mjpeg2bgr(uvc_frame_t *in, uvc_frame_t *out);
 uvc_error_t uvc_mjpeg2rgb(uvc_frame_t *in, uvc_frame_t *out);
 uvc_error_t uvc_mjpeg2gray(uvc_frame_t *in, uvc_frame_t *out);
 #endif

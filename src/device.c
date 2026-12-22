@@ -179,8 +179,11 @@ uvc_error_t uvc_find_device(
 /** @brief Finds all cameras identified by vendor, product and/or serial number
  * @ingroup device
  *
+ * @note On success, free the list with uvc_free_device_list(devs, 1) when
+ * you're done: the list holds a reference to each device.
+ *
  * @param[in] ctx UVC context in which to search for the camera
- * @param[out] devs List of matching cameras
+ * @param[out] devs List of matching cameras, set only on success
  * @param[in] vid Vendor ID number, optional
  * @param[in] pid Product ID number, optional
  * @param[in] sn Serial number or NULL
@@ -244,6 +247,7 @@ uvc_error_t uvc_find_devices(
     UVC_EXIT(UVC_SUCCESS);
     return UVC_SUCCESS;
   } else {
+    free(list_internal);
     UVC_EXIT(UVC_ERROR_NO_DEVICE);
     return UVC_ERROR_NO_DEVICE;
   }
@@ -575,10 +579,17 @@ static uvc_error_t get_device_descriptor(
         uvc_device_descriptor_t **desc) {
   uvc_device_descriptor_t *desc_internal;
   struct libusb_device_descriptor usb_desc;
-  struct libusb_device_handle *usb_devh = devh->usb_devh;
+  struct libusb_device_handle *usb_devh;
   uvc_error_t ret;
 
   UVC_ENTER();
+
+  if (devh == NULL) {
+    UVC_EXIT(UVC_ERROR_INVALID_PARAM);
+    return UVC_ERROR_INVALID_PARAM;
+  }
+
+  usb_devh = devh->usb_devh;
 
   ret = libusb_get_device_descriptor(devh->dev->usb_dev, &usb_desc);
 
@@ -758,10 +769,10 @@ uvc_error_t uvc_get_device_list(
   while ((usb_dev = usb_dev_list[++dev_idx]) != NULL) {
     got_interface = 0;
 
-    if (libusb_get_config_descriptor(usb_dev, 0, &config) != 0)
+    if (libusb_get_device_descriptor(usb_dev, &desc) != LIBUSB_SUCCESS)
       continue;
 
-    if ( libusb_get_device_descriptor ( usb_dev, &desc ) != LIBUSB_SUCCESS )
+    if (libusb_get_config_descriptor(usb_dev, 0, &config) != 0)
       continue;
 
     for (interface_idx = 0;
@@ -967,6 +978,23 @@ const uvc_processing_unit_t *uvc_get_processing_units(uvc_device_handle_t *devh)
  */
 const uvc_extension_unit_t *uvc_get_extension_units(uvc_device_handle_t *devh) {
   return devh->info->ctrl_if.extension_unit_descs;
+}
+
+/**
+ * @brief Get the UVC specification version this video function complies with.
+ *
+ * Per the spec, bcdUVC "identifies the release of the Video Device Class
+ * Specification with which this video function and its descriptors are
+ * compliant" -- it describes the video function of the open handle, not the
+ * USB device, which may expose several.
+ *
+ * The value is the bcdUVC field of the VideoControl header, in BCD: 0x0100
+ * for UVC 1.0, 0x010a for 1.0a, 0x0110 for 1.1, 0x0150 for 1.5.
+ *
+ * @param devh Device handle to an open UVC device
+ */
+uint16_t uvc_get_spec_version(uvc_device_handle_t *devh) {
+  return devh->info->ctrl_if.bcdUVC;
 }
 
 /**
@@ -1186,6 +1214,11 @@ uvc_error_t uvc_release_if(uvc_device_handle_t *devh, int idx) {
 /** @internal
  * Find a device's VideoControl interface and process its descriptor
  * @ingroup device
+ *
+ * @p devh may be NULL, in which case the device-specific quirk lookup is
+ * skipped and only info->config is parsed. Nothing below this point uses the
+ * handle for anything else: the uvc_device_t threaded through the parsers is
+ * passed along but never dereferenced.
  */
 uvc_error_t uvc_scan_control(uvc_device_handle_t *devh, uvc_device_info_t *info) {
   const struct libusb_interface_descriptor *if_desc;
@@ -1238,11 +1271,16 @@ uvc_error_t uvc_scan_control(uvc_device_handle_t *devh, uvc_device_info_t *info)
 
   while (buffer_left > 0) {
     block_size = buffer[0];
+
+    /* bLength is device-supplied. Zero would never advance the cursor, and a
+       value past the end would underflow buffer_left, which is unsigned, and
+       send the walk over whatever follows the buffer. */
     if (block_size < 3 || block_size > buffer_left) {
       ret = UVC_ERROR_INVALID_DEVICE;
       break;
     }
-    parse_ret = uvc_parse_vc(devh->dev, info, buffer, block_size);
+
+    parse_ret = uvc_parse_vc(devh ? devh->dev : NULL, info, buffer, block_size);
 
     if (parse_ret != UVC_SUCCESS) {
       ret = parse_ret;
@@ -1275,6 +1313,9 @@ uvc_error_t uvc_parse_vc_header(uvc_device_t *dev,
     + (block[3] >> 4) * 10 + (block[3] & 0x0f);
   */
 
+  /* Fixed part is 12 bytes: bLength, bDescriptorType, bDescriptorSubtype,
+     bcdUVC, wTotalLength, dwClockFrequency, bInCollection (UVC 1.5 Table
+     3-3). baInterfaceNr[] follows. */
   if (block_size < 12) {
     UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
     return UVC_ERROR_INVALID_DEVICE;
@@ -1284,16 +1325,16 @@ uvc_error_t uvc_parse_vc_header(uvc_device_t *dev,
 
   switch (info->ctrl_if.bcdUVC) {
   case 0x0100:
-    info->ctrl_if.dwClockFrequency = DW_TO_INT(block + 7);
+    info->ctrl_if.dwClockFrequency = DW_TO_UINT32(block + 7);
     break;
   case 0x010a:
-    info->ctrl_if.dwClockFrequency = DW_TO_INT(block + 7);
+    info->ctrl_if.dwClockFrequency = DW_TO_UINT32(block + 7);
     break;
   case 0x0110:
-    info->ctrl_if.dwClockFrequency = DW_TO_INT(block + 7);
+    info->ctrl_if.dwClockFrequency = DW_TO_UINT32(block + 7);
     break;
   case 0x0150:
-    info->ctrl_if.dwClockFrequency = DW_TO_INT(block + 7);
+    info->ctrl_if.dwClockFrequency = DW_TO_UINT32(block + 7);
     break;
   default:
     UVC_EXIT(UVC_ERROR_NOT_SUPPORTED);
@@ -1398,6 +1439,7 @@ uvc_error_t uvc_parse_vc_selector_unit(uvc_device_t *dev,
 
   UVC_ENTER();
 
+  /* bUnitID is at offset 3. */
   if (block_size < 4) {
     UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
     return UVC_ERROR_INVALID_DEVICE;
@@ -1463,6 +1505,13 @@ uvc_error_t uvc_parse_vc(
 
   UVC_ENTER();
 
+  /* The scan loops refuse a block without bLength, bDescriptorType and
+     bDescriptorSubtype, but this is also called directly, by tests and fuzzers. */
+  if (block_size < 3) {
+    UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
+    return UVC_ERROR_INVALID_DEVICE;
+  }
+
   if (block[1] != 36) { // not a CS_INTERFACE descriptor??
     UVC_EXIT(UVC_SUCCESS);
     return UVC_SUCCESS; // UVC_ERROR_INVALID_DEVICE;
@@ -1488,6 +1537,12 @@ uvc_error_t uvc_parse_vc(
   case UVC_VC_EXTENSION_UNIT:
     ret = uvc_parse_vc_extension_unit(dev, info, block, block_size);
     break;
+  case UVC_VC_ENCODING_UNIT:
+    /* UVC 1.5 encoding unit. Skip it rather than reject the whole device,
+       so the formats that don't use it still work.
+       TODO: parse it and expose its controls, see
+       https://github.com/libuvc/libuvc/issues/359 */
+    break;
   default:
     ret = UVC_ERROR_INVALID_DEVICE;
   }
@@ -1508,7 +1563,7 @@ uvc_error_t uvc_scan_streaming(uvc_device_t *dev,
   size_t buffer_left, block_size;
   uvc_error_t ret, parse_ret;
   uvc_streaming_interface_t *stream_if;
-  int i;
+  int i, ep;
 
   UVC_ENTER();
 
@@ -1536,6 +1591,20 @@ uvc_error_t uvc_scan_streaming(uvc_device_t *dev,
   buffer = if_desc->extra;
   buffer_left = if_desc->extra_length;
 
+  /* Some cameras put the class-specific VideoStreaming descriptors after the
+     endpoint descriptor instead of before it, so libusb attaches them to
+     that endpoint's extra bytes and the interface's are empty. Take them
+     from the first endpoint that has any.
+
+     libusb before 1.0.30 can return a NULL endpoint array with a non-zero
+     bNumEndpoints, if the descriptors are cut short before the endpoint. */
+  if (if_desc->endpoint != NULL) {
+    for (ep = 0; buffer_left == 0 && ep < if_desc->bNumEndpoints; ++ep) {
+      buffer = if_desc->endpoint[ep].extra;
+      buffer_left = if_desc->endpoint[ep].extra_length;
+    }
+  }
+
   stream_if = calloc(1, sizeof(*stream_if));
   stream_if->parent = info;
   stream_if->bInterfaceNumber = if_desc->bInterfaceNumber;
@@ -1543,10 +1612,14 @@ uvc_error_t uvc_scan_streaming(uvc_device_t *dev,
 
   while (buffer_left > 0) {
     block_size = buffer[0];
+
+    /* See uvc_scan_control(): a zero bLength never advances, and one larger
+       than what remains underflows buffer_left. */
     if (block_size < 3 || block_size > buffer_left) {
       ret = UVC_ERROR_INVALID_DEVICE;
       break;
     }
+
     parse_ret = uvc_parse_vs(dev, info, stream_if, buffer, block_size);
 
     if (parse_ret != UVC_SUCCESS) {
@@ -1603,8 +1676,7 @@ uvc_error_t uvc_parse_vs_format_uncompressed(uvc_streaming_interface_t *stream_i
   format->parent = stream_if;
   format->bDescriptorSubtype = block[2];
   format->bFormatIndex = block[3];
-  //format->bmCapabilities = block[4];
-  //format->bmFlags = block[5];
+  format->bNumFrameDescriptors = block[4];
   memcpy(format->guidFormat, &block[5], 16);
   format->bBitsPerPixel = block[21];
   format->bDefaultFrameIndex = block[22];
@@ -1628,6 +1700,8 @@ uvc_error_t uvc_parse_vs_frame_format(uvc_streaming_interface_t *stream_if,
 					     size_t block_size) {
   UVC_ENTER();
 
+  /* Despite the name this is a format descriptor: it reads through
+     bVariableSize at offset 27. */
   if (block_size < 28) {
     UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
     return UVC_ERROR_INVALID_DEVICE;
@@ -1673,9 +1747,9 @@ uvc_error_t uvc_parse_vs_format_mjpeg(uvc_streaming_interface_t *stream_if,
   format->parent = stream_if;
   format->bDescriptorSubtype = block[2];
   format->bFormatIndex = block[3];
+  format->bNumFrameDescriptors = block[4];
   memcpy(format->fourccFormat, "MJPG", 4);
   format->bmFlags = block[5];
-  format->bBitsPerPixel = 0;
   format->bDefaultFrameIndex = block[6];
   format->bAspectRatioX = block[7];
   format->bAspectRatioY = block[8];
@@ -1699,16 +1773,18 @@ uvc_error_t uvc_parse_vs_format_mjpeg(uvc_streaming_interface_t *stream_if,
  *
  * Adapted from saki4510t/UVCCamera 328d14d, guarded strictly on the degenerate
  * cases (upstream rewrote dwMaxVideoFrameBufferSize unconditionally). The buffer
- * size mirrors the zero-frame-size fixup in uvc_query_stream_ctrl: uncompressed
- * formats have a real bBitsPerPixel; compressed formats (MJPEG, frame-based)
- * report 0, so fall back to w*h*2.
+ * size mirrors the zero-frame-size fixup in uvc_query_stream_ctrl: only
+ * uncompressed formats have a real bBitsPerPixel. MJPEG keeps its bmFlags in the
+ * same byte, so compressed formats (MJPEG, frame-based), and uncompressed ones
+ * that leave it at 0, get w*h*2.
  */
 static void uvc_repair_frame_desc(uvc_format_desc_t *format,
                                   uvc_frame_desc_t *frame) {
   uint32_t min_interval, max_interval, repaired;
 
   if (frame->dwMaxVideoFrameBufferSize == 0 && frame->wWidth && frame->wHeight) {
-    if (format->bBitsPerPixel)
+    if (format->bDescriptorSubtype == UVC_VS_FORMAT_UNCOMPRESSED &&
+        format->bBitsPerPixel)
       frame->dwMaxVideoFrameBufferSize =
         (uint32_t) format->bBitsPerPixel * frame->wWidth * frame->wHeight / 8;
     else
@@ -1774,23 +1850,23 @@ uvc_error_t uvc_parse_vs_frame_frame(uvc_streaming_interface_t *stream_if,
   frame->bmCapabilities = block[4];
   frame->wWidth = block[5] + (block[6] << 8);
   frame->wHeight = block[7] + (block[8] << 8);
-  frame->dwMinBitRate = DW_TO_INT(&block[9]);
-  frame->dwMaxBitRate = DW_TO_INT(&block[13]);
-  frame->dwDefaultFrameInterval = DW_TO_INT(&block[17]);
+  frame->dwMinBitRate = DW_TO_UINT32(&block[9]);
+  frame->dwMaxBitRate = DW_TO_UINT32(&block[13]);
+  frame->dwDefaultFrameInterval = DW_TO_UINT32(&block[17]);
   frame->bFrameIntervalType = block[21];
-  frame->dwBytesPerLine = DW_TO_INT(&block[22]);
+  frame->dwBytesPerLine = DW_TO_UINT32(&block[22]);
 
   if (block[21] == 0) {
-    frame->dwMinFrameInterval = DW_TO_INT(&block[26]);
-    frame->dwMaxFrameInterval = DW_TO_INT(&block[30]);
-    frame->dwFrameIntervalStep = DW_TO_INT(&block[34]);
+    frame->dwMinFrameInterval = DW_TO_UINT32(&block[26]);
+    frame->dwMaxFrameInterval = DW_TO_UINT32(&block[30]);
+    frame->dwFrameIntervalStep = DW_TO_UINT32(&block[34]);
   } else {
     uint32_t interval;
     frame->intervals = calloc(block[21] + 1, sizeof(frame->intervals[0]));
     p = &block[26];
 
     for (i = 0; i < block[21]; ++i) {
-      interval = DW_TO_INT(p);
+      interval = DW_TO_UINT32(p);
       frame->intervals[i] = interval ? interval : 1;
       p += 4;
     }
@@ -1841,23 +1917,23 @@ uvc_error_t uvc_parse_vs_frame_uncompressed(uvc_streaming_interface_t *stream_if
   frame->bmCapabilities = block[4];
   frame->wWidth = block[5] + (block[6] << 8);
   frame->wHeight = block[7] + (block[8] << 8);
-  frame->dwMinBitRate = DW_TO_INT(&block[9]);
-  frame->dwMaxBitRate = DW_TO_INT(&block[13]);
-  frame->dwMaxVideoFrameBufferSize = DW_TO_INT(&block[17]);
-  frame->dwDefaultFrameInterval = DW_TO_INT(&block[21]);
+  frame->dwMinBitRate = DW_TO_UINT32(&block[9]);
+  frame->dwMaxBitRate = DW_TO_UINT32(&block[13]);
+  frame->dwMaxVideoFrameBufferSize = DW_TO_UINT32(&block[17]);
+  frame->dwDefaultFrameInterval = DW_TO_UINT32(&block[21]);
   frame->bFrameIntervalType = block[25];
 
   if (block[25] == 0) {
-    frame->dwMinFrameInterval = DW_TO_INT(&block[26]);
-    frame->dwMaxFrameInterval = DW_TO_INT(&block[30]);
-    frame->dwFrameIntervalStep = DW_TO_INT(&block[34]);
+    frame->dwMinFrameInterval = DW_TO_UINT32(&block[26]);
+    frame->dwMaxFrameInterval = DW_TO_UINT32(&block[30]);
+    frame->dwFrameIntervalStep = DW_TO_UINT32(&block[34]);
   } else {
     uint32_t interval;
     frame->intervals = calloc(block[25] + 1, sizeof(frame->intervals[0]));
     p = &block[26];
 
     for (i = 0; i < block[25]; ++i) {
-      interval = DW_TO_INT(p);
+      interval = DW_TO_UINT32(p);
       frame->intervals[i] = interval ? interval : 1;
       p += 4;
     }
@@ -1961,6 +2037,12 @@ uvc_error_t uvc_parse_vs(
   UVC_ENTER();
 
   ret = UVC_SUCCESS;
+
+  /* As in uvc_parse_vc(). */
+  if (block_size < 3) {
+    UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
+    return UVC_ERROR_INVALID_DEVICE;
+  }
 
   if (block[1] != 36) { // not a CS_INTERFACE descriptor, as in uvc_parse_vc()
     UVC_EXIT(ret);
@@ -2370,7 +2452,20 @@ void uvc_process_control_status(uvc_device_handle_t *devh, unsigned char *data, 
     return;
   }
 
-  attribute = data[4];
+  switch (data[4]) {
+  case UVC_STATUS_ATTRIBUTE_VALUE_CHANGE:
+  case UVC_STATUS_ATTRIBUTE_INFO_CHANGE:
+  case UVC_STATUS_ATTRIBUTE_FAILURE_CHANGE:
+  case UVC_STATUS_ATTRIBUTE_MIN_CHANGE:
+  case UVC_STATUS_ATTRIBUTE_MAX_CHANGE:
+    attribute = data[4];
+    break;
+  default:
+    /* Reserved by UVC 1.5 section 2.4.2.2. */
+    UVC_DEBUG("Reserved VC status attribute %d", (int) data[4]);
+    attribute = UVC_STATUS_ATTRIBUTE_UNKNOWN;
+    break;
+  }
   content = data + 5;
   content_len = len - 5;
 
@@ -2415,7 +2510,9 @@ void uvc_process_streaming_status(uvc_device_handle_t *devh, unsigned char *data
                       devh->button_user_ptr);
     }
   } else {
-    UVC_DEBUG("Stream %u error event %02x %02x len %d.\n", data[1], data[2], data[3], len);
+    /* bValue is only present when the device sends it. */
+    UVC_DEBUG("Stream %u error event %02x %02x len %d.\n", data[1], data[2],
+              len >= 4 ? data[3] : 0, len);
   }
 
   UVC_EXIT_VOID();

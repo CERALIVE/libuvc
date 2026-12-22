@@ -34,6 +34,59 @@ int __wrap_libusb_get_device_descriptor(
   return LIBUSB_ERROR_NO_DEVICE;
 }
 
+/* A bus with at most one device, whose configuration can be read but whose
+ * device descriptor, as above, cannot. */
+static libusb_device *bus[2];
+static int live_blocks, live_configs; /* taken and not yet given back */
+
+ssize_t __wrap_libusb_get_device_list(libusb_context *context,
+                                      libusb_device ***list) {
+  (void) context;
+  *list = bus;
+  return bus[0] != NULL;
+}
+
+void __wrap_libusb_free_device_list(libusb_device **list, int unref_devices) {
+  (void) list;
+  (void) unref_devices;
+}
+
+int __wrap_libusb_get_config_descriptor(libusb_device *device, uint8_t index,
+    struct libusb_config_descriptor **config) {
+  static struct libusb_config_descriptor empty;
+  (void) device;
+  (void) index;
+  *config = &empty;
+  ++live_configs;
+  return 0;
+}
+
+void __wrap_libusb_free_config_descriptor(struct libusb_config_descriptor *config) {
+  (void) config;
+  --live_configs;
+}
+
+void *__real_malloc(size_t);
+void *__real_realloc(void *, size_t);
+void __real_free(void *);
+
+void *__wrap_malloc(size_t size) {
+  void *block = __real_malloc(size);
+  live_blocks += block != NULL;
+  return block;
+}
+
+void *__wrap_realloc(void *old, size_t size) {
+  void *block = __real_realloc(old, size);
+  live_blocks += !old && block;
+  return block;
+}
+
+void __wrap_free(void *block) {
+  live_blocks -= block != NULL;
+  __real_free(block);
+}
+
 #define CHECK(expression) do { \
   if (!(expression)) { \
     fprintf(stderr, "CHECK failed at %s:%d: %s\n", \
@@ -574,6 +627,197 @@ static int check_zero_intervals(int formats_only) {
   return EXIT_SUCCESS;
 }
 
+/* A program that looks for a camera scans again and again while there is none. */
+static int check_no_match(void) {
+  uvc_context_t context = {0};
+  uvc_device_t **found = NULL;
+  int before = live_blocks;
+
+  CHECK(uvc_find_devices(&context, &found, 0, 0, NULL) == UVC_ERROR_NO_DEVICE);
+  CHECK(found == NULL);
+  CHECK(live_blocks == before);
+  return EXIT_SUCCESS;
+}
+
+static int check_unreadable_device(void) {
+  uvc_context_t context = {0};
+  uvc_device_t **list = NULL;
+
+  bus[0] = (libusb_device *) &context; /* only its address is used */
+  CHECK(uvc_get_device_list(&context, &list) == UVC_SUCCESS);
+  CHECK(list != NULL && list[0] == NULL);
+  uvc_free_device_list(list, 1);
+  CHECK(live_configs == 0);
+  return EXIT_SUCCESS;
+}
+
+/* A camera whose VideoControl interface has no such unit. The controls have no
+ * unit to address, so nothing may be sent either: there is no USB handle. */
+static int check_no_camera_terminal(void) {
+  uvc_device_info_t info = {0};
+  uvc_device_handle_t handle = {.info = &info};
+  int32_t pan, tilt;
+  int16_t brightness;
+
+  CHECK(uvc_get_pantilt_abs(&handle, &pan, &tilt, UVC_GET_CUR) == UVC_ERROR_NOT_SUPPORTED);
+  CHECK(uvc_set_pantilt_abs(&handle, 0, 0) == UVC_ERROR_NOT_SUPPORTED);
+  CHECK(uvc_get_brightness(&handle, &brightness, UVC_GET_CUR) == UVC_ERROR_NOT_SUPPORTED);
+  CHECK(uvc_set_brightness(&handle, 0) == UVC_ERROR_NOT_SUPPORTED);
+  return EXIT_SUCCESS;
+}
+
+/* UVC 1.5 cameras can have an encoding unit. It is passed over: the camera
+ * opens, and the terminal listed after the unit is still found. */
+static int check_encoding_unit(void) {
+  static const unsigned char control[] = {
+    12, 0x24, UVC_VC_HEADER, 0x50, 0x01, 42, 0, 0, 0, 0, 0, 0,
+    13, 0x24, UVC_VC_ENCODING_UNIT, 5, 2, 0, 3, 0, 0, 0, 0, 0, 0,
+    17, 0x24, UVC_VC_INPUT_TERMINAL, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0
+  };
+  struct libusb_interface_descriptor altsetting = {.bInterfaceClass = 14,
+    .bInterfaceSubClass = 1, .extra = control, .extra_length = sizeof(control)};
+  struct libusb_interface interface = {.altsetting = &altsetting, .num_altsetting = 1};
+  struct libusb_config_descriptor config = {.bNumInterfaces = 1, .interface = &interface};
+  uvc_device_info_t *info = calloc(1, sizeof(*info));
+  uvc_device_t device = {0};
+  uvc_device_handle_t handle = {.dev = &device, .info = info};
+  const uvc_input_terminal_t *terminal;
+
+  CHECK(info != NULL);
+  info->config = &config;
+  CHECK(uvc_scan_control(&handle, info) == UVC_SUCCESS);
+  CHECK(uvc_get_spec_version(&handle) == 0x0150);
+  terminal = uvc_get_camera_terminal(&handle);
+  CHECK(terminal != NULL && terminal->bTerminalID == 1);
+  info->config = NULL;
+  uvc_free_device_info(info);
+  return EXIT_SUCCESS;
+}
+
+/* Some cameras list the streaming descriptors after the endpoint, where libusb
+ * keeps them with that endpoint. They count only if the interface, named here by
+ * a number that is not its position, has none of its own. */
+static int check_after_endpoint(void) {
+  static const unsigned char control[] = {13, 0x24, UVC_VC_HEADER, 0x10, 0x01, 13, 0,
+                                          0, 0, 0, 0, 1, 4};
+  unsigned char late[13 + 28 + 30] = {13, 0x24, UVC_VS_INPUT_HEADER, 1, [6] = 0x82};
+  unsigned char own[13] = {13, 0x24, UVC_VS_INPUT_HEADER, 0, [6] = 0x81};
+  /* own_bytes: the interface has descriptors; endpoints: libusb has an array */
+  static const struct { int own_bytes, endpoints; unsigned address; int format; } rows[] = {
+    {0, 1, 0x82, 1}, {1, 1, 0x81, 0}, {0, 0, 0, 0}
+  };
+  size_t i;
+
+  make_format(late + 13, h264_guid);
+  make_frame(late + 13 + 28, 0, 333333);
+  for (i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+    struct libusb_endpoint_descriptor endpoints[2] = {
+      {.bEndpointAddress = 0x81},
+      {.bEndpointAddress = 0x82, .extra = late, .extra_length = sizeof(late)}
+    };
+    struct libusb_interface_descriptor altsettings[2] = {
+      {.bInterfaceClass = 14, .bInterfaceSubClass = 1,
+       .extra = control, .extra_length = sizeof(control)},
+      {.bInterfaceNumber = 4, .bInterfaceClass = 14, .bInterfaceSubClass = 2,
+       .bNumEndpoints = 2, .endpoint = rows[i].endpoints ? endpoints : NULL,
+       .extra = rows[i].own_bytes ? own : NULL,
+       .extra_length = rows[i].own_bytes ? (int) sizeof(own) : 0}
+    };
+    struct libusb_interface interfaces[2] = {
+      {.altsetting = &altsettings[0], .num_altsetting = 1},
+      {.altsetting = &altsettings[1], .num_altsetting = 1}
+    };
+    struct libusb_config_descriptor config = {.bNumInterfaces = 2, .interface = interfaces};
+    uvc_device_info_t *info = calloc(1, sizeof(*info));
+    uvc_device_t device = {0};
+    uvc_device_handle_t handle = {.dev = &device, .info = info};
+    uvc_format_desc_t *format;
+
+    CHECK(info != NULL);
+    info->config = &config;
+    CHECK(uvc_scan_control(&handle, info) == UVC_SUCCESS);
+    CHECK(info->stream_ifs != NULL && info->stream_ifs->bInterfaceNumber == 4);
+    format = info->stream_ifs->format_descs;
+    printf("row %zu: endpoint=%02x format=%d\n", i, info->stream_ifs->bEndpointAddress,
+           format != NULL);
+    CHECK(info->stream_ifs->bEndpointAddress == rows[i].address);
+    CHECK((format != NULL) == rows[i].format);
+    if (format)
+      CHECK(!memcmp(format->guidFormat, h264_guid, 16) && format->frame_descs != NULL &&
+            format->frame_descs->wWidth == 1920);
+    info->config = NULL;
+    uvc_free_device_info(info);
+  }
+  return EXIT_SUCCESS;
+}
+
+/* Every block has a length, a type and a subtype. The scan loops refuse a
+ * shorter one, so only a direct call reaches the parsers with it. */
+static int check_parser_short_block(void) {
+  static const unsigned char start[2] = {2, 0x24};
+  int is_control, failed = 0;
+  size_t size;
+
+  for (is_control = 0; is_control < 2; ++is_control) {
+    for (size = 0; size < 3; ++size) {
+      uvc_device_info_t info = {0}, no_info = {0};
+      uvc_streaming_interface_t stream_if = {0}, no_stream = {0};
+      unsigned char *block = malloc(size); /* no slack, as in check_length() */
+      uvc_error_t result;
+
+      CHECK(block != NULL);
+      memcpy(block, start, size);
+      result = is_control ? uvc_parse_vc(NULL, &info, block, size)
+                          : uvc_parse_vs(NULL, &info, &stream_if, block, size);
+      free(block);
+      printf("%s: %zu bytes: result=%d\n", is_control ? "control" : "streaming", size, result);
+      failed |= result != UVC_ERROR_INVALID_DEVICE;
+      CHECK(!memcmp(&info, &no_info, sizeof(info)));
+      CHECK(!memcmp(&stream_if, &no_stream, sizeof(stream_if)));
+    }
+  }
+  CHECK(!failed);
+  return EXIT_SUCCESS;
+}
+
+/* What a format says about its frames, and the buffer size given to a frame that
+ * declares none. MJPEG flags and bits per pixel share a byte of the format, and
+ * the flags must not be read as a depth of one bit. */
+static int check_format_fields(void) {
+  static const struct {
+    unsigned char subtype, frame_subtype, size, depth_at, depth;
+    uint32_t buffer; /* for 640x480 */
+  } rows[] = {
+    {UVC_VS_FORMAT_MJPEG, UVC_VS_FRAME_MJPEG, 11, 5, 1, 640 * 480 * 2},
+    {UVC_VS_FORMAT_UNCOMPRESSED, UVC_VS_FRAME_UNCOMPRESSED, 27, 21, 12, 640 * 480 * 3 / 2},
+    {UVC_VS_FORMAT_UNCOMPRESSED, UVC_VS_FRAME_UNCOMPRESSED, 27, 21, 0, 640 * 480 * 2},
+    {UVC_VS_FORMAT_FRAME_BASED, UVC_VS_FRAME_FRAME_BASED, 28, 21, 1, 640 * 480 * 2},
+  };
+  size_t i;
+
+  for (i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+    unsigned char format_block[28] = {rows[i].size, 0x24, rows[i].subtype, 1, 2};
+    unsigned char frame_block[38] = {38, 0x24, rows[i].frame_subtype, 1, 0,
+                                     0x80, 0x02, 0xe0, 0x01};
+    uvc_device_info_t info = {0};
+    uvc_streaming_interface_t stream_if = {0};
+    uvc_format_desc_t *format;
+
+    format_block[rows[i].depth_at] = rows[i].depth;
+    CHECK(uvc_parse_vs(NULL, &info, &stream_if, format_block, rows[i].size) == UVC_SUCCESS);
+    CHECK(uvc_parse_vs(NULL, &info, &stream_if, frame_block, sizeof(frame_block)) == UVC_SUCCESS);
+    format = stream_if.format_descs;
+    printf("subtype %d: frames=%d depth or flags=%d buffer=%u\n", rows[i].subtype,
+           format->bNumFrameDescriptors, format->bmFlags,
+           format->frame_descs->dwMaxVideoFrameBufferSize);
+    CHECK(format->bNumFrameDescriptors == 2);
+    CHECK(format->bmFlags == rows[i].depth && format->bBitsPerPixel == rows[i].depth);
+    CHECK(format->frame_descs->dwMaxVideoFrameBufferSize == rows[i].buffer);
+    release_stream(&stream_if);
+  }
+  return EXIT_SUCCESS;
+}
+
 int main(int argc, char **argv) {
   int rows;
 
@@ -606,6 +850,20 @@ int main(int argc, char **argv) {
     return check_zero_intervals(0);
   if (strcmp(argv[2], "format_intervals") == 0)
     return check_zero_intervals(1);
+  if (strcmp(argv[2], "no_match") == 0)
+    return check_no_match();
+  if (strcmp(argv[2], "unreadable_device") == 0)
+    return check_unreadable_device();
+  if (strcmp(argv[2], "no_camera_terminal") == 0)
+    return check_no_camera_terminal();
+  if (strcmp(argv[2], "encoding_unit") == 0)
+    return check_encoding_unit();
+  if (strcmp(argv[2], "after_endpoint") == 0)
+    return check_after_endpoint();
+  if (strcmp(argv[2], "parser_short_block") == 0)
+    return check_parser_short_block();
+  if (strcmp(argv[2], "format_fields") == 0)
+    return check_format_fields();
   if ((rows = check_rows(argv[2])) != 0)
     return rows > 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   fprintf(stderr, "unknown case: %s\n", argv[2]);

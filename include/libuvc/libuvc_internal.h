@@ -17,9 +17,10 @@
 #include "libuvc/reattach_guard.h"
 
 /** Converts an unaligned four-byte little-endian integer into a uint32 */
-#define DW_TO_INT(p) ((p)[0] | ((p)[1] << 8) | ((p)[2] << 16) | ((uint32_t) (p)[3] << 24))
-/** Converts an unaligned two-byte little-endian integer into an int16 */
-#define SW_TO_SHORT(p) ((p)[0] | ((p)[1] << 8))
+#define DW_TO_UINT32(p) ((uint32_t)(p)[0] | ((uint32_t)(p)[1] << 8) | \
+                         ((uint32_t)(p)[2] << 16) | ((uint32_t)(p)[3] << 24))
+/** Converts an unaligned two-byte little-endian integer into a uint16 */
+#define SW_TO_SHORT(p) ((uint16_t)((p)[0] | ((p)[1] << 8)))
 /** Converts an int16 into an unaligned two-byte little-endian integer */
 #define SHORT_TO_SW(s, p) \
   (p)[0] = (s); \
@@ -105,7 +106,8 @@ enum uvc_vc_desc_subtype {
   UVC_VC_OUTPUT_TERMINAL = 0x03,
   UVC_VC_SELECTOR_UNIT = 0x04,
   UVC_VC_PROCESSING_UNIT = 0x05,
-  UVC_VC_EXTENSION_UNIT = 0x06
+  UVC_VC_EXTENSION_UNIT = 0x06,
+  UVC_VC_ENCODING_UNIT = 0x07
 };
 
 /** UVC endpoint descriptor subtype (A.7) */
@@ -239,6 +241,30 @@ typedef struct uvc_device_info {
 #else
 #define LIBUVC_NUM_TRANSFER_BUFS 100
 #endif
+#endif
+
+/*
+  Maximum number of isochronous packets per transfer. Each transfer is
+  submitted as a single usbfs URB. Some Android devices reject large ones:
+  with a high-bandwidth endpoint (e.g. 3072 bytes per packet), 32 packets
+  (96 KB) makes libusb_submit_transfer fail with ENOMEM (errno=12), while
+  8 packets works. The exact kernel limit is not understood. Lowering this
+  value costs more transfer completions per second. Some MediaTek MUSB
+  controllers need 4 or fewer.
+  See https://github.com/libuvc/libuvc/issues/299 and
+  https://github.com/libuvc/libuvc/issues/326.
+  Can be overridden by defining this macro.
+ */
+#ifndef LIBUVC_PACKETS_PER_TRANSFER_MAX
+#define LIBUVC_PACKETS_PER_TRANSFER_MAX 32
+#endif
+
+#if LIBUVC_PACKETS_PER_TRANSFER_MAX < 1 || LIBUVC_PACKETS_PER_TRANSFER_MAX > 32
+#error "LIBUVC_PACKETS_PER_TRANSFER_MAX must be between 1 and 32"
+#endif
+
+#if LIBUVC_NUM_TRANSFER_BUFS < 1
+#error "LIBUVC_NUM_TRANSFER_BUFS must be at least 1"
 #endif
 
 /* Bound uvc_stream_stop()'s wait for transfer cancellation so a wedged event

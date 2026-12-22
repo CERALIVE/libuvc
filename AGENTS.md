@@ -18,28 +18,29 @@ Parent: https://github.com/CERALIVE/ceralive/blob/master/AGENTS.md
 
 CeraLive's libusb-based UVC library fork, maintained for
 [`gstlibuvcsrc`](https://github.com/CERALIVE/gstlibuvcsrc).
-Adds UVC 1.5 header acceptance, H.265 support and Linux driver-reattach protection.
-Hard divergence from libuvc v0.0.7; the upstream base is provenance, not a sync target.
+Adds H.265 support, damaged-frame handling and Linux driver-reattach protection.
+Forked from libuvc v0.0.7; upstream release tags are merged, last v0.0.10.
 
 ## STRUCTURE
 
 - `src/` — library implementation and driver-reattach helper.
 - `include/` — public headers and generated configuration template.
 - `cmake/` — dependency discovery modules.
-- `tests/` — hardware-independent regression suite.
-- `docs/` — engineering evidence.
+- `tests/` — our hardware-independent regression suite (C, `BUILD_TESTING`).
+- `test/` — upstream's GoogleTest suite and fuzz targets (`LIBUVC_BUILD_GTEST`).
+- `docs/` — engineering evidence; `docs/upstream/` has one ledger per merged upstream tag.
 - `cameras/` — camera data.
-- `.github/workflows/` — build, regression, ThreadSanitizer, AddressSanitizer (with leaks) and UndefinedBehaviorSanitizer gates.
+- `.github/workflows/` — build, regression, ThreadSanitizer, AddressSanitizer (with leaks), UndefinedBehaviorSanitizer and clang (upstream's suite) gates.
 
 ## COMMANDS
 
-Prerequisites: CMake, a C compiler, pkg-config, libusb, libjpeg and jq.
+Prerequisites: CMake 3.21, a C compiler, pkg-config, libusb, libjpeg and jq.
 Local builds do not require ccache. Run both shared-library auto-detach variants:
 
 ```bash
-cmake -B build -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DBUILD_SHARED_LIBS=ON -DBUILD_EXAMPLE=OFF -DBUILD_TEST=OFF -DBUILD_TESTING=OFF -DLIBUVC_AUTO_DETACH_KERNEL_DRIVER=ON
+cmake -B build -DBUILD_SHARED_LIBS=ON -DBUILD_EXAMPLE=OFF -DBUILD_TEST=OFF -DBUILD_TESTING=OFF -DLIBUVC_AUTO_DETACH_KERNEL_DRIVER=ON
 cmake --build build --parallel
-cmake -B build-off -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DBUILD_SHARED_LIBS=ON -DBUILD_EXAMPLE=OFF -DBUILD_TEST=OFF -DBUILD_TESTING=OFF -DLIBUVC_AUTO_DETACH_KERNEL_DRIVER=OFF
+cmake -B build-off -DBUILD_SHARED_LIBS=ON -DBUILD_EXAMPLE=OFF -DBUILD_TEST=OFF -DBUILD_TESTING=OFF -DLIBUVC_AUTO_DETACH_KERNEL_DRIVER=OFF
 cmake --build build-off --parallel
 test -f build/libuvc.so && test -f build/libuvc.a
 ```
@@ -47,19 +48,20 @@ test -f build/libuvc.so && test -f build/libuvc.a
 Hardware-independent suite and guard-off rollback:
 
 ```bash
-cmake -S . -B build/regression -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Debug -DCMAKE_BUILD_TARGET=Static -DBUILD_SHARED_LIBS=OFF -DBUILD_EXAMPLE=OFF -DBUILD_TEST=OFF -DBUILD_TESTING=ON
+cmake -S . -B build/regression -DCMAKE_BUILD_TYPE=Debug -DCMAKE_BUILD_TARGET=Static -DBUILD_SHARED_LIBS=OFF -DBUILD_EXAMPLE=OFF -DBUILD_TEST=OFF -DBUILD_TESTING=ON
 cmake --build build/regression --parallel
-ctest --test-dir build/regression --show-only=json-v1 | jq -e '.tests | length == 105'
+ctest --test-dir build/regression --show-only=json-v1 | jq -e '.tests | length == 120'
 ctest --test-dir build/regression --output-on-failure --no-tests=error
-cmake -S . -B build-noguard -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Debug -DCMAKE_BUILD_TARGET=Static -DBUILD_SHARED_LIBS=OFF -DBUILD_EXAMPLE=OFF -DBUILD_TEST=OFF -DBUILD_TESTING=ON -DLIBUVC_REATTACH_GUARD=OFF
+cmake -S . -B build-noguard -DCMAKE_BUILD_TYPE=Debug -DCMAKE_BUILD_TARGET=Static -DBUILD_SHARED_LIBS=OFF -DBUILD_EXAMPLE=OFF -DBUILD_TEST=OFF -DBUILD_TESTING=ON -DLIBUVC_REATTACH_GUARD=OFF
 cmake --build build-noguard --parallel
-ctest --test-dir build-noguard --show-only=json-v1 | jq -e '(.tests | length == 95) and ([.tests[].name] | map(startswith("libuvc.reattach.")) | any | not)'
+ctest --test-dir build-noguard --show-only=json-v1 | jq -e '(.tests | length == 110) and ([.tests[].name] | map(startswith("libuvc.reattach.")) | any | not)'
 ctest --test-dir build-noguard --output-on-failure --no-tests=error
 ```
 
 ThreadSanitizer, AddressSanitizer and UndefinedBehaviorSanitizer: follow [README sanitized builds](README.md#sanitized-builds)
 and the exact commands in `.github/workflows/build.yml`; keep the thread job's scoped test filter.
 Fix a reported leak; never suppress it or turn leak detection off.
+Upstream's suite: [README](README.md#upstreams-test-suite); it needs clang and GoogleTest.
 `BUILD_TEST` is an interactive camera/display demo, not the automated suite.
 
 ## WHERE TO LOOK
@@ -67,6 +69,7 @@ Fix a reported leak; never suppress it or turn leak detection off.
 | Task | Contract |
 |------|----------|
 | Fork scope, base SHA and options | [README.md](README.md) |
+| What each upstream commit became, deliberate differences, next sync | [Upstream ledger](docs/upstream/ledger-v0.0.10.md) |
 | USB teardown, quarantine and reattach | [README device teardown contract](README.md#device-teardown-contract) |
 | Regression scope | [Compatibility evidence](docs/evidence/uvc-camera-compat-stability.md) |
 | Changes from the fork base | [CHANGELOG.ceralive.md](CHANGELOG.ceralive.md) |
@@ -78,5 +81,6 @@ Fix a reported leak; never suppress it or turn leak detection off.
 - Keep this BSD-3-Clause fork maintained for gstlibuvcsrc; CeraLive additions keep the same license.
 - Source dependency only: no `.deb`, and not in device-image `REPOS`.
 - Keep the libuvc SONAMEs; `CMakeLists.txt` derives shared-library SOVERSION from the existing major version.
-- Do not pull from or rebase onto upstream libuvc main; the base SHA records provenance only.
+- Sync upstream only by merging a release tag with a merge commit and a new ledger; never squash, rebase onto upstream, merge its `main` or keep an `upstream` remote.
+- Never renumber `uvc_frame_format`: H.264 is 8, H.265 is 9, and new formats go after the last one.
 - Preserve the README's five USB teardown invariants and armed quarantine behavior.
