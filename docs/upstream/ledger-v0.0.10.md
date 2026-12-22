@@ -26,7 +26,7 @@ is merged into this fork, and why. The next sync starts from it.
 | 3 CI gate | Leak check in CI, unused workflows removed |
 | 5 merge | The merge of v0.0.10 itself |
 | 7 payload size | Automatic selection accepts the camera's payload. Explicit requests keep their nonzero ceiling. |
-| 8 probe size | 48-byte probe and commit for UVC 1.5 cameras |
+| 8 probe size | UVC 1.5 probe and commit now use 48 bytes. Decode only complete fields from the reply. |
 | 10 start errors | Return why a stream did not start |
 | 12 MJPEG | MJPEG tests and hardening |
 | 13 warnings | Warnings as errors and a check of the generated code |
@@ -43,7 +43,7 @@ is merged into this fork, and why. The next sync starts from it.
 | 5ae4bb8b | replaced fprintf statement to UVC_DEBUG | Chake96 (@Chake96) | #308 (from #237) | ours kept | `src/device.c:409-412`. `UVC_DEBUG` prints nothing in a release build (`include/libuvc/libuvc_internal.h:76`), so this line is the only message that says why the open failed. Merges without a conflict: restore ours. | 5 merge |
 | a6e73373 | device: Drop redundant newline from converted UVC_DEBUG call | Nicolas Boichat (@drinkcat) | #308 | ours kept | `src/device.c:410-411`. Only rewords the call that `5ae4bb8b` introduces. | 5 merge |
 | f982541e | pkgconfig: fix libdir and includedir paths | Jari Vetoniemi (@Cloudef) | #269 | taken | Ours puts the prefix in front of a directory that can already be absolute (`libuvc.pc.in:1-2`). | 5 merge |
-| cf5b46df | add basic UVC 1.50 support | Johannes Schlatow (@jschlatow) | #187 | taken and adapted | The 1.5 header is already accepted (`2f32812`, `src/device.c:1295-1297`). The 48-byte request merges without a conflict: restore ours (`src/stream.c:206-215`) in the merge, then step 8 adds it with checks on short answers. The clock still comes from the VideoControl header (`src/stream.c:277-279`). | 8 probe size |
+| cf5b46df | add basic UVC 1.50 support | Johannes Schlatow (@jschlatow) | #187 | taken and adapted | The 1.5 header was already accepted (`2f32812`). `uvc_query_stream_ctrl` now sends 48 bytes with a zeroed extension. Empty replies leave the block intact. Replies of 1 to 25 bytes fail `GET_CUR` but leave the optional `GET_MAX` ceiling unknown. Decode the 1.1 fields from 34 bytes and keep the VideoControl header clock. | 8 probe size |
 | 8ec3dc0c | Cleanup payload handling and fix an issue in populating frame data | Jakub Księżniak (@jksiezni) | #202 | ours kept | Our payload code is a rewrite (`src/stream.c:1056-1192`). Frames already use the stream's own descriptor lookup (`81371e5`, `src/stream.c:1917-1918`). Two hunks came in: `UVC_STREAM_PTS` and `UVC_STREAM_SCR` replace the same bit values with named constants (`src/stream.c:1190` and `src/stream.c:1201` at `5dc9eb51`). | 5 merge |
 | 9626c816 | Update utlist.h to version 2.0.2 | Jakub Księżniak (@jksiezni) | #202 | taken | The list macros we use keep their names and arguments. `DL_DELETE` now also asserts that the element has a previous link, which `DL_APPEND` always sets. | 5 merge |
 | ba936dc2 | Add function to get current control block from a stream | Jakub Księżniak (@jksiezni) | #202 | taken | New function only. It copies `cur_ctrl`, which ours changes only while the stream is stopped (`src/stream.c:418-450`). | 5 merge |
@@ -153,7 +153,7 @@ Check the clean changes below by hand, including how they interact with conflict
 | File | What the merge does | What to do | Upstream |
 |---|---|---|---|
 | `src/stream.c` | `frame.metadata` is freed twice in `uvc_stream_close()` | Keep our copy inside `library_owns_data` | `accece77` |
-| `src/stream.c` | UVC 1.5 cameras get a 48-byte request | Restore 34 bytes. Step 8 changes it | `cf5b46df` |
+| `src/stream.c` | UVC 1.5 cameras get a 48-byte request | The merge kept 34 bytes. Step 8 restored 48 with reply length checks and no retry. | `cf5b46df` |
 | `src/stream.c` | Settings without bandwidth are skipped | Remove, ours refuses earlier | `38a143fb` |
 | `src/stream.c` | A second test for a step of 0 joins our rate condition | Remove, ours skips that case earlier | `8e89bb09` |
 | `src/device.c` | Extension units are allocated twice and the first copy leaks. It compiles without a warning | Keep our checks and one allocation | `665ac2ad` |

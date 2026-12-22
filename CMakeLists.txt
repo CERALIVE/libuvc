@@ -328,6 +328,7 @@ if(BUILD_TESTING)
     PROPERTIES TIMEOUT 2)
   foreach(case_name h264 h265 near_match probe_set_error probe_get_error
       payload_commit_explicit_empty payload_commit_sizes payload_commit_unknown_max payload_commit_start
+      probe_size_lengths probe_size_answers probe_size_short probe_size_max
       interface_fallback exact_interval exact_refusal exact_competing exact_readback
       exact_set_error exact_get_error integer_rates integer_refusal
       null_format_id format_ids)

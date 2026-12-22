@@ -61,6 +61,8 @@ static unsigned char last_interval[4];
 static uint32_t max_payload, cur_payload; /* reported by GET_MAX and GET_CUR */
 static uint32_t proposed;
 static int max_result, allocations;
+static int cur_result, expected_length, selector;
+static unsigned char sent[48];
 static uint8_t last_hint;
 static int detaches, claims, attaches, claim_result;
 
@@ -103,8 +105,8 @@ int __wrap_libusb_control_transfer(libusb_device_handle *device_handle,
   (void) device_handle;
   (void) timeout;
   call_count++;
-  if (value != (UVC_VS_PROBE_CONTROL << 8) || index != 2 ||
-      (length != 26 && length != 34)) {
+  if (value != (selector << 8) || index != 2 || length != expected_length) {
+    fprintf(stderr, "selector=%u length=%u expected=%d\n", value >> 8, length, expected_length);
     unexpected_call = 1;
     return LIBUSB_ERROR_INVALID_PARAM;
   }
@@ -115,6 +117,7 @@ int __wrap_libusb_control_transfer(libusb_device_handle *device_handle,
     }
     if (mode == MOCK_SET_ERROR)
       return LIBUSB_ERROR_PIPE;
+    memcpy(sent, data, length);
     last_hint = data[0];
     proposed = DW_TO_UINT32(data + 22);
     last_format = data[2];
@@ -146,8 +149,19 @@ int __wrap_libusb_control_transfer(libusb_device_handle *device_handle,
         INT_TO_DW((answer == OTHER_INTERVAL ? 400000 : 0), data + 4);
       }
     }
-    if (request == UVC_GET_MAX && max_result < length)
-      return max_result;
+    int result = request == UVC_GET_MAX ? max_result : cur_result;
+    if (length >= 34) {
+      data[26] = 99; /* Never the VC header clock. */
+      data[30] = 1;
+      data[31] = 2;
+      data[32] = 3;
+      data[33] = 4;
+    }
+    if (result < length) {
+      if (result >= 0)
+        memset(data + result, 0, length - result);
+      return result;
+    }
     return length;
   }
   unexpected_call = 1;
@@ -162,7 +176,10 @@ static void reset_mock(enum mock_mode selected_mode) {
   last_frame = 0;
   memset(last_interval, 0, sizeof(last_interval));
   max_payload = cur_payload = 0;
-  max_result = 48;
+  max_result = cur_result = 48;
+  expected_length = 26;
+  selector = UVC_VS_PROBE_CONTROL;
+  memset(sent, 0xff, sizeof(sent));
   proposed = allocations = 0;
   last_hint = 0;
   detaches = claims = attaches = claim_result = 0;
@@ -223,6 +240,108 @@ static int check_explicit_empty(void) {
   return EXIT_SUCCESS;
 }
 
+static int check_probe_lengths(void) {
+  static const struct { uint16_t version, length; } rows[] = {
+    {0x0100, 26}, {0x010a, 26}, {0x0110, 34}, {0x011a, 34}, {0x0150, 48}
+  };
+  uvc_device_info_t info = {0};
+  uvc_device_handle_t devh = {.info = &info};
+
+  for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+    info.ctrl_if.bcdUVC = rows[i].version;
+    for (int probe = 0; probe <= 1; ++probe) {
+      uvc_stream_ctrl_t ctrl = {.bInterfaceNumber = 2, .bFormatIndex = 4,
+          .dwClockFrequency = 0x12345678, .bmFramingInfo = 5, .bPreferredVersion = 6,
+          .bMinVersion = 7, .bMaxVersion = 8};
+      reset_mock(MOCK_SUCCESS);
+      expected_length = rows[i].length;
+      selector = probe ? UVC_VS_PROBE_CONTROL : UVC_VS_COMMIT_CONTROL;
+      CHECK(uvc_query_stream_ctrl(&devh, &ctrl, probe, UVC_SET_CUR) == UVC_SUCCESS);
+      CHECK(sent[2] == 4);
+      if (expected_length >= 34) {
+        const uint8_t fields[] = {0x78, 0x56, 0x34, 0x12, 5, 6, 7, 8};
+        CHECK(!memcmp(sent + 26, fields, sizeof(fields)));
+      }
+      for (int j = 34; j < expected_length; ++j)
+        CHECK(sent[j] == 0);
+      CHECK(uvc_query_stream_ctrl(&devh, &ctrl, probe, UVC_GET_CUR) == UVC_SUCCESS);
+      CHECK(!unexpected_call && call_count == 2);
+    }
+  }
+  return EXIT_SUCCESS;
+}
+
+static int check_probe_answers(void) {
+  const int lengths[] = {26, 33, 34, 48};
+  uvc_device_info_t info = {0};
+  uvc_device_handle_t devh = {.info = &info};
+  info.ctrl_if.bcdUVC = 0x0150;
+  info.ctrl_if.dwClockFrequency = 48000000;
+  for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+    uvc_stream_ctrl_t ctrl = {.bInterfaceNumber = 2, .bmFramingInfo = 5,
+        .bPreferredVersion = 6, .bMinVersion = 7, .bMaxVersion = 8};
+    reset_mock(MOCK_SUCCESS);
+    expected_length = 48;
+    cur_result = lengths[i];
+    cur_payload = 6144;
+    CHECK(uvc_query_stream_ctrl(&devh, &ctrl, 1, UVC_GET_CUR) == UVC_SUCCESS);
+    CHECK(ctrl.dwMaxPayloadTransferSize == 6144 && ctrl.dwClockFrequency == 48000000);
+    CHECK(ctrl.bmFramingInfo == (cur_result >= 34 ? 1 : 5));
+    CHECK(ctrl.bPreferredVersion == (cur_result >= 34 ? 2 : 6));
+    CHECK(ctrl.bMinVersion == (cur_result >= 34 ? 3 : 7));
+    CHECK(ctrl.bMaxVersion == (cur_result >= 34 ? 4 : 8));
+    CHECK(!unexpected_call && call_count == 1);
+  }
+  return EXIT_SUCCESS;
+}
+
+static int check_probe_short(void) {
+  static const struct { uint16_t version, length; } requests[] = {
+    {0x0100, 26}, {0x0110, 34}, {0x0150, 48}
+  };
+  const int lengths[] = {0, 20, 1, 2, 25};
+  uvc_device_info_t info = {0};
+  uvc_device_handle_t devh = {.info = &info};
+  for (size_t v = 0; v < sizeof(requests) / sizeof(requests[0]); ++v) {
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+      uvc_stream_ctrl_t ctrl, before;
+      memset(&ctrl, 0x5a, sizeof(ctrl));
+      ctrl.bInterfaceNumber = 2;
+      memcpy(&before, &ctrl, sizeof(ctrl));
+      reset_mock(MOCK_SUCCESS);
+      info.ctrl_if.bcdUVC = requests[v].version;
+      expected_length = requests[v].length;
+      cur_result = lengths[i];
+      CHECK(uvc_query_stream_ctrl(&devh, &ctrl, 1, UVC_GET_CUR) ==
+            (cur_result ? UVC_ERROR_IO : UVC_SUCCESS));
+      CHECK(!memcmp(&before, &ctrl, sizeof(ctrl)));
+      CHECK(!unexpected_call && call_count == 1);
+    }
+  }
+  return EXIT_SUCCESS;
+}
+
+static int check_probe_max(void) {
+  uvc_device_handle_t devh;
+  uvc_device_info_t info;
+  uvc_streaming_interface_t stream_if;
+  uvc_format_desc_t formats[2];
+  uvc_frame_desc_t frames[2];
+  uvc_stream_ctrl_t ctrl = {.dwMaxPayloadTransferSize = 944};
+
+  make_graph(&devh, &info, &stream_if, formats, frames);
+  info.ctrl_if.bcdUVC = 0x0150;
+  reset_mock(MOCK_SUCCESS);
+  expected_length = 48;
+  max_result = 2;
+  cur_payload = 6144;
+  CHECK(uvc_get_stream_ctrl_format_size_interval(&devh, &ctrl, UVC_FRAME_FORMAT_H264,
+                                                 1920, 1080, 333333) == UVC_SUCCESS);
+  CHECK(!unexpected_call && call_count == 3 && !proposed);
+  CHECK(ctrl.dwMaxPayloadTransferSize == 6144);
+  return EXIT_SUCCESS;
+}
+
 static int check_payload_sizes(void) {
   static const struct { uint32_t max, cur, expected; } rows[] = {
     {944, 6144, 6144}, {384, 5120, 5120}, {800, 3072, 3072},
@@ -256,7 +375,7 @@ static int check_payload_sizes(void) {
   return EXIT_SUCCESS;
 }
 
-static int check_unknown_max(void) {
+static int check_unknown_max_at(uint16_t version, int length) {
   const int results[] = {LIBUSB_ERROR_PIPE, 0, 25};
   uvc_device_handle_t devh;
   uvc_device_info_t info;
@@ -265,10 +384,12 @@ static int check_unknown_max(void) {
   uvc_frame_desc_t frames[2];
 
   make_graph(&devh, &info, &stream_if, formats, frames);
+  info.ctrl_if.bcdUVC = version;
   for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); ++i) {
     for (int exact = 0; exact <= 1; ++exact) {
       uvc_stream_ctrl_t ctrl = {.dwMaxPayloadTransferSize = 384};
       reset_mock(MOCK_SUCCESS);
+      expected_length = length;
       max_result = results[i];
       max_payload = 944;
       cur_payload = 6144;
@@ -281,6 +402,13 @@ static int check_unknown_max(void) {
       CHECK(result == UVC_SUCCESS && ctrl.dwMaxPayloadTransferSize == 6144);
     }
   }
+  return EXIT_SUCCESS;
+}
+
+static int check_unknown_max(void) {
+  CHECK(check_unknown_max_at(0x0100, 26) == EXIT_SUCCESS);
+  CHECK(check_unknown_max_at(0x0110, 34) == EXIT_SUCCESS);
+  CHECK(check_unknown_max_at(0x0150, 48) == EXIT_SUCCESS);
   return EXIT_SUCCESS;
 }
 
@@ -836,6 +964,14 @@ int main(int argc, char **argv) {
   int rows;
 
   CHECK(argc == 3 && strcmp(argv[1], "--case") == 0);
+  if (!strcmp(argv[2], "probe_size_lengths"))
+    return check_probe_lengths();
+  if (!strcmp(argv[2], "probe_size_answers"))
+    return check_probe_answers();
+  if (!strcmp(argv[2], "probe_size_short"))
+    return check_probe_short();
+  if (!strcmp(argv[2], "probe_size_max"))
+    return check_probe_max();
   if (!strcmp(argv[2], "payload_commit_explicit_empty"))
     return check_explicit_empty();
   if (!strcmp(argv[2], "payload_commit_sizes"))
