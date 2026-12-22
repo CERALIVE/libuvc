@@ -77,7 +77,7 @@ Upstream's suite: [testing](docs/testing.md#upstreams-test-suite); it needs clan
 | Mode selection, start, stop and frame delivery | [docs/streaming.md](docs/streaming.md), [docs/frames.md](docs/frames.md) |
 | Comparison with upstream for users | [docs/differences.md](docs/differences.md) |
 | What each upstream commit became, deliberate differences, next sync | [Upstream ledger](docs/upstream/ledger-v0.0.10.md) |
-| USB teardown, quarantine and reattach | [Rules the close path must keep](docs/usb-recovery.md#for-contributors-rules-the-close-path-must-keep) |
+| USB teardown, quarantine and reattach | [Rules for closing a camera](docs/maintainers/usb-teardown.md) |
 | Regression scope | [Compatibility evidence](docs/evidence/uvc-camera-compat-stability.md) |
 | Changes, changed test expectations, unqualified cameras | [CHANGELOG.ceralive.md](CHANGELOG.ceralive.md) |
 | Shared-library version and build options | `CMakeLists.txt` |
@@ -91,4 +91,4 @@ Upstream's suite: [testing](docs/testing.md#upstreams-test-suite); it needs clan
 - Keep the libuvc SONAMEs; `CMakeLists.txt` derives shared-library SOVERSION from the existing major version.
 - Sync upstream only by merging a release tag with a merge commit and a new ledger; never squash, rebase onto upstream, merge its `main` or keep an `upstream` remote.
 - Never renumber `uvc_frame_format`: H.264 is 8, H.265 is 9, and new formats go after the last one.
-- Preserve the five USB teardown rules in `docs/usb-recovery.md` and armed quarantine behavior.
+- Preserve the five USB teardown rules in `docs/maintainers/usb-teardown.md` and armed quarantine behavior.

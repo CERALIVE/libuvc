@@ -2,12 +2,13 @@
 
 [Back to the README](../README.md)
 
-This page compares the fork with [upstream libuvc](https://github.com/libuvc/libuvc)
+This page describes the main differences between the fork and [upstream libuvc](https://github.com/libuvc/libuvc)
 **v0.0.10**, the last upstream release that we merged. In December 2026 we also checked
 upstream's development branch, and the differences below still applied.
 
 The benefits follow from what the code does. They haven't been measured with real cameras:
-no physical camera has been qualified with this version yet.
+no physical camera has been qualified with this version yet. The
+[merge record](upstream/ledger-v0.0.10.md) has the smaller differences.
 
 ## Video formats and frame rates
 
@@ -67,16 +68,43 @@ no physical camera has been qualified with this version yet.
 
 - **Upstream:** while choosing a mode, ignores a failed claim of the video stream and failed
   setup requests, and goes on.
-- **This fork:** returns the error, such as `UVC_ERROR_BUSY`.
+- **This fork:** returns the error from the claim, such as `UVC_ERROR_BUSY`, and from the two
+  requests that propose a mode and read the answer. The request for the camera's maximum values is
+  optional, and its failure is ignored. An empty answer counts as no objection.
 - **For live streaming:** your program can say that another program holds the camera, instead of
   failing later with a less useful error.
 
-### Time limit when stopping
+### Payload limit that you set
+
+- **Upstream:** accepts a camera's answer that is larger than the payload size you asked for.
+- **This fork:** `uvc_probe_stream_ctrl()` refuses it. The exact frame rate function refuses an answer
+  above the maximum that the camera itself gave. Normal mode selection accepts a larger answer.
+- **For live streaming:** if you limit the payload with `uvc_probe_stream_ctrl()` to save USB bandwidth, for example with several
+  cameras on one USB controller, you find out that the camera wants more before you start.
+
+### Camera clock in UVC 1.1 and 1.5
+
+- **Upstream:** doesn't read the clock frequency that these cameras publish in their description,
+  and uses the one in the camera's setup answer.
+- **This fork:** reads it from the description and keeps it, whatever the setup answer says.
+- **For live streaming:** a camera that answers with 0 doesn't erase the value it published. After
+  a complete answer, the library sends that value back when it sets the mode, and your program can read
+  it in `mode.dwClockFrequency`.
+
+### Selecting the video interface
+
+- **Upstream:** tries once to switch an isochronous camera to its video setting.
+- **This fork:** tries up to three times.
+- **For live streaming:** a brief USB failure at that moment doesn't have to fail the start.
+
+### Giving up on a stop
 
 - **Upstream:** waits until all USB transfers have ended, without a limit.
-- **This fork:** gives up after about five seconds.
-- **For live streaming:** a camera that dies during a broadcast doesn't block the program for
-  good. Some memory stays in use until the program ends.
+- **This fork:** waits one second at a time and gives up once five of those waits have run out. A
+  wait starts again whenever something wakes it, so this isn't a fixed deadline.
+- **For live streaming:** a camera that dies during a broadcast doesn't block the stop for good.
+  Some memory stays in use until the program ends. A callback that is stuck can still block the
+  stop, because the library waits for it without a limit.
 
 ### Number of USB transfers
 
@@ -93,33 +121,32 @@ no physical camera has been qualified with this version yet.
   stop the transfer that waits for camera messages first, and an interface left over from a
   failed setup isn't given back.
 - **This fork:** stops that transfer first, then releases every interface in a safe order.
-- **For live streaming:** the camera is more likely to be usable again without replugging it.
+- **For live streaming:** other programs can use the camera again without a replug, if the kernel
+  accepts the driver back.
 
 ### After a failed claim
 
 - **Upstream:** leaves the system driver detached.
 - **This fork:** asks the kernel to attach it again.
-- **For live streaming:** a failed attempt doesn't take the camera away from other programs.
+- **For live streaming:** after a failed attempt, the camera can go back to other programs, if the
+  kernel accepts the driver.
 
 ### After a crash
 
 - **Upstream:** leaves the system driver detached.
-- **This fork:** a helper process tries to attach it again, on Linux. See
-  [its limits](usb-recovery.md#limits).
-- **For live streaming:** a restarted program, or another one, can often find the camera again
-  without anyone touching the cable.
+- **This fork:** a helper process tries to attach it again, on Linux.
+- **For live streaming:** if the kernel accepts the driver, nobody has to replug the camera. This
+  doesn't work in every case. See [its limits](usb-recovery.md#limits).
 
 ## Unusual cameras and low memory
 
-| Situation | Upstream | This fork |
-|---|---|---|
-| Interface numbers with gaps | Uses the number as a position, so the wrong interface can be read | Looks the interface up by its number |
-| Broken still image description | Refuses the camera | Ignores it. Video doesn't need it |
-| Missing frame size or default rate in the camera's description | Keeps the empty value | Fills in a usable one |
-| Out of memory while searching for or opening a camera | Often not checked, so it can crash | Returns `UVC_ERROR_NO_MEM` |
-| Extra one or two bytes after the camera's description | Ignores them | Refuses the camera |
-
-In the last row the fork is stricter, so a camera that opens with upstream may not open here.
+| Situation | Upstream | This fork | For live streaming |
+|---|---|---|---|
+| Interface numbers with gaps | Uses the number as a position, so the wrong interface can be read | Looks the interface up by its number | Such a camera isn't refused or misread because of its numbering |
+| Broken still image description | Refuses the camera | Ignores it | A fault in a photo feature doesn't cost you the video |
+| Missing maximum frame size or default rate in the camera's description | Keeps the empty value | Works out a value from the other fields where it can | A camera that leaves out the frame size can still get a frame buffer |
+| Out of memory while searching for or opening a camera | Often not checked, so it can crash | Returns `UVC_ERROR_NO_MEM` | Your program can handle the error and keep its other streams |
+| One or two extra bytes after the camera's description | Ignores them | Refuses the camera | No benefit. A camera that opens with upstream may not open here |
 
 ## What the CeraLive plugin uses today
 
@@ -132,7 +159,8 @@ v0.0.10.
 |---|---|
 | H.265 | Used. The plugin handles H.264 and H.265 |
 | Number of USB transfers | Used if the plugin's `transfer-buffers` property is set |
-| Time limit when stopping | Used |
+| Giving up on a stop | Used |
+| Up to three tries to select the video interface | Used |
 | Release of every interface on close | Used |
 | Driver back after a crash or a failed claim | Not in the revision that the plugin builds |
 | Current rules for damaged and oversized frames | Not in that revision, which has an earlier and simpler check |

@@ -41,7 +41,8 @@ To change an option, pass it to the first command, for example
 
 | Option | Default | Effect |
 |---|---|---|
-| `CMAKE_BUILD_TARGET` | `Both` | Which library to build: `Shared`, `Static` or `Both` |
+| `CMAKE_BUILD_TARGET` | `Both` | Which library to build: `Shared`, `Static` or `Both`. For `Static`, see [below](#build-only-the-static-library) |
+| `LibUVC_STATIC` | not set | `ON` makes the example, and projects that include the source tree, use the static library |
 | `CMAKE_BUILD_TYPE` | `Release` | The usual CMake build type |
 | `DISABLE_JPEG` | `OFF` | `ON` leaves out MJPEG decoding and the need for libjpeg |
 | `LIBUVC_INSTALL` | `ON` | Generates the install rules |
@@ -49,6 +50,17 @@ To change an option, pass it to the first command, for example
 | `BUILD_TEST` | `OFF` | Builds `uvc_test`, a camera viewer. This is not the test suite |
 
 `BUILD_SHARED_LIBS` doesn't choose the kind of library here. Use `CMAKE_BUILD_TARGET`.
+
+#### Build only the static library
+
+The example program uses the shared library unless you say otherwise, so set both options:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TARGET=Static -DLibUVC_STATIC=ON
+cmake --build build --parallel
+```
+
+If you don't need the example, `-DCMAKE_BUILD_TARGET=Static -DBUILD_EXAMPLE=OFF` works too.
 
 ### How the library behaves
 
@@ -110,8 +122,14 @@ add_subdirectory(libuvc)
 target_link_libraries(app PRIVATE LibUVC::UVC)
 ```
 
-`LibUVC::UVC` is the shared library. Set `LibUVC_STATIC` to `ON` before
-`add_subdirectory()` to make it the static one.
+`LibUVC::UVC` is the shared library. To build and use only the static one:
+
+```cmake
+set(CMAKE_BUILD_TARGET Static)
+set(LibUVC_STATIC ON)
+add_subdirectory(libuvc)
+target_link_libraries(app PRIVATE LibUVC::UVC)
+```
 
 If your project also builds libusb itself and provides it as its own CMake target, set
 `LIBUVC_INSTALL` to `OFF`. The installed CMake package couldn't refer to that target, and

@@ -22,7 +22,11 @@ carries a few flags:
 - the **end-of-frame** flag, set on the last payload of a frame
 - an **error** flag, set when the camera had a problem
 
-Payloads travel in one of two ways. **Bulk** transfers are repeated by USB if they fail, and
+A **USB transfer** is something else: it's one request from the library to the USB system to fetch
+data. The library keeps many of them waiting. A bulk transfer fetches one payload. An isochronous
+transfer fetches a group of packets, and each packet holds one payload.
+
+Payloads travel in one of these two ways. **Bulk** transfers are repeated by USB if they fail, and
 the camera waits until the computer is ready. **Isochronous** transfers have reserved
 bandwidth, but lost data isn't sent again.
 
@@ -97,11 +101,16 @@ stream again.
 | `UVC_SUCCESS` | Set | A new frame |
 | `UVC_SUCCESS` | `NULL` | No new frame, for example because the stream was stopped. Poll again if it's still running |
 | `UVC_ERROR_TIMEOUT` | `NULL` | Nothing arrived in time |
-| `UVC_ERROR_IO` | `NULL` | The stream is lost |
+| `UVC_ERROR_IO` | `NULL` | The stream is lost, or was lost since your last poll |
 | `UVC_ERROR_INVALID_PARAM` | `NULL` | The stream isn't running |
 
-`UVC_ERROR_IO` comes back at once, without waiting. A loop that ignores it uses a full CPU
-core.
+A frame that you haven't read yet comes first, and the loss report after it. If the stream recovers
+before you poll, you get the new frame and then `UVC_ERROR_IO` once for the loss that is already
+over. So one `UVC_ERROR_IO` doesn't prove that the stream is still broken. If the next polls return
+frames, you can go on.
+
+While the stream is still lost, `UVC_ERROR_IO` comes back at once, without waiting. A loop that
+ignores it uses a full CPU core.
 
 ### If you use a callback
 
@@ -116,7 +125,8 @@ static void on_frame(uvc_frame_t *frame, void *user) {
     app_request_reopen(app); /* wake another thread */
     return;
   }
-  app_use_frame(app, frame);
+  /* Copies the bytes for another thread. */
+  app_queue_copy(app, frame->data, frame->data_bytes);
 }
 
 /* later, when starting the stream: */
@@ -126,18 +136,24 @@ uvc_start_streaming(camera, &mode, on_frame, app, UVC_STREAM_NOTIFY_LOSS);
 Several reports can arrive as one, and stopping the stream discards reports that haven't been
 delivered yet.
 
-Don't open, close, start or stop anything from the callback. Let another thread do it.
-Converting or copying the frame there is fine, but a slow callback makes you miss frames.
+**Don't call any libuvc function from the callback.** That includes the conversion functions and
+`uvc_duplicate_frame()`. Copy the bytes with `memcpy()`, together with the fields you need, such as
+`width`, `height`, `step`, `frame_format` and `sequence`. Then convert the picture or reopen the
+stream in another thread. Keep the callback short, because a slow one makes you miss frames.
+
+[`src/example.c`](../src/example.c) comes from upstream and converts frames inside its callback.
+Don't copy that part.
 
 ### Recover
 
-Close the stream and open it again. That sets up the camera's video from the start. After an
+If frames don't come back, close the stream and open it again. That sets up the camera's video from the start. After an
 unplug, close the camera too, then find and open it again.
 
 ## Working with a frame
 
 The library reuses the frame it hands you. It is valid until the callback returns, or until
-your next poll. To keep it longer, copy it with `uvc_duplicate_frame()`.
+your next poll. To keep it longer, copy it. When you poll, you can use `uvc_duplicate_frame()`. In a
+callback, copy the bytes yourself.
 
 A successful `uvc_stream_ctrl()`, which changes the settings of a stopped stream, discards a
 frame that you haven't read yet.
@@ -173,7 +189,7 @@ you reopen it.
 
 After an error, don't use the output. Part of it may already have been written.
 
-A complete picture that lacks only its end marker is still decoded. Three rare kinds of JPEG
-are refused without that marker, because the decoder can't tell whether data is missing:
-arithmetic-coded pictures, lossless pictures in several scans, and progressive pictures that
-stop before full precision.
+A complete picture that lacks only its end marker is usually still decoded.
+
+> **Note:** three rare kinds of JPEG need the end marker: arithmetic-coded pictures, lossless pictures
+> in several scans, and progressive pictures that stop before full precision.

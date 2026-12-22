@@ -17,8 +17,8 @@ capture plugin [gstlibuvcsrc](https://github.com/CERALIVE/gstlibuvcsrc). It is b
 - **A clear signal when video is lost.** Your program can be told that a stream keeps
   losing data, instead of waiting for frames that don't come.
 - **Exact frame rates.** You can ask for 29.97 or 59.94 frames per second.
-- **A stop that doesn't wait forever.** If an unplugged camera never answers, stopping its
-  stream gives up after about five seconds.
+- **A stop that gives up on a dead camera.** Stopping a stream gives up after five one-second
+  waits for USB run out. A callback that is stuck can still keep the stop from returning.
 - **The camera goes back to the system.** After a close, and on Linux also after a crash,
   the library tries to return the camera to its normal driver.
 
@@ -30,13 +30,13 @@ This compares the fork with upstream v0.0.10.
 |---|---|---|---|
 | Camera sends H.265 | Format not supported | Supported | You can use the camera's H.265 mode |
 | Part of a frame is lost over USB | Delivers the frame with a gap in it | Drops the frame | No half-broken pictures from losses the library sees |
-| Stream loses its last USB transfer, as after an unplug | No error is reported | Polling returns an error, a callback can opt in | Your program can reconnect sooner |
+| All USB requests of a stream have ended, as after an unplug | No error is reported | Polling returns an error, a callback can opt in | Your program gets a clear signal to reconnect |
 | Camera runs at 29.97 fps | Whole numbers only | Exact interval | You ask for the rate you mean |
-| Camera stops answering during a stop | Can wait forever | Gives up after about 5 seconds | One dead camera doesn't freeze the program |
-| Program crashes with the camera open | The system driver stays detached | A helper tries to reattach it (Linux) | Often no need to replug the camera |
+| Camera stops answering during a stop | Waits for USB without a limit | Gives up after five one-second USB waits run out | A dead camera alone doesn't block the stop for good |
+| Program crashes with the camera open | The system driver stays detached | A helper tries to reattach it (Linux) | No replug needed if the kernel accepts the driver back ([limits](docs/usb-recovery.md#limits)) |
 
-[Differences from upstream](docs/differences.md) has the full list, the limits of each
-point, and what the CeraLive plugin uses today.
+[Differences from upstream](docs/differences.md) covers more differences, their limits, and
+what the CeraLive plugin uses today.
 
 ## Status
 
@@ -66,7 +66,9 @@ your own project. [Testing](docs/testing.md) has the test commands.
 
 ## Example
 
-This program receives video from the first camera it finds for ten seconds:
+This program receives video from the first camera it finds for ten seconds. The camera must
+offer MJPEG at 1280x720 and 30 frames per second. Change the format, size or rate if yours
+doesn't.
 
 ```c
 #include <libuvc/libuvc.h>

@@ -19,10 +19,14 @@ uvc_error_t res = uvc_get_stream_ctrl_format_size(
 
 | Result | Meaning |
 |---|---|
-| `UVC_SUCCESS` | The camera agreed to the format and size. `mode` holds its answer |
+| `UVC_SUCCESS` | The library saw no disagreement. `mode` holds the camera's answer, or your request if the answer was empty |
 | `UVC_ERROR_INVALID_MODE` | No mode matches, or the camera answered with a different format or size |
 | `UVC_ERROR_INVALID_PARAM` | The camera describes its rates in a way that can't serve this one |
 | Another error, such as `UVC_ERROR_BUSY` | The camera couldn't be claimed, for example because another program holds it, or a USB request failed |
+
+Success isn't a confirmation from the camera. If the camera sends an empty answer, the library keeps
+what it proposed. It also asks for the camera's maximum values first, but that is optional, and a
+failure there is ignored.
 
 A rate of 0 takes the first rate in the camera's list. If the camera gives a range of rates
 instead of a list, 0 doesn't match it.
@@ -54,11 +58,14 @@ if (res == UVC_SUCCESS && mode.dwFrameInterval != 333667) {
 
 - The camera must offer exactly that interval at that format and size. Otherwise the call
   returns `UVC_ERROR_INVALID_MODE` and sends nothing to the camera.
-- The same error is returned if two different streams match. Ask for a more specific format
-  in that case.
+- The same error is returned if two different streams match. A more specific format helps only if the
+  two have different formats, for example `UVC_FRAME_FORMAT_YUYV` instead of
+  `UVC_FRAME_FORMAT_UNCOMPRESSED`. If both have the same format, this function can't choose between
+  them.
+- An interval of 0 or 1 is refused with `UVC_ERROR_INVALID_PARAM`.
 - **Success doesn't confirm the rate.** `mode.dwFrameInterval` holds the camera's answer,
   which can differ from your request.
-- An answer of 0 means that the camera didn't say. Put your interval back into
+- A value of 0 means that the camera didn't say. Put your interval back into
   `mode.dwFrameInterval` before you open the stream, or give up on the mode. If you leave the
   0, the camera may choose its own rate or refuse.
 
@@ -67,7 +74,8 @@ has to build with those too, test for it with a link check.
 
 ## Payload size
 
-A payload is one chunk of video data, and a frame is usually sent as many of them. The
+A payload is one chunk of video data as the camera sends it, and a frame is often split into many. It
+isn't the same as a USB transfer, which is a request by the library to fetch data. The
 camera and the library agree on the largest payload before the stream starts.
 
 - `uvc_get_stream_ctrl_format_size()` accepts a larger payload than the camera first
@@ -126,10 +134,13 @@ that camera is running.
 - `uvc_stream_stop()` stops one stream. You can start it again.
 - `uvc_close()` stops the streams and gives the camera back to the system.
 
-A stop cancels the waiting USB transfers and waits for them to end, for up to about five
-seconds. If they still haven't ended, `uvc_stream_stop()` returns `UVC_ERROR_TIMEOUT`. A stop
-also waits for a callback that is still running, without a time limit, so don't block in the
-callback.
+A stop cancels the waiting USB transfers and waits for them to end, one second at a time. Once five of
+those waits have run out, it gives up and `uvc_stream_stop()` returns `UVC_ERROR_TIMEOUT`. This isn't a
+fixed deadline of five seconds: a wait starts again whenever something wakes it, for example when
+another transfer ends.
+
+A stop also waits for a callback that is still running, **without a time limit**. A blocked callback
+keeps the stop from returning.
 
 After such a timeout, closing keeps some memory until your program ends, because USB may
 still write to it. The camera also stays with your program until then. See
