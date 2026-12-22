@@ -250,7 +250,8 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
   the last frame the new mode's width and height. `uvc_stream_ctrl()` now replaces the
   buffers and stores the control under the lock that polls hold. Every successful call,
   even with the same settings, drops a frame that no poll has returned yet, and the late
-  poll returns success with no frame.
+  poll returns success with no frame. `uvc_stream_get_current_ctrl()` now copies the
+  control under the same lock, so another thread never reads half of a change.
 
 - **Polls keep returning frames after the frame sequence wraps.** The 32-bit
   sequence number goes from 4294967295 to 0 after about 2.3 years at 60 frames

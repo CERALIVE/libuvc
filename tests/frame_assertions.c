@@ -99,8 +99,16 @@ static void pause_once(int *point) {
 static _Thread_local int wakes_late;
 /* uvc_stream_ctrl() meets such a poll. 1: when the camera has the new control,
  * let the poll go on until it is about to copy. 2: let it copy once the old
- * buffer is freed or the resize asks for cb_mutex, whichever comes first. */
-static int resizing, freed_in_copy;
+ * buffer is freed or the resize asks for cb_mutex, whichever comes first.
+ * 3, only with wakes_at_lock: the camera has the new control, but let the poll
+ * go on only when uvc_stream_ctrl() asks for cb_mutex. */
+static int resizing, wakes_at_lock, freed_in_copy;
+static void meet_poll(void) {
+  resizing = 1;
+  rendezvous(); /* The poll gets cb_mutex back. */
+  rendezvous(); /* It is about to copy. */
+  resizing = 2;
+}
 static void meet_copy(int freed) {
   resizing = 0;
   freed_in_copy = freed;
@@ -147,6 +155,8 @@ int __wrap_pthread_mutex_lock(pthread_mutex_t *m) {
     stopping->running = 0;
     stopping = NULL;
   }
+  if (resizing == 3 && m == &dev.streams->cb_mutex)
+    meet_poll();
   if (resizing == 2 && m == &dev.streams->cb_mutex)
     meet_copy(0);
   return __real_pthread_mutex_lock(m);
@@ -328,11 +338,10 @@ int __wrap_libusb_control_transfer(libusb_device_handle *h, uint8_t type,
     if (refuse(&reject_commit))
       return LIBUSB_ERROR_IO;
   }
-  if (resizing) {
-    rendezvous(); /* The poll gets cb_mutex back. */
-    rendezvous(); /* It is about to copy. */
-    resizing = 2;
-  }
+  if (resizing && wakes_at_lock)
+    resizing = 3;
+  else if (resizing)
+    meet_poll();
   return length;
 }
 
@@ -3130,9 +3139,13 @@ static void gone_asleep(int iso, int timed, int stop) {
  * the new control, it still copies the last picture under the old mode, and the
  * old buffers must outlive the copy. If it comes after, no picture is held any
  * more: neither one that was polled before, nor one that no poll has returned,
- * which would get the size of the new mode. With other_mode the new control has a
+ * which would get the size of the new mode. AT_LOCK is the last moment before
+ * the new control: the poll comes as uvc_stream_ctrl() asks for cb_mutex to store
+ * it, and must not see any of it yet. With other_mode the new control has a
  * wider frame of the same maximum size, so the buffers stay. */
-static void late_control(int in_copy, int other_mode) {
+enum late_order { AFTER_CONTROL, IN_COPY, AT_LOCK };
+static void late_control(enum late_order order, int other_mode) {
+  int in_copy = order != AFTER_CONTROL;
   uvc_frame_desc_t *narrow = dev.info->stream_ifs->format_descs->frame_descs;
   uvc_frame_desc_t wide = *narrow;
   wide.bFrameIndex = 2;
@@ -3160,6 +3173,7 @@ static void late_control(int in_copy, int other_mode) {
   CHECK(uvc_stream_stop(s) == UVC_SUCCESS && !transfers);
   stop_completes = 0;
   resizing = in_copy;
+  wakes_at_lock = order == AT_LOCK;
   CHECK(uvc_stream_ctrl(s, &next) == UVC_SUCCESS && !resizing);
   if (!in_copy)
     rendezvous(); /* The poll gets cb_mutex back. */
@@ -3179,6 +3193,35 @@ static void late_control(int in_copy, int other_mode) {
   alarm(0);
   close_stream(s);
   narrow->next = NULL;
+}
+
+struct ctrl_reader { uvc_stream_handle_t *s; uvc_stream_ctrl_t read; };
+static void *read_ctrl(void *arg) {
+  struct ctrl_reader *r = arg;
+  CHECK(uvc_stream_get_current_ctrl(r->s, &r->read) == UVC_SUCCESS);
+  return NULL;
+}
+
+/* Another thread reads the settings while uvc_stream_ctrl() replaces them, and
+ * gets the old or the new ones whole. Only cb_mutex orders the two, so without it
+ * ThreadSanitizer reports a race whichever comes first. */
+static void current_ctrl(void) {
+  uvc_stream_handle_t *s = open_stream();
+  struct ctrl_reader r = {.s = s};
+  uvc_stream_ctrl_t next = ctrl;
+  pthread_t thread;
+  next.bFrameIndex = 2;
+  next.dwMaxVideoFrameSize *= 2;
+  CHECK(!pthread_create(&thread, NULL, read_ctrl, &r));
+  CHECK(uvc_stream_ctrl(s, &next) == UVC_SUCCESS);
+  CHECK(!pthread_join(thread, NULL));
+  const uvc_stream_ctrl_t *whole = r.read.bFrameIndex == next.bFrameIndex ? &next : &ctrl;
+  CHECK(r.read.bFrameIndex == whole->bFrameIndex);
+  CHECK(r.read.dwMaxVideoFrameSize == whole->dwMaxVideoFrameSize);
+  read_ctrl(&r);
+  CHECK(r.read.bFrameIndex == next.bFrameIndex);
+  CHECK(r.read.dwMaxVideoFrameSize == next.dwMaxVideoFrameSize);
+  close_stream(s);
 }
 
 /* A stop that gets cb_mutex just before the last slot goes has stopped it. */
@@ -5054,15 +5097,18 @@ int main(int argc, char **argv) {
   } else if (lookup_rows(name) || claim_rows(name) || gone_named(name)) {
     ; /* ran */
   } else if (!strcmp(name, "resize_in_copy")) {
-    late_control(1, 0);
+    late_control(IN_COPY, 0);
   } else if (!strcmp(name, "resize_before_wake")) {
-    late_control(0, 0);
+    late_control(AFTER_CONTROL, 0);
   } else if (!strcmp(name, "resize_poll")) {
-    late_control(1, 0);
-    late_control(0, 0);
+    late_control(IN_COPY, 0);
+    late_control(AFTER_CONTROL, 0);
   } else if (!strcmp(name, "mode_poll")) {
-    late_control(0, 1);
-    late_control(1, 1);
+    late_control(AFTER_CONTROL, 1);
+    late_control(IN_COPY, 1);
+    late_control(AT_LOCK, 1);
+  } else if (!strcmp(name, "current_ctrl")) {
+    current_ctrl();
   } else if (!strcmp(name, "stream_interface")) {
     stream_interface();
   } else if (!strcmp(name, "frame_source")) {

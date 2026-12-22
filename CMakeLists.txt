@@ -348,7 +348,7 @@ if(BUILD_TESTING)
       live_model cost_bulk cost_iso stream_interface endpoint_budget
       interface_lookup claim_numbers transfers_gone_bulk transfers_gone_iso
       frame_source empty_frame refused_growth duplicate_metadata duplicate_refused
-      odd_size_start resize_poll mode_poll)
+      odd_size_start resize_poll mode_poll current_ctrl)
     add_test(NAME libuvc.frame.${case_name}
       COMMAND uvc_frame_assertions --case ${case_name})
     set_tests_properties(libuvc.frame.${case_name} PROPERTIES TIMEOUT 5)

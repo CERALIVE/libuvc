@@ -504,15 +504,17 @@ uvc_error_t uvc_stream_ctrl(uvc_stream_handle_t *strmh, uvc_stream_ctrl_t *ctrl)
 /** @brief Gets current stream control block
  * @ingroup streaming
  *
- * This may be executed whether or not the stream is running.
+ * This may be executed whether or not the stream is running, on any thread and
+ * in a frame callback.
  *
  * @param[in] strmh Stream handle
  * @param[out] ctrl Current control block
  */
 uvc_error_t uvc_stream_get_current_ctrl(uvc_stream_handle_t *strmh, uvc_stream_ctrl_t *ctrl) {
-
-    *ctrl = strmh->cur_ctrl;
-    return UVC_SUCCESS;
+  pthread_mutex_lock(&strmh->cb_mutex);
+  *ctrl = strmh->cur_ctrl;
+  pthread_mutex_unlock(&strmh->cb_mutex);
+  return UVC_SUCCESS;
 }
 
 /** @internal

@@ -101,10 +101,10 @@ Linux CTest suite. Configure, build, inspect, and run its static build with:
       -DBUILD_TESTING=ON
     cmake --build build/regression --parallel
     ctest --test-dir build/regression --show-only=json-v1 \
-      | jq -e '.tests | length == 139'
+      | jq -e '.tests | length == 140'
     ctest --test-dir build/regression --output-on-failure --no-tests=error
 
-The 139 cases are grouped as descriptor (28: `h264`, `h265`,
+The 140 cases are grouped as descriptor (28: `h264`, `h265`,
 `truncated_format`, `truncated_frame`, `degenerate_h26x`,
 `scanner_vc_header_short`, `scanner_vc_oversized`, `scanner_vc_zero`,
 `scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`,
@@ -120,7 +120,7 @@ negotiation (24: `h264`, `h265`, `near_match`, `probe_set_error`,
 `probe_get_error`, `interface_fallback`, `exact_interval`, `exact_refusal`,
 `exact_competing`, `exact_readback`, `exact_set_error`, `exact_get_error`,
 `integer_rates`, `integer_refusal`, `null_format_id`, `format_ids`),
-transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (58:
+transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (59:
 `raw`, `compressed`, `metadata`, `image`,
 `wait_image`, `meta_failure`, `callback`, `open_buffers`, `sync`, `transfer`,
 `buffer`, `thread`, `submission`, `bounds`, `boundaries`, `wire_bounds`,
@@ -134,7 +134,7 @@ transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (58:
 `endpoint_budget`, `interface_lookup`, `claim_numbers`,
 `transfers_gone_bulk`, `transfers_gone_iso`, `frame_source`, `empty_frame`,
 `refused_growth`, `duplicate_metadata`, `duplicate_refused`, `odd_size_start`,
-`resize_poll`, `mode_poll`),
+`resize_poll`, `mode_poll`, `current_ctrl`),
 control (2: `power_mode`, `short_transfer`), status (2: `short_error_packet`,
 `reserved_attribute`), teardown (11:
 `status_xfer_stops_before_control_release`,
@@ -154,7 +154,7 @@ reattach (9: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 (1: `reopen_services_events`).
 
 The twelve guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
-`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 127 guard-independent cases, and CI
+`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 128 guard-independent cases, and CI
 runs that configuration too so a rollback stays a real rollback. Four of the
 reattach cases really do `SIGKILL` a forked victim process — that is the point,
 since the defect is defined by cleanup code never running. One of those four
@@ -415,14 +415,15 @@ the teardown races live in `src/device.c` and run on the libusb event thread:
       -DLIBUVC_SANITIZE=thread
     cmake --build build/tsan --parallel
     ctest --test-dir build/tsan --output-on-failure \
-      -R 'libuvc\.(teardown|race|reattach|event_thread)\.'
+      -R 'libuvc\.(teardown|race|reattach|event_thread)\.|^libuvc\.frame\.(resize_poll|mode_poll|current_ctrl)$'
 
 `libuvc.race.close_races_status_callback` is the case this exists for: it drives
 `uvc_close()` against a real libusb event thread, and only an instrumented run
-can see a missing happens-before edge between them. Keep the `-R` filter — the
-transfer and frame suites `--wrap` `free()`, which a ThreadSanitizer
-build replaces, so including them reports a mismatched allocator rather than
-anything about this code. A dedicated CI job runs exactly this.
+can see a missing happens-before edge between them. `resize_poll`, `mode_poll` and
+`current_ctrl` change the stream settings while another thread reads them. Keep the
+`-R` filter: most other frame and transfer cases use one thread, and some share the
+test's own unlocked globals with a callback thread, so a report can be about the
+test rather than this code. A dedicated CI job runs exactly this.
 
 `-DLIBUVC_SANITIZE=address` needs no filter: the wrapped allocators work in a gcc
 build. Don't use clang here. It links its sanitizer runtime into the test
