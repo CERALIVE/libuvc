@@ -13,8 +13,8 @@ is merged into this fork, and why. The next sync starts from it.
 
 | Verdict | Meaning | Commits |
 |---|---|---|
-| taken | Comes in as it is | 45 |
-| taken and adapted | Comes in with changes, or only in part. Some changes arrive in the later steps named in their rows. | 32 |
+| taken | Comes in as it is | 43 |
+| taken and adapted | Comes in with changes, or only in part. Some changes arrive in the later steps named in their rows. | 34 |
 | ours kept | Our code stays, for the reason given | 7 |
 | dropped | Does not come in | 15 |
 | already ours | We had the same fix before | 8 |
@@ -62,7 +62,7 @@ is merged into this fork, and why. The next sync starts from it.
 | 890319c6 | test: Fixups after review | Nicolas Boichat (@drinkcat) | #307 | taken | Test program only. | 5 merge |
 | b09bc9a6 | task #235: Introduce mpeg to bgr image conversion | Damijan Skvarc (@damijans) | #318 (from #236) | taken | Our `src/frame-mjpeg.c` is unchanged from the base. Needs `061348cf`. | 5 merge, 12 MJPEG |
 | 061348cf | frame-mjpeg: Chain the BGR colour space onto the existing else-if | Nicolas Boichat (@drinkcat) | #318 | taken | Without it, `b09bc9a6` makes `uvc_mjpeg2rgb()` fail for every frame. | 5 merge, 12 MJPEG |
-| 53d753ad | frame-mjpeg: Compute frame sizes in size_t | Nicolas Boichat (@drinkcat) | #318 | taken | Ours multiplies in 32 bits (`src/frame-mjpeg.c:184`, `src/frame-mjpeg.c:209`). | 5 merge, 12 MJPEG |
+| 53d753ad | frame-mjpeg: Compute frame sizes in size_t | Nicolas Boichat (@drinkcat) | #318 | taken and adapted | Ours multiplied in 32 bits (`src/frame-mjpeg.c:184`, `src/frame-mjpeg.c:209`). The product can still wrap, most easily where `size_t` has 32 bits, so ours checks it first. | 5 merge, 12 MJPEG |
 | 98b8ef86 | ctrl-gen: fix script to run on Python 3 and PyYAML 6 | Nicolas Boichat (@drinkcat) | #305 | taken | Our copy still needs Python 2 (`src/ctrl-gen.py:276-277`). | 5 merge |
 | 3a61c0d7 | ci: Check the generated control accessors are up to date | Nicolas Boichat (@drinkcat) | #305 | taken and adapted | The check is added to our own workflow. | 13 warnings |
 | 04ce1984 | ci: Guard the libuvc.h marker extraction | Nicolas Boichat (@drinkcat) | #305 | taken and adapted | The marker check goes with `3a61c0d7`. Our header has one marker pair (`include/libuvc/libuvc.h:675`, `include/libuvc/libuvc.h:795`). | 13 warnings |
@@ -99,7 +99,7 @@ is merged into this fork, and why. The next sync starts from it.
 | 97bbfb4e | ci: Make UndefinedBehaviorSanitizer actually fail the build | Nicolas Boichat (@drinkcat) | #317 | taken and adapted | Undefined behavior already fails our tests (`78b016e`, `CMakeLists.txt:46`). Step 3 enabled leak detection in our own job (`3a5ecc2`, `.github/workflows/build.yml:418`). | 3 CI gate |
 | 15be22ca | test: check converter output against reference images | Nicolas Boichat (@drinkcat) | #323 | taken | Test only. | 5 merge |
 | 554cdf96 | test: add MJPEG decoder tests | Nicolas Boichat (@drinkcat) | #323 | taken | Test only. Step 12 also covers these cases in our C suite. | 5 merge, 12 MJPEG |
-| 4e48e690 | frame-mjpeg: Reject a JPEG that does not match the frame geometry | Nicolas Boichat (@drinkcat) | #323 | taken | Ours decodes as many rows as the JPEG has, whatever the frame size (`src/frame-mjpeg.c:157-163`). | 5 merge, 12 MJPEG |
+| 4e48e690 | frame-mjpeg: Reject a JPEG that does not match the frame geometry | Nicolas Boichat (@drinkcat) | #323 | taken and adapted | Ours decoded as many rows as the JPEG has, whatever the frame size (`src/frame-mjpeg.c:157-163`). The check now comes before `jpeg_start_decompress()`, which reads all of a progressive picture into memory. | 5 merge, 12 MJPEG |
 | 06cc37a2 | cmake: Only link liblog for UVC debugging on Android | Nicolas Boichat (@drinkcat) | #329 | taken and adapted | Ours looks for Android's log library everywhere (`CMakeLists.txt:159-173`). The debug build goes into our own workflow. | 5 merge, 13 warnings |
 | 17a8cc96 | Rename DW_TO_INT to DW_TO_UINT32 and fix signed shift UB | Nicolas Boichat (@drinkcat) | #331 | taken and adapted | The shift is already fixed (`fd6faba`, `include/libuvc/libuvc_internal.h:20`). The new name is taken, our own call sites are renamed, also in `tests/` (`tests/negotiation_assertions.c:446`), and the old name is removed. It also makes `SW_TO_SHORT` cast to an unsigned 16-bit value: take that too. Our callers pass unsigned bytes, so no value changes. | 5 merge |
 | 56f42075 | ci: Install GoogleTest in the fuzz job | Nicolas Boichat (@drinkcat) | #331 | dropped | Upstream's fuzz workflow is not taken. Ours installs GoogleTest itself. | 5 merge |
@@ -271,6 +271,9 @@ Git does not offer a dropped change again. Check every row here at the next sync
 | Streaming interface lookup | By number (`src/device.c:1522-1530`). | The number is used as a position. | `665ac2ad`, `71ec3388` |
 | Frame size repair | Only MJPEG changes. For a missing size use width × height × 2 for MJPEG. All other formats still use their reported depth, including frame-based formats, with the same width × height × 2 fallback for zero depth (`src/device.c:1706-1739`). | None. | `8c2a7624` |
 | MJPEG in both printed listings | Flags. | Bits per pixel. | `8c2a7624` |
+| MJPEG picture of the wrong size | Refused before libjpeg starts on it. | Refused after that, when a progressive picture is already in memory for the size it claims. | `4e48e690` |
+| MJPEG output size that does not fit in `size_t` | `UVC_ERROR_NO_MEM`. The decoder also compares the buffer with the rows. | The product wraps, and a buffer that is too small can pass. | `53d753ad` |
+| The libjpeg decompressor | Belongs to `uvc_mjpeg_convert()`, which destroys it in one place. `uvc_mjpeg_decode()` calls `setjmp()`. | A local variable of the function that calls `setjmp()`, so it has no defined value after an error. | none |
 | Rate 0, or a step of 0, on an interval range | Skip rate 0. With step 0 only the minimum interval matches. If a range was passed over and no other frame matches, return `UVC_ERROR_INVALID_PARAM` (`src/stream.c:547-559`, `src/stream.c:585-589`, `src/stream.c:603`). | Rate 0 takes the shortest interval. A step of 0 allows the whole range. | `8e89bb09` |
 | Clock after a probe | Always from the VideoControl header (`src/stream.c:277-279`). | From the camera's probe answer. | `cf5b46df` |
 | Larger committed payload | Automatic selection accepts it for the same format and frame. Direct probes and exact intervals reject increases above a nonzero proposal. Start still checks isochronous capacity before allocating transfers. | Always accepted. | `2dc815ec` |

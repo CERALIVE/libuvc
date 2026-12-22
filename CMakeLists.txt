@@ -242,6 +242,12 @@ if(BUILD_TESTING)
     uvc_status_assertions
     uvc_reattach_guard_assertions)
 
+  # The MJPEG decoder can be left out, so its cases only exist when it is there.
+  if(LIBUVC_HAS_JPEG)
+    add_executable(uvc_mjpeg_assertions tests/mjpeg_assertions.c)
+    list(APPEND UVC_TEST_TARGETS uvc_mjpeg_assertions)
+  endif()
+
   foreach(test_target ${UVC_TEST_TARGETS})
     # The cases count packets too, so they need the library's limit.
     if(NOT "${LIBUVC_PACKETS_PER_TRANSFER_MAX}" STREQUAL "")
@@ -455,6 +461,21 @@ if(BUILD_TESTING)
       libuvc.reattach.busy_interface_is_retried
       libuvc.reattach.rebinds_despite_a_foreign_atfork_handler
       PROPERTIES TIMEOUT 30)
+  endif()
+
+  if(LIBUVC_HAS_JPEG)
+    foreach(seam jpeg_std_error jpeg_CreateDecompress jpeg_destroy_decompress
+        jpeg_read_header jpeg_calc_output_dimensions jpeg_start_decompress
+        jpeg_read_scanlines jpeg_finish_decompress realloc uvc_ensure_frame_size)
+      set_property(TARGET uvc_mjpeg_assertions APPEND_STRING
+        PROPERTY LINK_FLAGS " -Wl,--wrap=${seam}")
+    endforeach()
+    foreach(case_name pixels geometry broken_input output_size decoder_errors no_memory)
+      add_test(NAME libuvc.mjpeg.${case_name}
+        COMMAND uvc_mjpeg_assertions --case ${case_name})
+      # A bound for a hang: each case takes milliseconds.
+      set_tests_properties(libuvc.mjpeg.${case_name} PROPERTIES TIMEOUT 30)
+    endforeach()
   endif()
 
   foreach(case_name power_mode short_transfer)

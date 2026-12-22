@@ -246,6 +246,12 @@ jobs:
               "libuvc.frame.init_no_mem",
               "libuvc.frame.null_endpoint_bulk",
               "libuvc.frame.null_endpoint_iso",
+              "libuvc.mjpeg.pixels",
+              "libuvc.mjpeg.geometry",
+              "libuvc.mjpeg.broken_input",
+              "libuvc.mjpeg.output_size",
+              "libuvc.mjpeg.decoder_errors",
+              "libuvc.mjpeg.no_memory",
               "libuvc.teardown.status_xfer_stops_before_control_release",
               "libuvc.teardown.every_claimed_interface_released_control_last",
               "libuvc.teardown.no_status_endpoint_unchanged",
@@ -286,7 +292,7 @@ jobs:
           ctest --test-dir "$result_dir/build" --show-only=json-v1 \
             > "$result_dir/inventory.json"
           jq -e --argjson expected "$REGRESSION_TESTS" '
-            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 178)
+            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 184)
           ' "$result_dir/inventory.json" \
             2>&1 | tee "$result_dir/inventory-check.log"
 
@@ -338,7 +344,7 @@ jobs:
           inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
           ctest --test-dir build-noguard --show-only=json-v1 \
             | jq -e --slurpfile full "$inventory" '
-                     (.tests | length == 163)
+                     (.tests | length == 169)
                      and (([.tests[].name] | sort) ==
                           ([$full[0].tests[].name | select(
                             (startswith("libuvc.reattach.") or
@@ -346,6 +352,33 @@ jobs:
                      and ([.tests[].name] | map(startswith("libuvc.reattach.")) | any | not)'
           ctest --test-dir build-noguard --output-on-failure --no-tests=error
           echo "PASS: guard OFF variant builds and keeps the pre-guard suite green"
+
+      - name: Configure + build + test (JPEG OFF)
+        run: |
+          set -o pipefail
+          cmake -S . -B build-nojpeg \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_BUILD_TARGET=Static \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_EXAMPLE=OFF \
+            -DBUILD_TEST=OFF \
+            -DBUILD_TESTING=ON \
+            -DDISABLE_JPEG=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          # The line that CMake writes when LIBUVC_HAS_JPEG is not defined.
+          grep -Fx '/* #undef LIBUVC_HAS_JPEG */' build-nojpeg/include/libuvc/libuvc_config.h
+          cmake --build build-nojpeg --parallel
+          # Remove only the six decoder cases from the verified inventory.
+          inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
+          ctest --test-dir build-nojpeg --show-only=json-v1 \
+            | jq -e --slurpfile full "$inventory" '
+                     (.tests | length == 178)
+                     and (([.tests[].name] | sort) ==
+                          ([$full[0].tests[].name
+                            | select(startswith("libuvc.mjpeg.") | not)] | sort))'
+          ctest --test-dir build-nojpeg --output-on-failure --no-tests=error
+          echo "PASS: JPEG OFF variant builds and keeps the rest of the suite green"
 
       - name: Verify artifacts
         run: |
@@ -484,7 +517,7 @@ jobs:
           ctest --test-dir build/asan --show-only=json-v1 \
             | jq -er --argjson regression "$REGRESSION_TESTS" '
                 ($regression + ["libuvc.sanitizer.leak_is_reported"] | sort) as $expected
-                | if (.tests | length == 179) and ([.tests[].name] | sort) == $expected
+                | if (.tests | length == 185) and ([.tests[].name] | sort) == $expected
                   then $expected[]
                   else error("Unexpected ASan test inventory") end
               ' > build/asan/expected.txt

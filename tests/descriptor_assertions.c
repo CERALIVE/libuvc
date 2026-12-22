@@ -1010,6 +1010,9 @@ static int check_format_fields(void) {
     char id[5];
   } rows[] = {
     {UVC_VS_FORMAT_MJPEG, UVC_VS_FRAME_MJPEG, 11, 5, 1, 640 * 480 * 2},
+    {UVC_VS_FORMAT_MJPEG, UVC_VS_FRAME_MJPEG, 11, 5, 0, 640 * 480 * 2},
+    {UVC_VS_FORMAT_MJPEG, UVC_VS_FRAME_MJPEG, 11, 5, 12, 640 * 480 * 2},
+    {UVC_VS_FORMAT_MJPEG, UVC_VS_FRAME_MJPEG, 11, 5, 0xff, 640 * 480 * 2},
     {UVC_VS_FORMAT_UNCOMPRESSED, UVC_VS_FRAME_UNCOMPRESSED, 27, 21, 12, 640 * 480 * 3 / 2},
     {UVC_VS_FORMAT_UNCOMPRESSED, UVC_VS_FRAME_UNCOMPRESSED, 27, 21, 0, 640 * 480 * 2},
     /* These declare no buffer size at all. A limit below the depth cut large pictures. */
