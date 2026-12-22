@@ -30,7 +30,7 @@ Forked from libuvc v0.0.7; upstream release tags are merged, last v0.0.10.
 - `test/` — upstream's GoogleTest suite and fuzz targets (`LIBUVC_BUILD_GTEST`).
 - `docs/` — engineering evidence; `docs/upstream/` has one ledger per merged upstream tag.
 - `cameras/` — camera data.
-- `.github/workflows/` — build, warnings, generated controls, regression, ThreadSanitizer, AddressSanitizer (with leaks), UndefinedBehaviorSanitizer and clang (upstream's suite) gates.
+- `.github/workflows/` — build, warnings, generated controls, regression, ThreadSanitizer, AddressSanitizer (with leaks), UndefinedBehaviorSanitizer and clang (upstream's suite, saved fuzz inputs) gates; nightly fuzzing.
 
 ## COMMANDS
 
@@ -79,6 +79,7 @@ Upstream's suite: [README](README.md#upstreams-test-suite); it needs clang and G
 | Changes from the fork base | [CHANGELOG.ceralive.md](CHANGELOG.ceralive.md) |
 | Shared-library version and build options | `CMakeLists.txt` |
 | Exact test inventory and sanitizer gate | `.github/workflows/build.yml` |
+| Fuzz targets, input format and saved inputs | [test/fuzz/README.md](test/fuzz/README.md) |
 
 ## HARD RULES
 

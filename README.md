@@ -206,7 +206,7 @@ installed static library, the other embeds libuvc with `DISABLE_JPEG`. See
 
 `LIBUVC_BUILD_GTEST` builds upstream's GoogleTest suite in `test/`. It is separate from
 `BUILD_TESTING`, so its cases never count towards the suite above. CI builds it with clang
-and two sanitizers:
+and two sanitizers, together with the fuzz targets, whose saved inputs run as two more cases:
 
     cmake -S . -B build/clang \
       -DCMAKE_BUILD_TYPE=Debug \
@@ -216,11 +216,13 @@ and two sanitizers:
       -DBUILD_EXAMPLE=OFF \
       -DBUILD_TESTING=OFF \
       -DLIBUVC_BUILD_GTEST=ON \
+      -DBUILD_FUZZERS=ON \
       -DLIBUVC_SANITIZE=address,undefined
     cmake --build build/clang --parallel
     ctest --test-dir build/clang --output-on-failure --no-tests=error
 
-`BUILD_FUZZERS` adds the fuzz targets to that build, see [`test/fuzz/README.md`](test/fuzz/README.md).
+`BUILD_FUZZERS` needs clang. A nightly CI job does the fuzzing itself, see
+[`test/fuzz/README.md`](test/fuzz/README.md).
 
 ### Exact frame intervals
 

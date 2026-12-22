@@ -629,7 +629,7 @@ jobs:
           cmake --build build/warnings --parallel 4
       - name: Check warning capture in optimized builds
         run: |
-          ctest --test-dir build/warnings -R '^libuvc\.frame\.(header_warning|stream_lost)$' --output-on-failure --no-tests=error
+          ctest --test-dir build/warnings -R '^libuvc\.frame\.(header_warning|oversize_loss|oversize_loss_short|stream_lost)$' --output-on-failure --no-tests=error
       - name: Build with debug messages and check warning output
         if: matrix.cc == 'gcc' && matrix.disable_jpeg == 'OFF'
         run: |
@@ -639,8 +639,9 @@ jobs:
           cmake --build build/debug --parallel 4
           ctest --test-dir build/debug -R '^libuvc\.frame\.header_warning$' --output-on-failure --no-tests=error
 
-  # Upstream's GoogleTest suite, built with clang. Our C suite stays out of this
-  # build: see the address-sanitizer job for why clang cannot run it.
+  # Upstream's GoogleTest suite and fuzz targets, built with clang. Our C suite
+  # stays out of this build: see the address-sanitizer job for why clang cannot
+  # run it. The targets only replay test/corpus/ here; fuzz.yml does the fuzzing.
   clang:
     name: Clang (upstream tests + ASan + UBSan)
     runs-on: ubuntu-24.04
@@ -675,6 +676,7 @@ jobs:
             -DBUILD_EXAMPLE=OFF \
             -DBUILD_TESTING=OFF \
             -DLIBUVC_BUILD_GTEST=ON \
+            -DBUILD_FUZZERS=ON \
             -DWARNINGS_AS_ERRORS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
@@ -683,7 +685,7 @@ jobs:
       - name: Build
         run: cmake --build build/clang --parallel
 
-      - name: Run upstream's suite
+      - name: Run upstream's suite and replay the fuzz corpora
         run: ctest --test-dir build/clang --output-on-failure --no-tests=error
 
   # The one check to require: red unless every job above succeeded.

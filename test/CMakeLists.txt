@@ -69,10 +69,19 @@ if(BUILD_FUZZERS)
       "Configure with -DCMAKE_C_COMPILER=clang.")
   endif()
 
-  # Only the descriptor parsers are fuzzed. The pixel converters take the same
-  # untrusted bytes, but they are branch-free arithmetic over the payload: the
-  # only thing that varies their control flow is the geometry-vs-length
-  # relationship, which test_frame.cc already enumerates exhaustively.
+  # CeraLive: libFuzzer keeps the inputs that reach new code, and it only sees
+  # code built for that. Without this the parsers themselves are invisible to
+  # it. OSS-Fuzz passes the equivalent in CFLAGS.
+  if(NOT DEFINED ENV{LIB_FUZZING_ENGINE})
+    target_compile_options(uvc_static PRIVATE -fsanitize=fuzzer-no-link)
+    target_link_options(uvc_static INTERFACE -fsanitize=fuzzer-no-link)
+  endif()
+
+  # Only the descriptor and payload parsers are fuzzed. The pixel converters
+  # take the same untrusted bytes, but they are branch-free arithmetic over the
+  # payload: the only thing that varies their control flow is the
+  # geometry-vs-length relationship, which test_frame.cc already enumerates
+  # exhaustively.
   foreach(fuzzer IN ITEMS fuzz_descriptor fuzz_payload)
     add_executable(${fuzzer} fuzz/${fuzzer}.c)
     target_link_libraries(${fuzzer} PRIVATE uvc_static LibUSB::LibUSB)
@@ -88,11 +97,12 @@ if(BUILD_FUZZERS)
 
   # Replay the checked-in corpus as an ordinary test, so the regression inputs
   # are exercised on every run without anyone having to fuzz.
+  # CeraLive: no EXISTS check, a missing corpus has to fail instead of removing
+  # the test. The time limit is for a parser that never returns.
   foreach(fuzzer IN ITEMS fuzz_descriptor fuzz_payload)
-    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/corpus/${fuzzer})
-      add_test(NAME ${fuzzer}_corpus
-        COMMAND ${fuzzer} -runs=0 ${CMAKE_CURRENT_SOURCE_DIR}/corpus/${fuzzer}
-      )
-    endif()
+    add_test(NAME ${fuzzer}_corpus
+      COMMAND ${fuzzer} -runs=0 ${CMAKE_CURRENT_SOURCE_DIR}/corpus/${fuzzer}
+    )
+    set_tests_properties(${fuzzer}_corpus PROPERTIES TIMEOUT 60)
   endforeach()
 endif()

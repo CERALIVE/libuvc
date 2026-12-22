@@ -6,3 +6,6 @@
 # fixture cannot be added without it.
 test/data/**	binary
 test/data/generate.py	-binary text=auto
+
+# Fuzz inputs are exact bytes, whatever they look like.
+test/corpus/**	binary
