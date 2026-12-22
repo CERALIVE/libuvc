@@ -52,7 +52,7 @@ for USB Video Class (UVC) devices, such as consumer webcams.
 
 \section misc Misc.
 \p The source code can be found at https://github.com/libuvc/libuvc/. To build
-the library, install <a href="https://libusb.info/">libusb</a> 1.0+ and run:
+the library, install <a href="https://libusb.info/">libusb</a> 1.0.21 or newer and run:
 
 \code
 $ git clone https://github.com/libuvc/libuvc.git
@@ -86,8 +86,12 @@ YUV stream from a UVC device such as a standard webcam.
 void *_uvc_handle_events(void *arg) {
   uvc_context_t *ctx = (uvc_context_t *) arg;
 
-  while (!ctx->kill_handler_thread)
-    libusb_handle_events_completed(ctx->usb_ctx, &ctx->kill_handler_thread);
+  while (!__atomic_load_n(&ctx->kill_handler_thread, __ATOMIC_ACQUIRE)) {
+    /* uvc_stop_handler_thread() interrupts this wait. Another thread handling
+     * events on this context can take that interrupt, so never wait for longer. */
+    struct timeval limit = {1, 0};
+    libusb_handle_events_timeout_completed(ctx->usb_ctx, &limit, NULL);
+  }
   return NULL;
 }
 
@@ -104,6 +108,9 @@ void *_uvc_handle_events(void *arg) {
 uvc_error_t uvc_init(uvc_context_t **pctx, struct libusb_context *usb_ctx) {
   uvc_error_t ret = UVC_SUCCESS;
   uvc_context_t *ctx = calloc(1, sizeof(*ctx));
+
+  if (ctx == NULL)
+    return UVC_ERROR_NO_MEM;
 
   if (usb_ctx == NULL) {
     ret = libusb_init(&ctx->usb_ctx);
@@ -179,15 +186,36 @@ void uvc_exit(uvc_context_t *ctx) {
  * @brief Spawns a handler thread for the context
  * @ingroup init
  *
- * This should be called at the end of a successful uvc_open if no devices
- * are already open (and being handled).
+ * uvc_open calls this if no devices are already open (and being handled),
+ * before it submits a transfer: until then a failure has nothing to wait for.
+ *
+ * @return UVC_ERROR_NO_MEM if the system can't start another thread
  */
-void uvc_start_handler_thread(uvc_context_t *ctx) {
+uvc_error_t uvc_start_handler_thread(uvc_context_t *ctx) {
   if (ctx->own_usb_ctx) {
-    /* Still set if the last device on this context was closed: uvc_close() uses
-     * it to stop the previous thread, and a new one would return at once. */
+    /* Still set if a thread on this context was stopped before: a new one would
+     * return at once. */
     ctx->kill_handler_thread = 0;
-    pthread_create(&ctx->handler_thread, NULL, _uvc_handle_events, (void*) ctx);
+    if (pthread_create(&ctx->handler_thread, NULL, _uvc_handle_events, (void*) ctx))
+      return UVC_ERROR_NO_MEM;
   }
+  return UVC_SUCCESS;
+}
+
+/**
+ * @internal
+ * @brief Stops the context's handler thread and waits until it has ended
+ * @ingroup init
+ *
+ * libusb keeps an interrupt until a thread handles events, so it also reaches
+ * one that has read the flag but is not waiting yet. libusb_close() would only
+ * wake a thread that already waits.
+ *
+ * @pre The thread was started, and no transfer is in flight
+ */
+void uvc_stop_handler_thread(uvc_context_t *ctx) {
+  __atomic_store_n(&ctx->kill_handler_thread, 1, __ATOMIC_RELEASE);
+  libusb_interrupt_event_handler(ctx->usb_ctx);
+  pthread_join(ctx->handler_thread, NULL);
 }
 

@@ -1363,6 +1363,19 @@ static void receive_iso(uvc_stream_handle_t *strmh, struct libusb_transfer *tran
     receive_unit(strmh, NULL, 0, UNIT_FAILED);
 }
 
+/* Why a stream did not start: libusb's reason for refusing its first request.
+ * UVC_ERROR_IO alone would hide an unplugged camera or a full usbfs. */
+static uvc_error_t start_error(int refusal) {
+  switch (refusal) {
+  case LIBUSB_ERROR_IO:        return UVC_ERROR_IO;
+  case LIBUSB_ERROR_ACCESS:    return UVC_ERROR_ACCESS;
+  case LIBUSB_ERROR_NO_DEVICE: return UVC_ERROR_NO_DEVICE;
+  case LIBUSB_ERROR_BUSY:      return UVC_ERROR_BUSY;
+  case LIBUSB_ERROR_NO_MEM:    return UVC_ERROR_NO_MEM;
+  default:                     return UVC_ERROR_OTHER;
+  }
+}
+
 /* Isochronous results are cleared before every submission: a packet the
  * backend never reports must read as failed, not as an earlier payload. */
 static int submit_stream_transfer(struct libusb_transfer *transfer) {
@@ -1680,6 +1693,10 @@ static int halves_chroma(enum uvc_frame_format format) {
  * @param flags Zero or UVC_STREAM_NOTIFY_LOSS. The low bit is reserved.
  * @return UVC_ERROR_INVALID_MODE if, among others, NV12, NV21, I420 or P010 has an
  *         odd width or height, which leaves no layout for its chroma.
+ *         If the first USB request is refused: UVC_ERROR_NO_DEVICE,
+ *         UVC_ERROR_NO_MEM, UVC_ERROR_BUSY, UVC_ERROR_ACCESS or UVC_ERROR_IO for
+ *         that cause, UVC_ERROR_OTHER for any other. Nothing is left running, so
+ *         the stream can be started again.
  */
 uvc_error_t uvc_stream_start(
     uvc_stream_handle_t *strmh,
@@ -1805,7 +1822,12 @@ uvc_error_t uvc_stream_start(
           continue;
 
         struct libusb_ss_endpoint_companion_descriptor *ep_comp = 0;
-        libusb_get_ss_endpoint_companion_descriptor(NULL, endpoint, &ep_comp);
+        if (libusb_get_ss_endpoint_companion_descriptor(NULL, endpoint, &ep_comp) ==
+            LIBUSB_ERROR_NO_MEM) {
+          /* Not a missing one: the endpoint alone gives too small a packet. */
+          ret = UVC_ERROR_NO_MEM;
+          goto fail;
+        }
         if (ep_comp)
         {
           endpoint_bytes_per_packet = ep_comp->wBytesPerInterval;
@@ -1931,7 +1953,7 @@ uvc_error_t uvc_stream_start(
     pthread_mutex_unlock(&strmh->cb_mutex);
     if (cb)
       pthread_join(strmh->cb_thread, NULL);
-    ret = UVC_ERROR_IO;
+    ret = start_error(ret);
     goto fail;
   }
   ret = UVC_SUCCESS;

@@ -468,7 +468,7 @@ struct uvc_context {
   /** List of open devices in this context */
   uvc_device_handle_t *open_devices;
   pthread_t handler_thread;
-  int kill_handler_thread;
+  int kill_handler_thread; /* Tells the running thread to end; accessed atomically. */
   /** Set once uvc_close() had to QUARANTINE a device handle on this context
    * because uvc_stream_stop()'s bounded wait timed out with libusb transfers
    * still outstanding (a dead/unplugged device whose cancelled transfers never
@@ -493,7 +493,8 @@ uvc_error_t uvc_query_stream_ctrl(
     uint8_t probe,
     enum uvc_req_code req);
 
-void uvc_start_handler_thread(uvc_context_t *ctx);
+uvc_error_t uvc_start_handler_thread(uvc_context_t *ctx);
+void uvc_stop_handler_thread(uvc_context_t *ctx);
 uvc_error_t uvc_claim_if(uvc_device_handle_t *devh, int idx);
 uvc_error_t uvc_release_if(uvc_device_handle_t *devh, int idx);
 

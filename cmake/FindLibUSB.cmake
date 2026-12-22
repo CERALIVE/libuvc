@@ -2,7 +2,7 @@
 FindLibUSB
 -----------
 
-Searching libusb-1.0 library and creating imported 
+Searching libusb-1.0 library, version 1.0.21 or newer, and creating imported
 target LibUSB::LibUSB
 
 #]==============================================]
@@ -15,8 +15,9 @@ endif()
 
 if (NOT TARGET LibUSB::LibUSB)
   find_package(PkgConfig)
+  # 1.0.21 added libusb_interrupt_event_handler(). Keep in step with libuvc.pc.in.
   pkg_check_modules(LibUSB REQUIRED
-    libusb-1.0
+    libusb-1.0>=1.0.21
   )
 
   if(LibUSB_FOUND)

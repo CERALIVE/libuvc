@@ -62,7 +62,7 @@ or just access UVC devices in a generic fashion.
 
 ## Getting and Building libuvc
 
-Prerequisites: You will need `libusb` and [CMake](http://www.cmake.org/) 3.21 or newer installed.
+Prerequisites: You will need `libusb` 1.0.21 or newer and [CMake](http://www.cmake.org/) 3.21 or newer installed.
 
 To build, you can just run these shell commands:
 
@@ -101,10 +101,10 @@ Linux CTest suite. Configure, build, inspect, and run its static build with:
       -DBUILD_TESTING=ON
     cmake --build build/regression --parallel
     ctest --test-dir build/regression --show-only=json-v1 \
-      | jq -e '.tests | length == 148'
+      | jq -e '.tests | length == 163'
     ctest --test-dir build/regression --output-on-failure --no-tests=error
 
-The 148 cases are grouped as descriptor (28: `h264`, `h265`,
+The 163 cases are grouped as descriptor (28: `h264`, `h265`,
 `truncated_format`, `truncated_frame`, `degenerate_h26x`,
 `scanner_vc_header_short`, `scanner_vc_oversized`, `scanner_vc_zero`,
 `scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`,
@@ -120,7 +120,7 @@ negotiation (24: `h264`, `h265`, `near_match`, `probe_set_error`,
 `probe_get_error`, `interface_fallback`, `exact_interval`, `exact_refusal`,
 `exact_competing`, `exact_readback`, `exact_set_error`, `exact_get_error`,
 `integer_rates`, `integer_refusal`, `null_format_id`, `format_ids`),
-transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (67:
+transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (80:
 `raw`, `compressed`, `metadata`, `image`,
 `wait_image`, `meta_failure`, `callback`, `open_buffers`, `sync`, `transfer`,
 `buffer`, `thread`, `submission`, `bounds`, `boundaries`, `wire_bounds`,
@@ -137,7 +137,12 @@ transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (67:
 `endpoint_budget`, `interface_lookup`, `claim_numbers`,
 `transfers_gone_bulk`, `transfers_gone_iso`, `frame_source`, `empty_frame`,
 `refused_growth`, `duplicate_metadata`, `duplicate_refused`, `odd_size_start`,
-`resize_poll`, `mode_poll`, `current_ctrl`),
+`resize_poll`, `mode_poll`, `current_ctrl`,
+`start_cause_no_device`, `start_cause_no_mem`, `start_cause_busy`,
+`start_cause_access`, `start_cause_io`, `start_cause_other`,
+`thread_failure_first_open`, `thread_failure_reopen`,
+`thread_failure_second_device`, `open_status_refused`,
+`open_transfer_refused`, `companion_no_mem`, `init_no_mem`),
 control (2: `power_mode`, `short_transfer`), status (2: `short_error_packet`,
 `reserved_attribute`), teardown (11:
 `status_xfer_stops_before_control_release`,
@@ -154,10 +159,11 @@ reattach (9: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 `failed_reattach_after_failed_claim_stays_armed`,
 `detach_failure_leaves_nothing_armed`), race
 (1: `close_races_status_callback`), and event_thread
-(1: `reopen_services_events`).
+(3: `reopen_services_events`, `failed_open_stops_thread`,
+`close_stops_thread`).
 
 The twelve guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
-`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 136 guard-independent cases, and CI
+`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 151 guard-independent cases, and CI
 runs that configuration too so a rollback stays a real rollback. Four of the
 reattach cases really do `SIGKILL` a forked victim process — that is the point,
 since the defect is defined by cleanup code never running. One of those four
@@ -286,6 +292,17 @@ that answers 0 for it to `GET_MAX` sets no limit on its `GET_CUR` answer, and
 a 0 from `GET_CUR` keeps the size that was proposed; the frame descriptor's bit
 rate is never used instead. A camera that answers 0 to both cannot start:
 `uvc_stream_start()` returns `UVC_ERROR_INVALID_MODE`.
+
+If the first request is refused, no frame can follow, so the start fails with
+the cause: `UVC_ERROR_NO_DEVICE` after an unplug, `UVC_ERROR_NO_MEM` when the
+kernel's limit for USB buffers (`usbfs_memory_mb` on Linux) is reached,
+`UVC_ERROR_BUSY`, `UVC_ERROR_ACCESS` or `UVC_ERROR_IO`, and `UVC_ERROR_OTHER` for
+anything else. Nothing is left running and no callback is called, so the same
+stream can be started again. A stream that gets only some of its requests still
+starts. The start also returns `UVC_ERROR_NO_MEM` if it runs out of memory while
+it reads a SuperSpeed camera's packet size. `uvc_open()` returns
+`UVC_ERROR_NO_MEM` if it cannot start the thread that handles USB events, and holds
+nothing afterwards.
 
 Each bulk request asks for the negotiated payload size, so a request that
 starts on a payload carries exactly one. A bulk timeout that received nothing
