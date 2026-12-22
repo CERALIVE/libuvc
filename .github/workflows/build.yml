@@ -212,6 +212,8 @@ jobs:
               "libuvc.frame.duplicate_metadata",
               "libuvc.frame.duplicate_refused",
               "libuvc.frame.odd_size_start",
+              "libuvc.frame.resize_poll",
+              "libuvc.frame.mode_poll",
               "libuvc.teardown.status_xfer_stops_before_control_release",
               "libuvc.teardown.every_claimed_interface_released_control_last",
               "libuvc.teardown.no_status_endpoint_unchanged",
@@ -245,7 +247,7 @@ jobs:
           ctest --test-dir "$result_dir/build" --show-only=json-v1 \
             > "$result_dir/inventory.json"
           jq -e --argjson expected "$REGRESSION_TESTS" '
-            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 137)
+            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 139)
           ' "$result_dir/inventory.json" \
             2>&1 | tee "$result_dir/inventory-check.log"
 
@@ -297,7 +299,7 @@ jobs:
           inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
           ctest --test-dir build-noguard --show-only=json-v1 \
             | jq -e --slurpfile full "$inventory" '
-                     (.tests | length == 125)
+                     (.tests | length == 127)
                      and (([.tests[].name] | sort) ==
                           ([$full[0].tests[].name | select(
                             (startswith("libuvc.reattach.") or
@@ -442,7 +444,7 @@ jobs:
           ctest --test-dir build/asan --show-only=json-v1 \
             | jq -er --argjson regression "$REGRESSION_TESTS" '
                 ($regression + ["libuvc.sanitizer.leak_is_reported"] | sort) as $expected
-                | if (.tests | length == 138) and ([.tests[].name] | sort) == $expected
+                | if (.tests | length == 140) and ([.tests[].name] | sort) == $expected
                   then $expected[]
                   else error("Unexpected ASan test inventory") end
               ' > build/asan/expected.txt

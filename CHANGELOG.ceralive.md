@@ -242,6 +242,16 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
   success with no frame when the stream stops, and a later one returns
   `UVC_ERROR_INVALID_PARAM`.
 
+- **New stream settings no longer disturb a poll that is still running.** A thread
+  waiting in `uvc_stream_get_frame()` when the stream stops can still be copying the
+  last frame, or not have run yet, when `uvc_stream_ctrl()` sets a new control. A new
+  frame size freed the buffer during such a copy, and a poll that ran after it could
+  return an empty frame that the camera never sent. A new mode of the same size gave
+  the last frame the new mode's width and height. `uvc_stream_ctrl()` now replaces the
+  buffers and stores the control under the lock that polls hold. Every successful call,
+  even with the same settings, drops a frame that no poll has returned yet, and the late
+  poll returns success with no frame.
+
 - **Polls keep returning frames after the frame sequence wraps.** The 32-bit
   sequence number goes from 4294967295 to 0 after about 2.3 years at 60 frames
   per second, and `uvc_stream_get_frame()` compared it with less-than, so it

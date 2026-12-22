@@ -101,10 +101,10 @@ Linux CTest suite. Configure, build, inspect, and run its static build with:
       -DBUILD_TESTING=ON
     cmake --build build/regression --parallel
     ctest --test-dir build/regression --show-only=json-v1 \
-      | jq -e '.tests | length == 137'
+      | jq -e '.tests | length == 139'
     ctest --test-dir build/regression --output-on-failure --no-tests=error
 
-The 137 cases are grouped as descriptor (28: `h264`, `h265`,
+The 139 cases are grouped as descriptor (28: `h264`, `h265`,
 `truncated_format`, `truncated_frame`, `degenerate_h26x`,
 `scanner_vc_header_short`, `scanner_vc_oversized`, `scanner_vc_zero`,
 `scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`,
@@ -120,7 +120,7 @@ negotiation (24: `h264`, `h265`, `near_match`, `probe_set_error`,
 `probe_get_error`, `interface_fallback`, `exact_interval`, `exact_refusal`,
 `exact_competing`, `exact_readback`, `exact_set_error`, `exact_get_error`,
 `integer_rates`, `integer_refusal`, `null_format_id`, `format_ids`),
-transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (56:
+transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (58:
 `raw`, `compressed`, `metadata`, `image`,
 `wait_image`, `meta_failure`, `callback`, `open_buffers`, `sync`, `transfer`,
 `buffer`, `thread`, `submission`, `bounds`, `boundaries`, `wire_bounds`,
@@ -133,7 +133,8 @@ transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (56:
 `live_model`, `cost_bulk`, `cost_iso`, `stream_interface`,
 `endpoint_budget`, `interface_lookup`, `claim_numbers`,
 `transfers_gone_bulk`, `transfers_gone_iso`, `frame_source`, `empty_frame`,
-`refused_growth`, `duplicate_metadata`, `duplicate_refused`, `odd_size_start`),
+`refused_growth`, `duplicate_metadata`, `duplicate_refused`, `odd_size_start`,
+`resize_poll`, `mode_poll`),
 control (2: `power_mode`, `short_transfer`), status (2: `short_error_packet`,
 `reserved_attribute`), teardown (11:
 `status_xfer_stops_before_control_release`,
@@ -153,7 +154,7 @@ reattach (9: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 (1: `reopen_services_events`).
 
 The twelve guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
-`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 125 guard-independent cases, and CI
+`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 127 guard-independent cases, and CI
 runs that configuration too so a rollback stays a real rollback. Four of the
 reattach cases really do `SIGKILL` a forked victim process — that is the point,
 since the defect is defined by cleanup code never running. One of those four
@@ -337,8 +338,10 @@ returned once after that frame. A call that is already waiting wakes when the
 stream is lost and returns the error. While transfers end one by one, it can
 first wake with success and no frame although others can still deliver: poll
 again. Stop is not a loss. A call waiting at Stop returns success with no
-frame, and one made after Stop returns `UVC_ERROR_INVALID_PARAM`. Make sure no
-thread still polls before closing the handle.
+frame, and one made after Stop returns `UVC_ERROR_INVALID_PARAM`. If the waiting
+call runs only after a successful `uvc_stream_ctrl()`, a frame published before
+Stop is gone too: it belongs to the old settings. `resize_poll` and `mode_poll`
+cover this. Make sure no thread still polls before closing the handle.
 
 By default a frame callback is only ever called with a frame, so a consumer
 that uses one sees silence and needs its own timeout. Pass
