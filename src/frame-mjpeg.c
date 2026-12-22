@@ -122,38 +122,34 @@ static void insert_huff_tables(j_decompress_ptr dinfo) {
   COPY_HUFF_TABLE(dinfo, ac_huff_tbl_ptrs[1], ac_chromi);
 }
 
-static uvc_error_t uvc_mjpeg_convert(uvc_frame_t *in, uvc_frame_t *out) {
-  struct jpeg_decompress_struct dinfo;
-  struct error_mgr jerr;
+/* Every libjpeg error jumps back to the setjmp() here. The decompressor belongs to
+   the caller: it changes after setjmp(), so as a local variable of this function it
+   would have no defined value after the jump, and it still has to be destroyed. */
+static uvc_error_t uvc_mjpeg_decode(j_decompress_ptr dinfo, uvc_frame_t *in, uvc_frame_t *out) {
   size_t lines_read;
-  dinfo.err = jpeg_std_error(&jerr.super);
-  jerr.super.error_exit = _error_exit;
 
-  if (setjmp(jerr.jmp)) {
-    goto fail;
-  }
+  if (setjmp(((struct error_mgr *)dinfo->err)->jmp))
+    return UVC_ERROR_OTHER;
 
-  jpeg_create_decompress(&dinfo);
-  jpeg_mem_src(&dinfo, in->data, in->data_bytes);
-  jpeg_read_header(&dinfo, TRUE);
+  jpeg_create_decompress(dinfo);
+  jpeg_mem_src(dinfo, in->data, in->data_bytes);
+  jpeg_read_header(dinfo, TRUE);
 
-  if (dinfo.dc_huff_tbl_ptrs[0] == NULL) {
+  if (dinfo->dc_huff_tbl_ptrs[0] == NULL) {
     /* This frame is missing the Huffman tables: fill in the standard ones */
-    insert_huff_tables(&dinfo);
+    insert_huff_tables(dinfo);
   }
 
   if (out->frame_format == UVC_FRAME_FORMAT_RGB)
-    dinfo.out_color_space = JCS_RGB;
+    dinfo->out_color_space = JCS_RGB;
   else if (out->frame_format == UVC_FRAME_FORMAT_BGR)
-    dinfo.out_color_space = JCS_EXT_BGR;
+    dinfo->out_color_space = JCS_EXT_BGR;
   else if (out->frame_format == UVC_FRAME_FORMAT_GRAY8)
-    dinfo.out_color_space = JCS_GRAYSCALE;
+    dinfo->out_color_space = JCS_GRAYSCALE;
   else
-    goto fail;
+    return UVC_ERROR_OTHER;
 
-  dinfo.dct_method = JDCT_IFAST;
-
-  jpeg_start_decompress(&dinfo);
+  dinfo->dct_method = JDCT_IFAST;
 
   /* The output buffer was sized by the caller from the frame's declared
      width and height, which come from the negotiated format. The JPEG's own
@@ -164,37 +160,64 @@ static uvc_error_t uvc_mjpeg_convert(uvc_frame_t *in, uvc_frame_t *out) {
      output_height. Reject the mismatch rather than resizing: the caller
      allocated for the declared geometry and expects a frame of that size.
 
-     Checked after jpeg_start_decompress(), which is where output_width,
-     output_height and output_components take their final values. */
-  if (dinfo.output_width != out->width ||
-      dinfo.output_height != out->height ||
-      dinfo.output_components != (out->frame_format == UVC_FRAME_FORMAT_GRAY8 ? 1 : 3)) {
+     Checked before jpeg_start_decompress(), which reads the whole of a
+     progressive picture into memory for the size that the JPEG claims.
+     jpeg_calc_output_dimensions() gives output_width, output_height and
+     output_components their final values. */
+  jpeg_calc_output_dimensions(dinfo);
+  if (dinfo->output_width != out->width ||
+      dinfo->output_height != out->height ||
+      dinfo->output_components != (out->frame_format == UVC_FRAME_FORMAT_GRAY8 ? 1 : 3)) {
     UVC_DEBUG("MJPEG frame is %ux%u with %d components, expected %ux%u",
-              (unsigned)dinfo.output_width, (unsigned)dinfo.output_height,
-              dinfo.output_components,
+              (unsigned)dinfo->output_width, (unsigned)dinfo->output_height,
+              dinfo->output_components,
               (unsigned)out->width, (unsigned)out->height);
-    jpeg_abort_decompress(&dinfo);
-    goto fail;
+    jpeg_abort_decompress(dinfo);
+    return UVC_ERROR_OTHER;
   }
 
+  /* The converters made room for the frame. Compare the buffer with the rows too:
+     libjpeg writes them without knowing where the buffer ends. */
+  if (out->data_bytes / out->step < out->height)
+    return UVC_ERROR_OTHER;
+
+  jpeg_start_decompress(dinfo);
+
   lines_read = 0;
-  while (dinfo.output_scanline < dinfo.output_height) {
+  while (dinfo->output_scanline < dinfo->output_height) {
     unsigned char *buffer[1] = {( unsigned char*) out->data + lines_read * out->step };
     int num_scanlines;
 
-    num_scanlines = jpeg_read_scanlines(&dinfo, buffer, 1);
+    num_scanlines = jpeg_read_scanlines(dinfo, buffer, 1);
     lines_read += num_scanlines;
   }
 
-  jpeg_finish_decompress(&dinfo);
-  jpeg_destroy_decompress(&dinfo);
-  return 0;
-
-fail:
-  jpeg_destroy_decompress(&dinfo);
-  return UVC_ERROR_OTHER;
+  jpeg_finish_decompress(dinfo);
+  return UVC_SUCCESS;
 }
 
+static uvc_error_t uvc_mjpeg_convert(uvc_frame_t *in, uvc_frame_t *out) {
+  struct jpeg_decompress_struct dinfo;
+  struct error_mgr jerr;
+  uvc_error_t ret;
+
+  dinfo.err = jpeg_std_error(&jerr.super);
+  jerr.super.error_exit = _error_exit;
+
+  ret = uvc_mjpeg_decode(&dinfo, in, out);
+  jpeg_destroy_decompress(&dinfo);
+  return ret;
+}
+
+/* Makes room in the output for a frame as large as the input. A product that does
+   not fit in size_t would wrap, and a buffer that is too small could pass. */
+static uvc_error_t uvc_mjpeg_ensure_size(uvc_frame_t *in, uvc_frame_t *out,
+                                         size_t bytes_per_pixel) {
+  if (in->height && in->width > SIZE_MAX / bytes_per_pixel / in->height)
+    return UVC_ERROR_NO_MEM;
+
+  return uvc_ensure_frame_size(out, in->width * bytes_per_pixel * in->height);
+}
 
 /** @brief Convert an MJPEG frame to BGR
  * @ingroup frame
@@ -206,7 +229,7 @@ uvc_error_t uvc_mjpeg2bgr(uvc_frame_t *in, uvc_frame_t *out) {
   if (in->frame_format != UVC_FRAME_FORMAT_MJPEG)
     return UVC_ERROR_INVALID_PARAM;
 
-  if (uvc_ensure_frame_size(out, (size_t)in->width * in->height * 3) < 0)
+  if (uvc_mjpeg_ensure_size(in, out, 3) < 0)
     return UVC_ERROR_NO_MEM;
 
   out->width = in->width;
@@ -231,7 +254,7 @@ uvc_error_t uvc_mjpeg2rgb(uvc_frame_t *in, uvc_frame_t *out) {
   if (in->frame_format != UVC_FRAME_FORMAT_MJPEG)
     return UVC_ERROR_INVALID_PARAM;
 
-  if (uvc_ensure_frame_size(out, (size_t)in->width * in->height * 3) < 0)
+  if (uvc_mjpeg_ensure_size(in, out, 3) < 0)
     return UVC_ERROR_NO_MEM;
 
   out->width = in->width;
@@ -256,7 +279,7 @@ uvc_error_t uvc_mjpeg2gray(uvc_frame_t *in, uvc_frame_t *out) {
   if (in->frame_format != UVC_FRAME_FORMAT_MJPEG)
     return UVC_ERROR_INVALID_PARAM;
 
-  if (uvc_ensure_frame_size(out, (size_t)in->width * in->height) < 0)
+  if (uvc_mjpeg_ensure_size(in, out, 1) < 0)
     return UVC_ERROR_NO_MEM;
 
   out->width = in->width;

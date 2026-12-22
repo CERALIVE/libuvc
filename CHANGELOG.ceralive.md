@@ -76,9 +76,20 @@ What stays different from upstream 0.0.10:
   `uvc_get_power_mode_bitmap()` returns the same byte under its own type.
 - **`uvc_device_descriptor_t.bcdUVC` keeps its name.** It has never been filled. Use
   `uvc_get_spec_version()`.
+- **An MJPEG picture of the wrong size is refused before it is decoded.** Upstream
+  refuses it afterwards. By then a progressive picture had been read into memory for
+  the size it claims: 519 bytes that claim 4096x4096 took 49 MB.
+- **An MJPEG frame whose output size does not fit in `size_t` is refused** with
+  `UVC_ERROR_NO_MEM`. Upstream's size wraps to a small one. On a system with 32-bit
+  sizes, the decoder then wrote past the end of the buffer.
 - Upstream's tests are built with `LIBUVC_BUILD_GTEST`, not `BUILD_TESTING`, and
   sanitizers with `LIBUVC_SANITIZE`, not `ENABLE_SANITIZERS`. The number of transfers
   is set at run time, not by CMake. The Android example is left out.
+
+Our suite now covers the MJPEG decoder too, and CI builds and tests the library
+without JPEG. Damijan Skvarc (@damijans) wrote the BGR output (upstream #235, #236),
+Reini Urban (@rurban) the option to leave JPEG out (upstream #287), and Nicolas
+Boichat (@drinkcat) the size check and the tests that ours follow (upstream #323).
 
 Thanks to @drinkcat, who revived upstream and did most of this work.
 

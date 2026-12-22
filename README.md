@@ -101,10 +101,10 @@ Linux CTest suite. Configure, build, inspect, and run its static build with:
       -DBUILD_TESTING=ON
     cmake --build build/regression --parallel
     ctest --test-dir build/regression --show-only=json-v1 \
-      | jq -e '.tests | length == 178'
+      | jq -e '.tests | length == 184'
     ctest --test-dir build/regression --output-on-failure --no-tests=error
 
-The 178 cases are grouped as descriptor (36: `h264`, `h265`,
+The 184 cases are grouped as descriptor (36: `h264`, `h265`,
 `truncated_format`, `truncated_frame`, `degenerate_h26x`,
 `scanner_vc_header_short`, `scanner_vc_oversized`, `scanner_vc_zero`,
 `scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`,
@@ -146,6 +146,8 @@ transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (82:
 `thread_failure_second_device`, `open_status_refused`,
 `open_transfer_refused`, `companion_no_mem`, `init_no_mem`,
 `null_endpoint_bulk`, `null_endpoint_iso`),
+mjpeg (6: `pixels`, `geometry`, `broken_input`, `output_size`,
+`decoder_errors`, `no_memory`),
 control (2: `power_mode`, `short_transfer`), status (2: `short_error_packet`,
 `reserved_attribute`), teardown (11:
 `status_xfer_stops_before_control_release`,
@@ -170,7 +172,7 @@ reattach (12: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 `close_stops_thread`).
 
 The fifteen guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
-`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 163 guard-independent cases, and CI
+`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 169 guard-independent cases, and CI
 runs that configuration too so a rollback stays a real rollback. Four of the
 reattach cases really do `SIGKILL` a forked victim process — that is the point,
 since the defect is defined by cleanup code never running. One of those four
@@ -180,6 +182,9 @@ guard's own fork. The six claim-path cases need no kill at all: they cover a
 claim that fails in a process that stays alive, which is a different defect with
 the same symptom. What such a process still owes the kernel does not depend on the
 guard, so the two `claim` cases run in both configurations.
+
+The six mjpeg cases exist only when the library can decode JPEG. With
+`-DDISABLE_JPEG=ON` the other 178 remain, and CI runs that configuration too.
 
 CI runs this suite without camera hardware on Ubuntu 22.04
 and Ubuntu 24.04. It also builds the two projects in `tests/package/`: one links the
