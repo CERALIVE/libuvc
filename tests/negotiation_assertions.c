@@ -146,7 +146,8 @@ int __wrap_libusb_control_transfer(libusb_device_handle *device_handle,
       data[2] += answer == OTHER_FORMAT;
       data[3] += answer == OTHER_FRAME;
       if (answer == OTHER_INTERVAL || answer == ZERO_INTERVAL) {
-        INT_TO_DW((answer == OTHER_INTERVAL ? 400000 : 0), data + 4);
+        uint32_t interval = answer == OTHER_INTERVAL ? 400000 : 0;
+        INT_TO_DW(interval, data + 4);
       }
     }
     int result = request == UVC_GET_MAX ? max_result : cur_result;
@@ -996,13 +997,13 @@ int main(int argc, char **argv) {
   if (strcmp(argv[2], "format_ids") == 0)
     return check_format_ids();
   if (strcmp(argv[2], "probe_set_error") == 0)
-    return check_probe_error(MOCK_SET_ERROR, LIBUSB_ERROR_PIPE);
+    return check_probe_error(MOCK_SET_ERROR, UVC_ERROR_PIPE);
   if (strcmp(argv[2], "probe_get_error") == 0)
-    return check_probe_error(MOCK_GET_ERROR, LIBUSB_ERROR_TIMEOUT);
+    return check_probe_error(MOCK_GET_ERROR, UVC_ERROR_TIMEOUT);
   if (strcmp(argv[2], "exact_set_error") == 0)
-    return check_exact_error(MOCK_SET_ERROR, LIBUSB_ERROR_PIPE);
+    return check_exact_error(MOCK_SET_ERROR, UVC_ERROR_PIPE);
   if (strcmp(argv[2], "exact_get_error") == 0)
-    return check_exact_error(MOCK_GET_ERROR, LIBUSB_ERROR_TIMEOUT);
+    return check_exact_error(MOCK_GET_ERROR, UVC_ERROR_TIMEOUT);
   if (strcmp(argv[2], "integer_rates") == 0)
     return check_integer_rates();
   if ((rows = check_exact_rows(argv[2])) != 0 || (rows = check_refusal_rows(argv[2])) != 0)

@@ -48,7 +48,7 @@ set_property(CACHE LIBUVC_SANITIZE PROPERTY STRINGS "" thread address undefined 
 # Applied to every target defined below, including the example and test
 # programs. Kept off for MSVC, which does not understand these flags.
 if(ENABLE_WARNINGS AND NOT MSVC)
-  add_compile_options(-Wall)
+  add_compile_options(-Wall -Wextra)
 endif()
 if(WARNINGS_AS_ERRORS)
   if(MSVC)
@@ -221,6 +221,9 @@ if(BUILD_TESTING)
   add_executable(uvc_negotiation_assertions tests/negotiation_assertions.c)
   add_executable(uvc_transfer_assertions tests/transfer_assertions.c)
   add_executable(uvc_frame_assertions tests/frame_assertions.c)
+  if(ENABLE_UVC_DEBUGGING)
+    target_compile_definitions(uvc_frame_assertions PRIVATE LIBUVC_TEST_DEBUG_TRACES)
+  endif()
   add_executable(uvc_teardown_assertions tests/teardown_assertions.c)
   add_executable(uvc_status_race_assertions tests/status_race_assertions.c)
   add_executable(uvc_event_thread_assertions tests/event_thread_assertions.c)
@@ -282,7 +285,8 @@ if(BUILD_TESTING)
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_control_transfer -Wl,--wrap=libusb_detach_kernel_driver -Wl,--wrap=libusb_claim_interface -Wl,--wrap=libusb_attach_kernel_driver -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/02-link.map")
   set_property(TARGET uvc_transfer_assertions APPEND_STRING
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_submit_transfer -Wl,--wrap=libusb_free_transfer -Wl,--wrap=free")
-  foreach(seam fprintf malloc calloc realloc free pthread_create pthread_join pthread_cond_wait
+  foreach(seam fprintf __fprintf_chk __vfprintf_chk
+      malloc calloc realloc free pthread_create pthread_join pthread_cond_wait
       pthread_cond_timedwait pthread_cond_broadcast pthread_mutex_lock pthread_mutex_unlock
       clock_gettime libusb_cancel_transfer
       pthread_mutex_init pthread_cond_init libusb_control_transfer
@@ -498,6 +502,14 @@ if(BUILD_TESTING)
     add_test(NAME libuvc.event_thread.${case_name}
       COMMAND uvc_event_thread_assertions --case ${case_name})
     set_tests_properties(libuvc.event_thread.${case_name} PROPERTIES TIMEOUT 30)
+  endforeach()
+
+  add_test(NAME libuvc.generated.current COMMAND bash tests/check-controls.sh
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+  foreach(case_name stale missing_marker)
+    add_test(NAME libuvc.generated.${case_name}
+      COMMAND bash tests/controls-negative.sh ${case_name}
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
   endforeach()
 
   if(LIBUVC_SANITIZE MATCHES "address")

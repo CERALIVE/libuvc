@@ -17,7 +17,7 @@ jobs:
   build:
     name: Build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    env:
+    env: &ccache_env
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 200M
       CCACHE_COMPILERCHECK: content
@@ -39,10 +39,11 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libusb-1.0-0-dev libjpeg-dev ccache
+          sudo apt-get install -y libusb-1.0-0-dev libjpeg-dev ccache python3-yaml
           cmake --version
 
-      - name: Record compiler identity
+      - &default_compiler
+        name: Record compiler identity
         id: compiler
         run: |
           fingerprint="$({ cc --version; c++ --version; } | sha256sum | cut -d' ' -f1)"
@@ -277,6 +278,9 @@ jobs:
               "libuvc.reattach.claim_failure_without_detach_after_failed_reattach",
               "libuvc.reattach.failed_reattach_after_failed_claim_stays_armed",
               "libuvc.reattach.detach_failure_leaves_nothing_armed",
+              "libuvc.generated.current",
+              "libuvc.generated.stale",
+              "libuvc.generated.missing_marker",
               "libuvc.control.power_mode",
               "libuvc.control.short_transfer",
               "libuvc.status.short_error_packet",
@@ -292,7 +296,7 @@ jobs:
           ctest --test-dir "$result_dir/build" --show-only=json-v1 \
             > "$result_dir/inventory.json"
           jq -e --argjson expected "$REGRESSION_TESTS" '
-            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 184)
+            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 187)
           ' "$result_dir/inventory.json" \
             2>&1 | tee "$result_dir/inventory-check.log"
 
@@ -344,7 +348,7 @@ jobs:
           inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
           ctest --test-dir build-noguard --show-only=json-v1 \
             | jq -e --slurpfile full "$inventory" '
-                     (.tests | length == 169)
+                     (.tests | length == 172)
                      and (([.tests[].name] | sort) ==
                           ([$full[0].tests[].name | select(
                             (startswith("libuvc.reattach.") or
@@ -373,7 +377,7 @@ jobs:
           inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
           ctest --test-dir build-nojpeg --show-only=json-v1 \
             | jq -e --slurpfile full "$inventory" '
-                     (.tests | length == 178)
+                     (.tests | length == 181)
                      and (([.tests[].name] | sort) ==
                           ([$full[0].tests[].name
                             | select(startswith("libuvc.mjpeg.") | not)] | sort))'
@@ -412,6 +416,7 @@ jobs:
   thread-sanitizer:
     name: ThreadSanitizer (teardown + race + reattach + event thread + stream settings)
     runs-on: ubuntu-24.04
+    env: *ccache_env
 
     steps:
       - uses: actions/checkout@v7
@@ -419,8 +424,17 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libusb-1.0-0-dev libjpeg-dev
+          sudo apt-get install -y libusb-1.0-0-dev libjpeg-dev ccache
           cmake --version
+
+      - *default_compiler
+      - &compiler_cache
+        name: Cache ccache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ github.job }}-${{ runner.arch }}-${{ steps.compiler.outputs.fingerprint }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'include/**', 'src/**', 'tests/**', 'test/**', '.github/workflows/build.yml') }}
+          restore-keys: ccache-${{ github.job }}-${{ runner.arch }}-${{ steps.compiler.outputs.fingerprint }}-
 
       - name: Configure with -fsanitize=thread
         run: |
@@ -431,6 +445,7 @@ jobs:
             -DBUILD_EXAMPLE=OFF \
             -DBUILD_TEST=OFF \
             -DBUILD_TESTING=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DLIBUVC_SANITIZE=thread
 
       - name: Build
@@ -475,7 +490,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libusb-1.0-0-dev libjpeg-dev ccache
+          sudo apt-get install -y libusb-1.0-0-dev libjpeg-dev ccache python3-yaml
           cmake --version
 
       - name: Record compiler identity
@@ -517,7 +532,7 @@ jobs:
           ctest --test-dir build/asan --show-only=json-v1 \
             | jq -er --argjson regression "$REGRESSION_TESTS" '
                 ($regression + ["libuvc.sanitizer.leak_is_reported"] | sort) as $expected
-                | if (.tests | length == 185) and ([.tests[].name] | sort) == $expected
+                | if (.tests | length == 188) and ([.tests[].name] | sort) == $expected
                   then $expected[]
                   else error("Unexpected ASan test inventory") end
               ' > build/asan/expected.txt
@@ -543,6 +558,7 @@ jobs:
   undefined-behavior-sanitizer:
     name: UndefinedBehaviorSanitizer (full suite)
     runs-on: ubuntu-24.04
+    env: *ccache_env
 
     steps:
       - uses: actions/checkout@v7
@@ -550,8 +566,11 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libusb-1.0-0-dev libjpeg-dev
+          sudo apt-get install -y libusb-1.0-0-dev libjpeg-dev ccache python3-yaml
           cmake --version
+
+      - *default_compiler
+      - *compiler_cache
 
       - name: Configure with -fsanitize=undefined
         run: |
@@ -562,6 +581,7 @@ jobs:
             -DBUILD_EXAMPLE=OFF \
             -DBUILD_TEST=OFF \
             -DBUILD_TESTING=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DLIBUVC_SANITIZE=undefined
 
       - name: Build
@@ -571,12 +591,61 @@ jobs:
       - name: Run the whole suite under UBSan
         run: ctest --test-dir build/ubsan --output-on-failure --no-tests=error
 
+  warnings:
+    name: Warnings (${{ matrix.cc }}, DISABLE_JPEG=${{ matrix.disable_jpeg }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env: *ccache_env
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+        disable_jpeg: ['OFF', 'ON']
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ccache clang libusb-1.0-0-dev libjpeg-dev python3-yaml
+      - name: Record compiler identity
+        id: compiler
+        run: |
+          fingerprint="$(${{ matrix.cc }} --version | sha256sum | cut -d' ' -f1)"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+      - name: Cache ccache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-warnings-${{ runner.arch }}-${{ matrix.cc }}-${{ matrix.disable_jpeg }}-${{ steps.compiler.outputs.fingerprint }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'include/**', 'src/**', 'tests/**', '.github/workflows/build.yml') }}
+          restore-keys: ccache-warnings-${{ runner.arch }}-${{ matrix.cc }}-${{ matrix.disable_jpeg }}-${{ steps.compiler.outputs.fingerprint }}-
+      - name: Build libraries, example and regression tests
+        run: |
+          cmake -S . -B build/warnings -DCMAKE_C_COMPILER=${{ matrix.cc }} \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DWARNINGS_AS_ERRORS=ON \
+            -DBUILD_TESTING=ON -DDISABLE_JPEG=${{ matrix.disable_jpeg }}
+          if [[ '${{ matrix.disable_jpeg }}' == OFF ]]; then
+            grep -Fx '#define LIBUVC_HAS_JPEG 1' build/warnings/include/libuvc/libuvc_config.h
+          fi
+          cmake --build build/warnings --parallel 4
+      - name: Check warning capture in optimized builds
+        run: |
+          ctest --test-dir build/warnings -R '^libuvc\.frame\.(header_warning|stream_lost)$' --output-on-failure --no-tests=error
+      - name: Build with debug messages and check warning output
+        if: matrix.cc == 'gcc' && matrix.disable_jpeg == 'OFF'
+        run: |
+          cmake -S . -B build/debug -DCMAKE_C_COMPILER=gcc -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DWARNINGS_AS_ERRORS=ON \
+            -DBUILD_TESTING=ON -DENABLE_UVC_DEBUGGING=ON
+          cmake --build build/debug --parallel 4
+          ctest --test-dir build/debug -R '^libuvc\.frame\.header_warning$' --output-on-failure --no-tests=error
+
   # Upstream's GoogleTest suite, built with clang. Our C suite stays out of this
   # build: see the address-sanitizer job for why clang cannot run it.
   clang:
     name: Clang (upstream tests + ASan + UBSan)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env: *ccache_env
 
     steps:
       - uses: actions/checkout@v7
@@ -585,9 +654,16 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y clang libclang-rt-18-dev libgtest-dev libusb-1.0-0-dev libjpeg-dev
+          sudo apt-get install -y clang libclang-rt-18-dev libgtest-dev libusb-1.0-0-dev libjpeg-dev ccache
           cmake --version
           clang --version
+
+      - name: Record compiler identity
+        id: compiler
+        run: |
+          fingerprint="$({ clang --version; clang++ --version; } | sha256sum | cut -d' ' -f1)"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+      - *compiler_cache
 
       - name: Configure with clang and both sanitizers
         run: |
@@ -599,6 +675,9 @@ jobs:
             -DBUILD_EXAMPLE=OFF \
             -DBUILD_TESTING=OFF \
             -DLIBUVC_BUILD_GTEST=ON \
+            -DWARNINGS_AS_ERRORS=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DLIBUVC_SANITIZE=address,undefined
 
       - name: Build
@@ -616,6 +695,7 @@ jobs:
       - thread-sanitizer
       - address-sanitizer
       - undefined-behavior-sanitizer
+      - warnings
       - clang
     runs-on: ubuntu-24.04
     timeout-minutes: 5
