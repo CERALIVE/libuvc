@@ -162,7 +162,9 @@ typedef unsigned char palette[4][3];
 static const palette red = {{255, 0, 0}, {255, 0, 0}, {255, 0, 0}, {255, 0, 0}};
 static const palette blocks = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {200, 100, 50}};
 
-enum coding { ONE_SCAN, PROGRESSIVE, RESTART_MARKERS, COMPONENT_SCANS, ARITHMETIC };
+enum coding {
+  ONE_SCAN, PROGRESSIVE, PROGRESSIVE_COLOR_LAST, RESTART_MARKERS, COMPONENT_SCANS, ARITHMETIC
+};
 
 struct picture {
   int width, height, components;
@@ -199,6 +201,10 @@ static struct jpeg make_jpeg(const struct picture *picture) {
   static const jpeg_scan_info one_each[] = {
     {1, {0}, 0, 63, 0, 0}, {1, {1}, 0, 63, 0, 0}, {1, {2}, 0, 63, 0, 0}
   };
+  static const jpeg_scan_info color_last[] = {
+    {3, {0, 1, 2}, 0, 0, 0, 0},
+    {1, {0}, 1, 63, 0, 0}, {1, {1}, 1, 63, 0, 0}, {1, {2}, 1, 63, 0, 0}
+  };
   struct jpeg_compress_struct encoder;
   struct jpeg_error_mgr err;
   struct jpeg jpeg = {0};
@@ -220,6 +226,10 @@ static struct jpeg make_jpeg(const struct picture *picture) {
   if (picture->coding == COMPONENT_SCANS) {
     encoder.scan_info = one_each;
     encoder.num_scans = 3;
+  }
+  if (picture->coding == PROGRESSIVE_COLOR_LAST) {
+    encoder.scan_info = color_last;
+    encoder.num_scans = 4;
   }
   encoder.restart_interval = picture->coding == RESTART_MARKERS;
   encoder.arith_code = picture->coding == ARITHMETIC;
@@ -562,6 +572,7 @@ static int check_cut_off(void) {
     {"one component", {SIDE, SIDE, 1, 1, 0, &blocks}},
     {"restart markers", {SIDE, SIDE, 3, 1, RESTART_MARKERS, &blocks}},
     {"progressive", {SIDE, SIDE, 3, 1, PROGRESSIVE, &blocks}},
+    {"progressive, a color last", {SIDE, SIDE, 3, 1, PROGRESSIVE_COLOR_LAST, &blocks}},
     {"a scan per component", {SIDE, SIDE, 3, 1, COMPONENT_SCANS, &blocks}},
 #ifdef C_ARITH_CODING_SUPPORTED
     {"arithmetic", {SIDE, SIDE, 3, 1, ARITHMETIC, &blocks}}
@@ -589,6 +600,8 @@ static int check_cut_off(void) {
 
       for (at = 0; at < jpeg.size; ++at) {
         const int complete = at >= jpeg.size - 2 && picture->coding != ARITHMETIC;
+        const int progressive = picture->coding == PROGRESSIVE ||
+                                picture->coding == PROGRESSIVE_COLOR_LAST;
         struct jpeg cut = {jpeg.data, at};
         uvc_error_t result = decode(convert, cut, SIDE, SIDE, size);
 
@@ -602,7 +615,7 @@ static int check_cut_off(void) {
         converted += result != UVC_ERROR_OTHER;
 
         /* The standard lets a progressive picture end between two scans. */
-        if (at < 2 || picture->coding == PROGRESSIVE || picture->coding == ARITHMETIC)
+        if (at < 2 || progressive || picture->coding == ARITHMETIC)
           continue;
         memcpy(closed, jpeg.data, at);
         closed[at] = 0xff;

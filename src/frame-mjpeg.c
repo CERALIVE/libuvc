@@ -143,29 +143,33 @@ static void insert_huff_tables(j_decompress_ptr dinfo) {
 /* Finds a picture that ended early without a scan running short, once it is decoded. */
 static int uvc_mjpeg_is_cut_off(j_decompress_ptr dinfo) {
   const int no_end = ((struct error_mgr *)dinfo->err)->no_end;
-  int i, j;
+  int i, j, no_table = 0;
 
   /* Arithmetic coding may leave out the end of its data, so a decoder takes any missing
      part for zeros. Only the end marker shows that there was no more. */
   if (dinfo->arith_code && no_end)
     return 1;
 
-  /* One scan has every component. The tables below would refuse a lossless picture,
-     which has none. */
+  /* One scan has every component, so a lossless picture does not need its end marker. */
   if (!jpeg_has_multiple_scans(dinfo))
     return 0;
 
-  for (i = 0; i < dinfo->num_components; ++i) {
-    /* The first scan of a component sets its table. */
-    if (dinfo->comp_info[i].quant_table == NULL)
-      return 1;
+  /* The first scan of a component sets its table. A lossless picture has no tables, so
+     its end marker has to show that all of its scans came. */
+  for (i = 0; i < dinfo->num_components; ++i)
+    no_table += dinfo->comp_info[i].quant_table == NULL;
+  if (no_table > 0)
+    return no_table < dinfo->num_components || no_end;
 
-    /* 0 for a coefficient that is exact. The standard lets a progressive picture end
-       before that, but it does so with an end marker. */
-    for (j = 0; no_end && dinfo->progressive_mode && j < DCTSIZE2; ++j)
+  if (!no_end || !dinfo->progressive_mode)
+    return 0;
+
+  /* 0 for a coefficient that is exact. The standard lets a progressive picture end before
+     that, but it does so with an end marker. */
+  for (i = 0; i < dinfo->num_components; ++i)
+    for (j = 0; j < DCTSIZE2; ++j)
       if (dinfo->coef_bits[i][j] != 0)
         return 1;
-  }
 
   return 0;
 }
