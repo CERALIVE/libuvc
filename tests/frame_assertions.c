@@ -4657,6 +4657,17 @@ static int claim_rows(const char *name) {
   return rows;
 }
 
+/* Loses streams on purpose, allocated through the same wraps as in every other
+ * case, to prove that an AddressSanitizer build reports a leak. CTest runs it
+ * only there and expects the report, see CMakeLists.txt. Not inlined, so that
+ * main() keeps no pointer to them. */
+static void __attribute__((noinline)) leak_control(void) {
+  for (int i = 0; i < 4; ++i) {
+    open_stream();
+    dev.streams = NULL;
+  }
+}
+
 int main(int argc, char **argv) {
   struct libusb_endpoint_descriptor ep = {.bEndpointAddress = 0x81, .wMaxPacketSize = 16};
   struct libusb_endpoint_descriptor bulk = {.bEndpointAddress = TARGET,
@@ -4742,6 +4753,8 @@ int main(int argc, char **argv) {
     stream_interface();
   } else if (!strcmp(name, "header_warning")) {
     header_warning();
+  } else if (!strcmp(name, "leak_control")) {
+    leak_control();
   } else if (!strcmp(name, "live_bulk") || !strcmp(name, "live_iso")) {
     live_sweep(!strcmp(name, "live_iso"));
   } else if (!strcmp(name, "live_model")) {

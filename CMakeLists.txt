@@ -353,6 +353,26 @@ if(BUILD_TESTING)
     COMMAND uvc_event_thread_assertions --case reopen_services_events)
   set_tests_properties(libuvc.event_thread.reopen_services_events
     PROPERTIES TIMEOUT 30)
+
+  if(LIBUVC_SANITIZE MATCHES "address")
+    # A clean run proves nothing if leaks go unreported. leak_control leaks on
+    # purpose, and this passes only on LeakSanitizer's own exit code and report.
+    # 23 tells that exit apart from a failed CHECK, which exits with 1, as
+    # AddressSanitizer does by default.
+    add_test(NAME libuvc.sanitizer.leak_is_reported
+      COMMAND sh -c [[
+        report=$(ASAN_OPTIONS=detect_leaks=1:exitcode=23 "$1" --case leak_control 2>&1)
+        code=$?
+        printf '%s\nexit code %s\n' "$report" "$code"
+        [ "$code" -eq 23 ] || exit 1
+        case $report in
+          *'LeakSanitizer: detected memory leaks'*) exit 0 ;;
+        esac
+        exit 1]]
+        sh $<TARGET_FILE:uvc_frame_assertions>)
+    set_tests_properties(libuvc.sanitizer.leak_is_reported
+      PROPERTIES TIMEOUT 30)
+  endif()
 endif()
 
 if(BUILD_EXAMPLE)

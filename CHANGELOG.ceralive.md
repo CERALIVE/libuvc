@@ -71,6 +71,11 @@ the upstream history, see `changelog.txt`.
   interval the camera answered with, or 0 if it gave none.
   `uvc_get_stream_ctrl_format_size()`, the structures and the SONAME are unchanged.
 
+- **CI fails on a memory leak.** A new job runs the whole suite with
+  AddressSanitizer and LeakSanitizer. `libuvc.sanitizer.leak_is_reported` exists
+  only in such builds: it leaks on purpose and passes only if the leak is
+  reported. The library is unchanged.
+
 - **A kernel-driver reattach that survives an exit running no user code.**
   Every earlier fix in this file hardens a path inside `uvc_close()`. A holder
   killed with `SIGKILL` — or `SIGSEGV`, or the systemd watchdog's `SIGABRT` —

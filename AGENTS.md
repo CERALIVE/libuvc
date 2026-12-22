@@ -29,11 +29,11 @@ Hard divergence from libuvc v0.0.7; the upstream base is provenance, not a sync 
 - `tests/` — hardware-independent regression suite.
 - `docs/` — engineering evidence.
 - `cameras/` — camera data.
-- `.github/workflows/` — build, regression, ThreadSanitizer and UndefinedBehaviorSanitizer gates.
+- `.github/workflows/` — build, regression, ThreadSanitizer, AddressSanitizer (with leaks) and UndefinedBehaviorSanitizer gates.
 
 ## COMMANDS
 
-Prerequisites: CMake, a C compiler, libusb, libjpeg and jq (CI dependency list).
+Prerequisites: CMake, a C compiler, pkg-config, libusb, libjpeg and jq.
 Local builds do not require ccache. Run both shared-library auto-detach variants:
 
 ```bash
@@ -57,8 +57,9 @@ ctest --test-dir build-noguard --show-only=json-v1 | jq -e '(.tests | length == 
 ctest --test-dir build-noguard --output-on-failure --no-tests=error
 ```
 
-ThreadSanitizer and UndefinedBehaviorSanitizer: follow [README sanitized builds](README.md#sanitized-builds)
+ThreadSanitizer, AddressSanitizer and UndefinedBehaviorSanitizer: follow [README sanitized builds](README.md#sanitized-builds)
 and the exact commands in `.github/workflows/build.yml`; keep the thread job's scoped test filter.
+Fix a reported leak; never suppress it or turn leak detection off.
 `BUILD_TEST` is an interactive camera/display demo, not the automated suite.
 
 ## WHERE TO LOOK

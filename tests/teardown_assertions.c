@@ -401,6 +401,25 @@ static int check_cancel_not_found_still_drains(void) {
   return EXIT_SUCCESS;
 }
 
+/* Only process exit frees a quarantined handle. Once a case has checked the
+ * quarantine, let the callback arrive and hand the handle back to the normal
+ * close, so that the leak check sees it freed. If the library had freed it
+ * already, this is a use-after-free that AddressSanitizer reports. */
+static int close_quarantined_handle(uvc_device_handle_t *devh) {
+  devh->has_quarantined_status_xfer = 0;
+  ctx.has_quarantined_device = 0;
+  deliver_callbacks = 1;
+  op_count = 0;
+  DL_APPEND(ctx.open_devices, devh);
+  uvc_close(devh);
+  /* This pointer would hide a transfer that the close failed to free. */
+  status_xfer = NULL;
+
+  CHECK(count_of(OP_RELEASE) == 1);
+  CHECK(count_of(OP_CLOSE) == 1);
+  return EXIT_SUCCESS;
+}
+
 /* A wedged event thread must not hang the close, and must not let it free a
  * handle libusb still references through the transfer's user_data. */
 static int check_undeliverable_status_xfer_quarantines_the_handle(void) {
@@ -416,7 +435,7 @@ static int check_undeliverable_status_xfer_quarantines_the_handle(void) {
   CHECK(devh->has_quarantined_status_xfer == 1);
   CHECK(ctx.has_quarantined_device == 1);
   CHECK(ctx.open_devices == NULL);
-  return EXIT_SUCCESS;
+  return close_quarantined_handle(devh);
 }
 
 /* Nothing in this file may touch /dev: the guard's helper is only here to be
@@ -467,7 +486,7 @@ static int check_quarantined_handle_stays_armed(void) {
   CHECK(count_of(OP_RELEASE) == 0);
   CHECK(count_of(OP_ATTACH) == 0);
   CHECK(uvc_reattach_guard_armed_mask(devh->reattach_guard) == (1u << 0));
-  return EXIT_SUCCESS;
+  return close_quarantined_handle(devh);
 }
 
 int main(int argc, char **argv) {
