@@ -6,13 +6,15 @@ is merged into this fork, and why. The next sync starts from it.
 - Range: `68d07a00e11d1944e27b7295ee69673239c00b4b` (v0.0.7, our base) to
   `0cdcd62f93e4f37bdce5ebd729cd7fcabc402f24` (v0.0.10), 107 commits without merges.
 - Line numbers in our code are at fork commit `3a5ecc2`.
+- Merge: `89c1405c50432fa762d16cf2ed86a43604ba850b`. Review fixes:
+  `0ecbbb630b768a793082d087889602a69eca95bf`.
 - Pull request and issue numbers are those of `libuvc/libuvc`. "From" names the
   older pull request the commit was taken from.
 
 | Verdict | Meaning | Commits |
 |---|---|---|
-| taken | Comes in as it is | 47 |
-| taken and adapted | Comes in with changes, or only in part | 30 |
+| taken | Comes in as it is | 46 |
+| taken and adapted | Comes in with changes, or only in part | 31 |
 | ours kept | Our code stays, for the reason given | 7 |
 | dropped | Does not come in | 15 |
 | already ours | We had the same fix before | 8 |
@@ -45,7 +47,7 @@ is merged into this fork, and why. The next sync starts from it.
 | 8ec3dc0c | Cleanup payload handling and fix an issue in populating frame data | Jakub Księżniak (@jksiezni) | #202 | ours kept | Our payload code is a rewrite (`src/stream.c:1056-1192`). Frames already use the stream's own descriptor lookup (`81371e5`, `src/stream.c:1917-1918`). One line merges without a conflict: it names the clock flag `UVC_STREAM_SCR` (`src/stream.c:1152`). The value is the same, so it can stay. | 5 merge |
 | 9626c816 | Update utlist.h to version 2.0.2 | Jakub Księżniak (@jksiezni) | #202 | taken | The list macros we use keep their names and arguments. `DL_DELETE` now also asserts that the element has a previous link, which `DL_APPEND` always sets. | 5 merge |
 | ba936dc2 | Add function to get current control block from a stream | Jakub Księżniak (@jksiezni) | #202 | taken | New function only. It copies `cur_ctrl`, which ours changes only while the stream is stopped (`src/stream.c:418-450`). | 5 merge |
-| 94a188c8 | new cmake option DISABLE_JPEG | Reini Urban (@rurban) | #306 (from #287) | taken | The default (OFF) keeps JPEG support on, as today (`CMakeLists.txt:74-82`). | 5 merge |
+| 94a188c8 | new cmake option DISABLE_JPEG | Reini Urban (@rurban) | #306 (from #287) | taken and adapted | The default (OFF) keeps JPEG support on. Linking uses `LIBUVC_HAS_JPEG`, not `JPEG_FOUND`, which a parent project may have set. | 5 merge |
 | 8370723a | fix test to use C++ | Reini Urban (@rurban) | #306 (from #287) | taken | Test program only, not built by default (`CMakeLists.txt:25`). Our `src/test.c` is unchanged from the base. | 5 merge |
 | da6a5b43 | cmake: Only require a C++ compiler when building the test | Nicolas Boichat (@drinkcat) | #306 | taken | Keeps the C++ compiler optional for a normal build. | 5 merge |
 | e388a7a8 | CMakeLists.txt: Downgrade WARNING to STATUS when JPEG disabled | Nicolas Boichat (@drinkcat) | #306 | taken | Message level only. | 5 merge |
@@ -76,9 +78,9 @@ is merged into this fork, and why. The next sync starts from it.
 | 399eb28c | frame: Harden the YUYV and UYVY converters | Nicolas Boichat (@drinkcat) | #309 | taken | Our `src/frame.c` is unchanged from the base. | 5 merge |
 | d1d52956 | test: Drop the fork-per-case harness from the converter tests | Nicolas Boichat (@drinkcat) | #309 | taken | Test only. | 5 merge |
 | eb3a50cc | frame: Log geometries that leave trailing pixels unconverted | Nicolas Boichat (@drinkcat) | #309 | taken | Debug message only. | 5 merge |
-| 8e1307bf | task #240: Make libuvc to be aware of NV21 & I420 GUID | Damijan Skvarc (@damijans) | #314 (from #224) | taken and adapted | Added after our last value (`include/libuvc/libuvc.h:90`), so I420 is 20 and NV21 is 21. Upstream has 19 and 20. | 5 merge |
+| 8e1307bf | task #240: Make libuvc to be aware of NV21 & I420 GUID | Damijan Skvarc (@damijans) | #314 (from #224) | taken and adapted | Added after our last value (`include/libuvc/libuvc.h:90`), so I420 is 20 and NV21 is 21. Upstream has 19 and 20. An exact-interval request for `UVC_FRAME_FORMAT_UNCOMPRESSED` now returns `UVC_ERROR_INVALID_MODE` if YUY2 and either I420 or NV21 match the same size and interval. | 5 merge |
 | 77cf2d6e | task #239: Publish uvc_frame_format_for_guid() | Damijan Skvarc (@damijans) | #314 (from #224) | taken | Makes our static function public (`src/stream.c:179`). | 5 merge |
-| 0937f152 | stream: Complete the I420 & NV21 format support | Nicolas Boichat (@drinkcat) | #314 | taken and adapted | The row length goes into our `_uvc_populate_frame()`, with the size and even-dimension checks NV12 already has (`src/stream.c:1951-1957`). | 5 merge |
+| 0937f152 | stream: Complete the I420 & NV21 format support | Nicolas Boichat (@drinkcat) | #314 | taken and adapted | The row length goes into our `_uvc_populate_frame()`, with the size and even-dimension checks NV12 already has (`src/stream.c:1951-1957`). Stream start refuses an odd width or height. | 5 merge |
 | 9352b075 | Task #238: Missing information about compliance to UVC standard | Damijan Skvarc (@damijans) | #319 (from #224) | taken | New function only. | 5 merge |
 | d4b7819d | device: Replace the never-populated bcdUVC field with reserved padding | Nicolas Boichat (@drinkcat) | #319 | ours kept | The field keeps the name `bcdUVC` (`include/libuvc/libuvc.h:443-444`), so programs that use it still compile. Its comment will say that it is never filled. Merges without a conflict: restore ours, and remove the two new comments in `src/device.c` that call the field reserved. | 5 merge |
 | b0598708 | device: Rename uvc_get_uvc_compliance() to uvc_get_spec_version() | Nicolas Boichat (@drinkcat) | #319 | taken and adapted | The new name is taken. Its comment on the `reserved` field is not, because `d4b7819d` is not. | 5 merge |
@@ -120,18 +122,18 @@ is merged into this fork, and why. The next sync starts from it.
 | 4f75959b | diag: Do not use the device descriptor when fetching it fails | Nicolas Boichat (@drinkcat) | #341 | taken | Ours ignores the failed read (`src/diag.c:158-165`). | 5 merge |
 | bed9f0f6 | device: Do not leak the config descriptor when the device descriptor fails | Nicolas Boichat (@drinkcat) | #345 | taken | Ours has the leak (`src/device.c:761-765`). | 5 merge |
 | c077d3d1 | device: Validate the bAttribute of VideoControl status packets | Nicolas Boichat (@drinkcat) | #346 | taken | Ours passes the raw byte on (`src/device.c:2373`). | 5 merge |
-| ffc14fa5 | device: Do not read past short streaming error status packets | Nicolas Boichat (@drinkcat) | #346 | taken | Only the debug message reads the missing fourth byte (`src/device.c:2418`). Compile `src/device.c` with `UVC_DEBUGGING` for `status.short_error_packet`. | 5 merge |
+| ffc14fa5 | device: Do not read past short streaming error status packets | Nicolas Boichat (@drinkcat) | #346 | taken | Only the debug message reads the missing fourth byte (`src/device.c:2418`). The new `status.short_error_packet` test builds `src/device.c` with `UVC_DEBUGGING`. | 5 merge |
 | 1e3d9ce9 | ctrl: Use the spec values for the device power mode | Nicolas Boichat (@drinkcat) | #347 | taken and adapted | The constants keep 0x0b and 0x1b (`include/libuvc/libuvc.h:243-244`), so built programs keep working. `uvc_set_power_mode()` sends 0 or 1 and refuses other values. The new constants, and a mask in `uvc_get_power_mode()`, merge without a conflict: restore ours. | 5 merge |
 | 3f8902b4 | ctrl: Add uvc_get_power_mode_bitmap() for the read-only power flags | Nicolas Boichat (@drinkcat) | #347 | taken and adapted | The new function and flags come in. `uvc_get_power_mode()` still returns the whole byte (`src/ctrl.c:138-140`), but a short answer is now an error. | 5 merge |
 | ea71a295 | README: List the examples | Nicolas Boichat (@drinkcat) | #349 | taken and adapted | Takes the text without the Android entry, which merges without a conflict: remove it. | 5 merge |
 | fdb0d275 | cameras: Add Logitech C922, Brio 4K, MS LifeCam HD-3000 and Asus Zenbook dumps | erba (@ebachard) | #350 (from #104) | taken | Reference data only. | 5 merge |
 | 91f8ae0c | frame: Let uvc_any2bgr() decode MJPEG | Nicolas Boichat (@drinkcat) | #351 | taken | Ours returns `UVC_ERROR_NOT_SUPPORTED` for MJPEG (`src/frame.c:464-474`). | 5 merge, 12 MJPEG |
 | b0e9bc78 | stream: Set uvc_frame_t source to the device handle | Nicolas Boichat (@drinkcat) | #352 | taken and adapted | Ours never sets it. The line goes into our publication block (`src/stream.c:1992-2001`). Reported in #268 by @platinum78. | 5 merge |
-| d8161bbd | stream: Accept "Y8  " as an alias GUID for GRAY8 | Nicolas Boichat (@drinkcat) | #353 | taken | Ours knows only `Y800` (`src/stream.c:119-120`). | 5 merge |
+| d8161bbd | stream: Accept "Y8  " as an alias GUID for GRAY8 | Nicolas Boichat (@drinkcat) | #353 | taken | Previously only `Y800` matched (`src/stream.c:119-120`). An exact-interval request for GRAY8 now returns `UVC_ERROR_INVALID_MODE` if both `Y800` and `Y8  ` match the same size and interval. | 5 merge |
 | d3b3862c | stream: Mark ABS_FMT format table entries as abstract | Nicolas Boichat (@drinkcat) | #354 | taken | Ours has the same wrong flag (`src/stream.c:97`). | 5 merge |
 | 1085c805 | device: Fix off-by-four size checks in frame-based frame parser | Nicolas Boichat (@drinkcat) | #356 | already ours | `3d19246`, `src/device.c:1756-1765`. | 5 merge |
 | 22163661 | device: Set bNumFrameDescriptors for uncompressed and MJPEG formats | Nicolas Boichat (@drinkcat) | #355 | taken | Ours leaves the field at 0 (`src/device.c:1603-1608`, `src/device.c:1673-1677`). | 5 merge |
-| 8c2a7624 | device: Stop clobbering MJPEG bmFlags | Nicolas Boichat (@drinkcat) | #355 | taken and adapted | Our size repair reads the same storage as bits per pixel (`src/device.c:1711-1716`). Use the depth only for uncompressed formats with nonzero depth. Otherwise keep the width × height × 2 fallback. Merges without a conflict: change the repair in the same commit. Our diagnostics then print the MJPEG flags as bits per pixel (`src/diag.c:196`, `src/diag.c:319`), as upstream's do. | 5 merge |
+| 8c2a7624 | device: Stop clobbering MJPEG bmFlags | Nicolas Boichat (@drinkcat) | #355 | taken and adapted | Only MJPEG changes: its flags share storage with bits per pixel (`src/device.c:1711-1716`). Ignore that byte when repairing the size and print it as flags in both listings (`0ecbbb6`). | 5 merge |
 | 4d8dce30 | device: Skip UVC 1.5 encoding units instead of rejecting the device | Nicolas Boichat (@drinkcat) | #358 | taken | Ours refuses the whole camera (`src/device.c:1491-1492`). | 5 merge |
 | 708626f1 | init: Use DL_FOREACH_SAFE when closing open devices in uvc_exit | Nicolas Boichat (@drinkcat) | #363 | already ours | `71588db`, `src/init.c:151-153`. | 5 merge |
 | 518e75a7 | frame: Free frame buffers in uvc_free_frame() regardless of size | Nicolas Boichat (@drinkcat) | #366 | taken | Ours skips buffers of size 0 (`src/frame.c:95-98`). | 5 merge |
@@ -161,7 +163,7 @@ Check the clean changes below by hand, including how they interact with conflict
 | `src/device.c` | A comment says that nothing below `uvc_scan_control()` needs a device | Use the comment of `98c61878` | `7a000a65` |
 | `src/device.c` | The fallback for late descriptors uses `ep`, which is declared in a conflict. With our side alone it does not compile | Declare `ep` too | `71ec3388` |
 | `src/device.c`, `tests/` | Two of our lines, and six in our tests, keep the name `DW_TO_INT`, which does not compile | Rename them | `17a8cc96` |
-| `src/device.c` | MJPEG flags reach our frame size repair | Require both an uncompressed descriptor and nonzero `bBitsPerPixel` before using the depth | `8c2a7624` |
+| `src/device.c` | MJPEG flags reach our frame size repair | Ignore depth for MJPEG only | `8c2a7624` |
 | `src/device.c` | The status endpoint message becomes debug only | Restore ours | `5ae4bb8b`, `a6e73373` |
 | `include/libuvc/libuvc.h`, `src/device.c` | `bcdUVC` becomes `reserved`, and two comments call it reserved | Restore the name, remove the comments | `d4b7819d` |
 | `include/libuvc/libuvc.h`, `src/ctrl.c` | Power mode constants become 0 and 1 | Restore ours and translate when sending | `1e3d9ce9`, `3f8902b4` |
@@ -170,7 +172,7 @@ Check the clean changes below by hand, including how they interact with conflict
 | `CMakeLists.txt` | `LIBUVC_NUM_TRANSFER_BUFS` can be set from CMake | Keep only `LIBUVC_PACKETS_PER_TRANSFER_MAX` | `eb48fdbf` |
 | `CMakeLists.txt` | The install rules depend on `LIBUVC_INSTALL`, which is declared in a conflict. Without it nothing is installed, and CMake reports no error | Take the option too | `2b4a5e56` |
 | `CMakeLists.txt` | The minimum rises to 3.21 without a conflict. Keeping our side of the sanitizer conflict would retain a workaround for 3.1 (`CMakeLists.txt:48-53`) | Pass the sanitizer flags with `add_link_options()` instead of editing linker variables | `48bb9fb3`, `aa0c7891` |
-| `README.md` | The `LIBUVC_INSTALL` instructions land under “Device teardown contract” | Move them to the build section | `2b4a5e56` |
+| `README.md` | The `LIBUVC_INSTALL` and `LIBUVC_PACKETS_PER_TRANSFER_MAX` instructions land under “Device teardown contract” | Move both to the build section | `2b4a5e56`, `eb48fdbf` |
 | `README.md` | Describes `LIBUVC_NUM_TRANSFER_BUFS` as a build option | Remove that text | `eb48fdbf` |
 | `README.md` | Lists the Android example | Remove that entry | `61786a7c`, `ea71a295` |
 | `test/fuzz/README.md` | Says `crash-scan-streaming-oob` still crashes. Our lookup rejects the missing interface (`src/device.c:1522-1534`) | Describe it as a past failure and keep the input in the regression corpus | `59550983` |
@@ -238,7 +240,10 @@ State on 2026-12-21. None is merged in this sync.
 | The endpoint is matched before its packet size is read, interfaces are found by number | `2b64961`, `d41bce4`, `0179b3f` | `src/stream.c:1692-1712`, `src/stream.c:1443-1455`, `src/device.c:1522-1534` | Yes (#270) |
 | Short non-camera input terminals and broken still image descriptors do not refuse the camera | `0179b3f` | `src/device.c:1327-1336`, `src/device.c:1891-1900` | The terminals: yes |
 | Descriptor blocks that do not fit are refused, including a short tail | `ada082b` | `src/device.c:1239-1244`, `src/device.c:1544-1549` | No |
-| On close, every claimed interface is released, VideoControl last, after the status transfer stopped | `f3eda76`, `4a18081` | `src/device.c:2090-2136`, `src/device.c:2156-2168` | After #335 is settled |
+| Close stops the status transfer, then releases every claimed interface, including open streams, with VideoControl last. If the handle is kept, none are released | `f3eda76`, `4a18081`, `0ecbbb6` | `src/device.c:2090-2136`, `src/device.c:2156-2168`, `uvc_close()`, `uvc_stream_close()` | After #335 is settled |
+| Stream start refuses odd widths or heights for NV12, NV21, I420 and P010 | `0ecbbb6` | `uvc_stream_start()` | Yes |
+| A refused allocation preserves the output frame. Copying into a caller-owned frame leaks no metadata | `0ecbbb6` | `uvc_ensure_frame_size()`, `uvc_duplicate_frame()` | Yes |
+| Honor `DISABLE_JPEG` when the parent uses libjpeg and find Threads for the installed static library | `0ecbbb6` | `CMakeLists.txt`, `libuvcConfig.cmake` | Yes |
 | The kernel driver goes back when a claim fails | `4868e57` | `src/device.c:1104-1126` | No |
 | Helper that gives the driver back after a crash | `b3be8d9`, `7a81419` | `src/reattach_guard.c` | No |
 | No division by zero in the printed rates | `78b016e` | `src/diag.c:140-142` | No |
@@ -264,7 +269,8 @@ Git does not offer a dropped change again. Check every row here at the next sync
 | Short input terminal that is not a camera | Accepted from 6 bytes (`src/device.c:1327-1336`). | Refused below 15 bytes. | `665ac2ad` |
 | Broken still image descriptor | Ignored (`src/device.c:1891-1900`). | Refuses the camera. | `665ac2ad` |
 | Streaming interface lookup | By number (`src/device.c:1522-1530`). | The number is used as a position. | `665ac2ad`, `71ec3388` |
-| Frame size repair | For a missing size (`src/device.c:1706-1739`), use nonzero uncompressed depth only. Use width × height × 2 for zero depth, MJPEG and frame-based formats, even if the latter report a depth. | None. | `8c2a7624` |
+| Frame size repair | Only MJPEG changes. For a missing size use width × height × 2 for MJPEG. All other formats still use their reported depth, including frame-based formats, with the same width × height × 2 fallback for zero depth (`src/device.c:1706-1739`). | None. | `8c2a7624` |
+| MJPEG in both printed listings | Flags. | Bits per pixel. | `8c2a7624` |
 | Rate 0, or a step of 0, on an interval range | Skip rate 0. With step 0 only the minimum interval matches. If a range was passed over and no other frame matches, return `UVC_ERROR_INVALID_PARAM` (`src/stream.c:547-559`, `src/stream.c:585-589`, `src/stream.c:603`). | Rate 0 takes the shortest interval. A step of 0 allows the whole range. | `8e89bb09` |
 | Clock after a probe | Always from the VideoControl header (`src/stream.c:277-279`). | From the camera's probe answer. | `cf5b46df` |
 | Larger committed payload | Automatic requests accept it from step 7. Explicit requests refuse it (`src/stream.c:776-785`). | Always accepted. | `2dc815ec` |
@@ -275,7 +281,7 @@ Git does not offer a dropped change again. Check every row here at the next sync
 | Transfer count | Fixed storage, count set at run time (`src/stream.c:1551-1571`). | CMake variable. | `eb48fdbf` |
 | Unreadable status endpoint | Message on standard error (`src/device.c:409-412`). | Debug builds only. | `5ae4bb8b`, `a6e73373` |
 | Test and sanitizer options | `BUILD_TESTING` is our C suite, `LIBUVC_BUILD_GTEST` is upstream's, `LIBUVC_SANITIZE` selects the sanitizer. | `BUILD_TESTING` and `ENABLE_SANITIZERS`. | `aa0c7891` |
-| Upstream tests we change | Parser calls pass a device. The stream fixture sets `frame.library_owns_data`, because ours does not grow a buffer it does not own (`src/stream.c:1966-1967`), and `_uvc_populate_frame()` returns an error code (`src/stream.c:1915`). | As in `test/`. | `59550983`, `b0e9bc78` |
+| Upstream tests we change | Parser calls pass a device. The stream fixture sets `frame.library_owns_data`, because ours does not grow a buffer it does not own (`src/stream.c:1966-1967`), and checks that `_uvc_populate_frame()` succeeds (`src/stream.c:1915`). A new case in `test/test_stream.cc` checks the clamp when data crosses the frame size. | As in `test/`. | `59550983`, `b0e9bc78`, `051eeb64` |
 | Platforms and workflows | Linux only, our own workflows. | Also Android and macOS. | `61786a7c`, `47b19e7c`, `d56f2366`, `53982ebb` |
 
 ## Next upstream tag
