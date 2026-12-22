@@ -17,11 +17,102 @@ upstream change behaves differently here. For the upstream history, see
 - **License:** BSD-3-Clause, preserved verbatim (`LICENSE.txt`). CeraLive
   additions are also BSD-3-Clause.
 
-## Unreleased
+## ceralive-v0.0.10.1
 
-- CI treats warnings as errors with GCC and Clang and checks generated controls.
-  The extra warnings and statement-safe debug macros are based on
-  libuvc/libuvc#376 by Nicolas Boichat (@drinkcat), commit `743a729f`.
+Everything since `ceralive-v0.0.7.9`, including the merge of upstream v0.0.10. It is a
+candidate until the tag `ceralive-v0.0.10.1` exists. The first parts are a summary, and
+the details follow from "Merged upstream v0.0.10" on.
+
+### What changes for camera users
+
+- **Cameras that were refused can open:** UVC 1.5 cameras with an encoding unit, cameras
+  that list their streaming descriptors after the endpoint, cameras whose interface
+  numbers have gaps, and cameras that ask for a larger payload than they first offered.
+- **UVC 1.5 cameras get the longer setup request of their specification,** 48 bytes. There
+  is no second try with 34 bytes, so a camera that refuses 48 can't be set up.
+- **Damaged pictures are left out.** If the library sees that part of a picture was lost,
+  it does not deliver that picture.
+- **A compressed picture larger than the camera's own limit is dropped whole.** A camera
+  that states its limit too low loses every larger picture. A message on stderr names the
+  limit.
+- **A compressed camera that marks neither the end of a picture nor the start of the next
+  one delivers nothing,** and its stream is reported lost.
+- **A camera that can't start says why,** for example unplugged, busy or not permitted.
+  A running stream that keeps losing data, keeps stalling or has lost its last transfer is
+  reported as lost. A camera that just sends nothing is not.
+- **On Linux, the system gets its camera driver back** after a normal close, after a failed
+  claim, and, with the default build options, after the program was killed.
+
+### What changes for the capture plugin and other programs
+
+- The library is still `libuvc.so.0`, but the file is now `libuvc.so.0.0.10`. A package check
+  that names 0.0.7 has to change. H.264 is still 8 and H.265 still 9.
+- libusb 1.0.21 or newer is required, and CMake 3.21 or newer to build.
+- `uvc_stream_start()` and `uvc_start_streaming()` return the cause of a refused first
+  request, not always `UVC_ERROR_IO`. Treat every negative value as a failure.
+- `uvc_open()`, `uvc_init()` and the camera searches can return `UVC_ERROR_NO_MEM`. A search
+  that runs out of memory no longer looks like "no camera".
+- A typed control returns `UVC_ERROR_NOT_SUPPORTED` if the camera lacks the unit, and
+  `UVC_ERROR_IO` for an empty or short answer. Code that took an empty answer for success
+  now sees an error.
+- `uvc_get_stream_ctrl_format_size()` accepts a larger payload from the camera.
+  `uvc_probe_stream_ctrl()` still refuses one above the size it was given.
+- `uvc_get_stream_ctrl_format_size()` returns the claim's error if another program holds the
+  camera, and `UVC_ERROR_INVALID_PARAM` for a rate that an interval range can't answer.
+- A frame callback still receives only frames. A program that wants to hear about a lost
+  stream has to pass `UVC_STREAM_NOTIFY_LOSS` and then accept a NULL frame.
+- The MJPEG converters return `UVC_ERROR_OTHER` for a picture that is cut off. A program
+  that doesn't convert MJPEG is not affected.
+- The internal parsers that tests call, such as `uvc_scan_streaming()`, keep their
+  parameters.
+
+### Changed test expectations
+
+Of the 19 cases in `ceralive-v0.0.7.9`, only the simulated camera of the negotiation cases
+expects something else. The other rows change cases that were added after that tag.
+
+| Test | Before | Now | Our pull request |
+|---|---|---|---|
+| Simulated camera of the `negotiation` cases | A probe of 26 or 34 bytes, whatever the UVC version | Exactly 26, 34 or 48 bytes, by UVC version | #23 |
+| `teardown` cases that quarantine a handle | One interface is released when the handle is closed in the end | Every interface that it still holds is released | #21 |
+| Allocator of the `frame` cases | No request for 0 bytes | Allowed while a 0x0 picture is converted | #21 |
+| `frame.wire_bounds` | A compressed picture of 33 bytes with a limit of 32 is published as 32 | It is dropped | #25 |
+| `frame.spec_bulk`, `frame.spec_iso` | Reaching the limit ends a compressed picture | Only an EOF or a new frame ID does | #25 |
+| `frame.stream_lost`, rows l14 and l15 | The first compressed picture is published on size alone | It needs an EOF | #25 |
+| `frame.restart_inside`, row p20 | A compressed camera that marks no picture end delivers full-size pictures | It delivers none and is reported lost | #25 |
+| `frame.restart_inside`, row p19 | A refused start gives `UVC_ERROR_IO` for `LIBUSB_ERROR_IO` | It gives `UVC_ERROR_NO_MEM` for `LIBUSB_ERROR_NO_MEM` | #26 |
+| `mjpeg.broken_input` | A picture cut in its data gives an error or success | It gives an error | #31 |
+
+The rows of #25 still check the old result with raw pictures.
+
+### Cameras still unqualified
+
+All of them. The tests simulate USB, so nothing here shows how a physical camera behaves
+with this version. That includes cameras that worked with an earlier one:
+
+- DJI action cameras, the Osmo Pocket 3 among them
+- HDMI capture devices that present themselves as USB cameras
+- every other H.264, H.265, MJPEG or raw UVC camera
+
+Points to check on each one: the UVC version and the answer to a 48-byte request, the
+largest compressed picture against the stated limit, payload headers that are too short
+for their flags, the payload size that the camera commits, and its controls.
+
+### Credits
+
+Logins are those of GitHub. `docs/upstream/ledger-v0.0.10.md` has the commits and numbers.
+
+- **Upstream work that came in with v0.0.10:** @drinkcat, who revived upstream and did most
+  of it, @alperak, @Cloudef, @damijans, @ebachard, @jksiezni, @jschlatow, @r00t-, @rurban,
+  @soonwonjang and @wrouesnel. @Chake96 wrote a change that is in the history, but whose
+  result we don't keep.
+- **Upstream fixes that this fork already had:** @jamesfidell, @tore-espressif and
+  @yangyagami.
+- **Upstream pull requests behind earlier changes of ours:** @artyom-beilis (#293),
+  @NoahDorfman00 (#277), @pbodilis (#291) and @r00t- (#212).
+- **Reports:** @avilleret, @ChienliWang, @fbzhong, @hunterkiller11, @Jobians and
+  @platinum78.
+- **In this fork:** Paul Golmann (@pjeweb) fixed event handling after a reopen.
 
 ### Merged upstream v0.0.10
 
@@ -82,13 +173,17 @@ What stays different from upstream 0.0.10:
   `uvc_get_spec_version()`.
 - **An MJPEG picture of the wrong size is refused before it is decoded.** Upstream
   refuses it afterwards. By then a progressive picture had been read into memory for
-  the size it claims: 519 bytes that claim 4096x4096 took 49 MB.
+  the size it claims.
 - **An MJPEG frame whose output size does not fit in `size_t` is refused** with
   `UVC_ERROR_NO_MEM`. Upstream's size wraps to a small one. On a system with 32-bit
   sizes, the decoder then wrote past the end of the buffer.
 - **An MJPEG picture whose data ends early is refused** with `UVC_ERROR_OTHER`.
-  Upstream converts it and makes up the missing part. A picture that lacks only its
-  end marker, or has another oddity that loses nothing, still converts.
+  Upstream converts it and makes up the missing part. A complete picture that lacks only
+  its end marker still converts if it uses Huffman coding and is not lossless in several
+  scans. Without that marker, three kinds are refused even if nothing is missing, because
+  the decoder can't tell: arithmetic-coded pictures, lossless ones in several scans, and
+  progressive ones that stop before full precision. Extra bytes before the end marker,
+  wrong restart numbers and odd headers still convert.
 - Upstream's tests are built with `LIBUVC_BUILD_GTEST`, not `BUILD_TESTING`, and
   sanitizers with `LIBUVC_SANITIZE`, not `ENABLE_SANITIZERS`. The number of transfers
   is set at run time, not by CMake. The Android example is left out.
@@ -97,8 +192,6 @@ Our suite now covers the MJPEG decoder too, and CI builds and tests the library
 without JPEG. Damijan Skvarc (@damijans) wrote the BGR output (upstream #235, #236),
 Reini Urban (@rurban) the option to leave JPEG out (upstream #287), and Nicolas
 Boichat (@drinkcat) the size check and the tests that ours follow (upstream #323).
-
-Thanks to @drinkcat, who revived upstream and did most of this work.
 
 ### Changed
 
@@ -156,6 +249,10 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
 
 ### Added
 
+- **CI treats warnings as errors** with GCC and Clang and checks the generated controls.
+  The extra warnings and statement-safe debug macros are based on libuvc/libuvc#376 by
+  Nicolas Boichat (@drinkcat), commit `743a729f`.
+
 - **Opt-in loss reports for frame callbacks.** `libuvc.h` adds
   `UVC_STREAM_NOTIFY_LOSS` (0x02). Pass it as the flags of
   `uvc_start_streaming()` or `uvc_stream_start()`, and the frame callback is
@@ -195,10 +292,7 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
   executes none of them, and the kernel does not re-probe a UVC interface when
   usbfs's claim is dropped at fd-close, so both interfaces stay at
   `driver = NONE` indefinitely and only a manual `uvcvideo/bind` or a USB
-  unbind/bind recovers the camera. Measured on an RK3588 board with a DJI Osmo
-  Pocket 3: 10 kills across three unrelated holder processes, 10 wedges, none
-  self-recovering; the same processes stopped with `SIGTERM`, which lets
-  `uvc_close()` run, recovered 3/3.
+  unbind/bind recovers the camera.
 
   Nothing inside the dying process can fix that, because the defining property
   of the failure is that the dying process runs nothing. So the reattach now
@@ -248,7 +342,8 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
   `UVC_ERROR_INVALID_MODE`.
 - **Running out of memory leaves an output frame as it was.** The converters lost its
   old image block, and `uvc_duplicate_frame()` crashed when the metadata did not fit.
-  Both return `UVC_ERROR_NO_MEM` and the frame can be used again.
+  Both return `UVC_ERROR_NO_MEM` and the frame can be used again. The one exception is a
+  picture of 0 bytes, which can free the old block.
 - **`uvc_duplicate_frame()` leaks no metadata.** For an output that does not own its
   data, it allocated a block that nobody freed. It now copies the metadata only into a
   buffer of the caller that is large enough, and otherwise sets `metadata_bytes` to 0.
@@ -409,15 +504,8 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
   another SRT thread held that mutex at the instant of the guard's fork it was
   locked in the child with no thread left alive to release it.
 
-  Captured by attaching gdb to a stuck child on an RK3588 board:
-  `pthread_mutex_lock` ← `srt::CUDT::closeInternal` ← `CUDTUnited::cleanupAllSockets`
-  ← `CUDTUnited::cleanupAtFork` ← `fork` ← `uvc_reattach_guard_create`, with
-  `strace` showing an untimed `FUTEX_WAIT_PRIVATE`. `helper_main()` never ran, so
-  nothing was reattached **and** nothing was closed: the child kept the ~99
-  descriptors the fork had copied — the usbfs node, the ALSA capture device, the
-  MPP encoder — and ignored every `SIGTERM`, so the next run found its audio
-  device busy and its camera taken. systemd logged `Found left-over process …
-  in control group while starting unit` on essentially every restart.
+  `helper_main()` then never ran, so nothing was reattached, and the child kept every
+  descriptor the fork had copied.
 
   `uvc_reattach_guard_create()` now creates both processes with a raw `clone(2)`
   system call. `fork(2)` is defined as `clone(2)` with flags of just `SIGCHLD`,
@@ -435,10 +523,7 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
   device, a kernel racing the same interface — therefore left the interface
   bound to nothing, and nothing came back for it: `uvc_release_if()` skips any
   interface absent from `devh->claimed`, so the driver stayed off for the rest
-  of the process's life. No kill and no crash were involved. Measured on an
-  RK3588 board as a partial claim (`5-1:1.0=usbfs`, `5-1:1.1=NONE`) that
-  persisted **83 seconds** with nothing killed, ending in the watchdog cycle
-  that the reattach guard above exists to break.
+  of the process's life. No kill and no crash were involved.
 
   The window is wider in practice than the code suggests, because the claims are
   split across two moments: `uvc_open()` claims only the VideoControl interface,
@@ -459,14 +544,13 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
   armed so the helper repairs it once this process is gone. Same rule
   `uvc_release_if()` already applied.
 
-  Three new regression cases lock it down, all reproducing the defect first.
+  The claim cases of `libuvc.reattach.*` and `libuvc.claim.*` lock it down.
   With `LIBUVC_REATTACH_GUARD=OFF` the reattach on claim failure still runs; only
   the arm/disarm bookkeeping compiles out, so the `OFF` build gets the repair
   without the backstop.
 
 - **`uvc_close()` left the camera's kernel driver detached, so `/dev/videoN`
-  never came back.** Two independent teardown defects, both reproduced on a
-  Rockchip RK3588 board with a DJI Osmo Pocket 3:
+  never came back.** Two independent teardown defects:
 
   1. **The VideoControl status interrupt transfer was never stopped.**
      `uvc_open_internal()` submits it when the VideoControl interface carries a
@@ -478,7 +562,7 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
      claimed:
 
      ```
-     usb 5-1: usbfs: process 104350 (...) did not claim interface 0 before use
+     usbfs: process N (...) did not claim interface 0 before use
      ```
 
      usbfs re-claims the interface on that path, evicting the driver that had
@@ -504,13 +588,11 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
      VideoStreaming interfaces itself, so releasing control first made it log
      `No streaming interface found for terminal N` and register no video node.
 
-  Cameras whose VideoControl interface exposes no status endpoint (e.g. the RØDE
-  HDMI-to-USB-C) never submitted the transfer and are unaffected by (1); their
-  teardown is byte-identical.
+  A camera whose VideoControl interface has no status endpoint never submitted the
+  transfer and is unaffected by (1).
 
-  Covered by four new hardware-independent CTest cases
-  (`libuvc.teardown.*`) that `--wrap` the libusb entry points into an ordered
-  operation log and drive the real `uvc_close()`.
+  Covered by the hardware-independent `libuvc.teardown.*` cases, which `--wrap`
+  the libusb entry points into an ordered operation log and drive the real `uvc_close()`.
 
 - **Data race and use-after-free in the teardown fix above.** The stop path was
   correct in shape but not actually synchronized, and both defects are on the
@@ -556,18 +638,20 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
   real `uvc_close()` against a real libusb event thread over repeated iterations,
   by `libuvc.teardown.cancel_not_found_still_drains`, and by a new
   `LIBUVC_SANITIZE` CMake option with a CI job that fails on any ThreadSanitizer
-  report. On the pre-fix code TSan reports data races in `_uvc_status_callback()`
-  and `uvc_free_devh()`, a heap-use-after-free in `_uvc_status_callback()`, and a
-  destroy-of-a-locked-mutex in `uvc_free_devh()`.
+  report.
 
 - **Teardown release order is now covered on a generic interface layout.** The
   original cases all used VideoControl at interface 0 with at most one
-  VideoStreaming interface — the reproduction device's shape, which a release
-  loop that merely special-cased index 0 would also have satisfied.
+  VideoStreaming interface, a shape that a release loop which merely
+  special-cased index 0 would also have satisfied.
   `libuvc.teardown.sparse_interfaces_control_released_last` and
   `libuvc.teardown.high_index_interfaces_released` drive a nonzero VideoControl
   index with three scattered VideoStreaming interfaces, at low and high indices.
   No production change; the existing logic was already generic.
+
+## ceralive-v0.0.7.9
+
+### Fixed
 
 - **Reject inconsistent UVC descriptor lengths before parser dispatch.** The
   VideoControl and VideoStreaming descriptor scanners now return

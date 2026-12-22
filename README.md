@@ -50,6 +50,16 @@ CeraLive changes on top of upstream:
    requests 29.97 or 59.94 frames per second by its descriptor interval
    (additive). See "Exact frame intervals" below.
 
+6. **Only whole frames are published**: a frame with a lost payload, and a
+   compressed frame larger than the camera's own limit, are dropped. A stream that
+   keeps losing data is reported as lost. See "Frame delivery" below.
+
+7. **MJPEG pictures that are cut off are refused**: upstream converts them and makes
+   up the missing part. See "MJPEG conversion" below.
+
+No physical camera has been qualified with this version yet. `CHANGELOG.ceralive.md`
+says what to check.
+
 The library remains **BSD-3-Clause**; see `LICENSE.txt`. CeraLive additions are
 also BSD-3-Clause. No license change.
 
@@ -463,6 +473,21 @@ or begin again, and after any isochronous restart it may be anywhere, so nothing
 shows where its frames end: none are published, and the stream is reported
 lost. Reopen such a camera's stream instead of restarting it. Never reuse a
 closed handle, even if a late transfer completes.
+
+### MJPEG conversion
+
+`uvc_mjpeg2rgb()`, `uvc_mjpeg2bgr()` and `uvc_mjpeg2gray()` decode a picture only if its
+size is the frame's size. They return `UVC_ERROR_OTHER` for another size, for data that
+libjpeg can't decode and for a picture whose data ends early, and `UVC_ERROR_NO_MEM` if
+the output doesn't fit. `uvc_any2rgb()` and `uvc_any2bgr()` call the first two. After an
+error, don't use the output: part of the picture may have been written.
+
+A complete picture without an end marker converts if it uses Huffman coding and is not
+lossless in several scans. Without that marker, arithmetic-coded pictures, lossless
+pictures in several scans and progressive pictures that stop before full precision are
+refused, even if nothing is missing: the decoder can't tell. The `cut_off`,
+`broken_input` and `odd_pictures` cases cover this, except for lossless pictures, which
+no test covers.
 
 ### Sanitized builds
 
