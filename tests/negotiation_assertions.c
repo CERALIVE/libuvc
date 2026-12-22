@@ -59,6 +59,8 @@ static uint8_t last_format;
 static uint8_t last_frame;
 static unsigned char last_interval[4];
 static uint32_t max_payload, cur_payload; /* reported by GET_MAX and GET_CUR */
+static uint32_t proposed;
+static int max_result, allocations;
 static uint8_t last_hint;
 static int detaches, claims, attaches, claim_result;
 
@@ -67,6 +69,12 @@ enum answer {
   ECHO, OTHER_FORMAT, OTHER_FRAME, OTHER_INTERVAL, ZERO_INTERVAL, EMPTY
 };
 static enum answer answer;
+
+struct libusb_transfer *__wrap_libusb_alloc_transfer(int packets) {
+  (void) packets;
+  ++allocations;
+  return NULL;
+}
 
 int __wrap_libusb_detach_kernel_driver(libusb_device_handle *h, int i) {
   (void) h;
@@ -108,6 +116,7 @@ int __wrap_libusb_control_transfer(libusb_device_handle *device_handle,
     if (mode == MOCK_SET_ERROR)
       return LIBUSB_ERROR_PIPE;
     last_hint = data[0];
+    proposed = DW_TO_UINT32(data + 22);
     last_format = data[2];
     last_frame = data[3];
     memcpy(last_interval, data + 4, sizeof(last_interval));
@@ -137,6 +146,8 @@ int __wrap_libusb_control_transfer(libusb_device_handle *device_handle,
         INT_TO_DW((answer == OTHER_INTERVAL ? 400000 : 0), data + 4);
       }
     }
+    if (request == UVC_GET_MAX && max_result < length)
+      return max_result;
     return length;
   }
   unexpected_call = 1;
@@ -151,6 +162,8 @@ static void reset_mock(enum mock_mode selected_mode) {
   last_frame = 0;
   memset(last_interval, 0, sizeof(last_interval));
   max_payload = cur_payload = 0;
+  max_result = 48;
+  proposed = allocations = 0;
   last_hint = 0;
   detaches = claims = attaches = claim_result = 0;
   answer = ECHO;
@@ -193,6 +206,116 @@ static void make_graph(uvc_device_handle_t *devh, uvc_device_info_t *info,
     frames[i].wHeight = 1080;
     frames[i].intervals = intervals[i];
   }
+}
+
+static int check_explicit_empty(void) {
+  uvc_device_info_t info = {0};
+  uvc_device_handle_t devh = {.info = &info};
+  uvc_stream_ctrl_t ctrl = {.bInterfaceNumber = 2, .bFormatIndex = 4,
+      .bFrameIndex = 1, .dwFrameInterval = 333667, .dwMaxPayloadTransferSize = 3072};
+
+  reset_mock(MOCK_SUCCESS);
+  answer = EMPTY;
+  CHECK(uvc_probe_stream_ctrl(&devh, &ctrl) == UVC_SUCCESS);
+  CHECK(!unexpected_call && call_count == 2 && proposed == 3072);
+  CHECK(ctrl.dwFrameInterval == 333667);
+  CHECK(ctrl.dwMaxPayloadTransferSize == 3072);
+  return EXIT_SUCCESS;
+}
+
+static int check_payload_sizes(void) {
+  static const struct { uint32_t max, cur, expected; } rows[] = {
+    {944, 6144, 6144}, {384, 5120, 5120}, {800, 3072, 3072},
+    {3072, 1024, 1024}, {0, 800, 800}, {3072, 0, 3072}, {800, 800, 800}
+  };
+  uvc_device_handle_t devh;
+  uvc_device_info_t info;
+  uvc_streaming_interface_t stream_if;
+  uvc_format_desc_t formats[2];
+  uvc_frame_desc_t frames[2];
+  uvc_stream_ctrl_t ctrl = {0};
+
+  make_graph(&devh, &info, &stream_if, formats, frames);
+  for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+    reset_mock(MOCK_SUCCESS);
+    max_payload = rows[i].max;
+    cur_payload = rows[i].cur;
+    CHECK(uvc_get_stream_ctrl_format_size(&devh, &ctrl, UVC_FRAME_FORMAT_H264,
+                                          1920, 1080, 30) == UVC_SUCCESS);
+    CHECK(!unexpected_call && proposed == max_payload);
+    CHECK(ctrl.dwMaxPayloadTransferSize == rows[i].expected);
+  }
+  for (answer = OTHER_FORMAT; answer <= OTHER_FRAME; ++answer)
+    CHECK(uvc_get_stream_ctrl_format_size(&devh, &ctrl, UVC_FRAME_FORMAT_H264,
+                                          1920, 1080, 30) == UVC_ERROR_INVALID_MODE);
+  reset_mock(MOCK_SUCCESS);
+  ctrl.dwMaxPayloadTransferSize = 3072;
+  cur_payload = 3073;
+  CHECK(uvc_probe_stream_ctrl(&devh, &ctrl) == UVC_ERROR_INVALID_MODE);
+  CHECK(!unexpected_call && proposed == 3072 && ctrl.dwMaxPayloadTransferSize == 3073);
+  return EXIT_SUCCESS;
+}
+
+static int check_unknown_max(void) {
+  const int results[] = {LIBUSB_ERROR_PIPE, 0, 25};
+  uvc_device_handle_t devh;
+  uvc_device_info_t info;
+  uvc_streaming_interface_t stream_if;
+  uvc_format_desc_t formats[2];
+  uvc_frame_desc_t frames[2];
+
+  make_graph(&devh, &info, &stream_if, formats, frames);
+  for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); ++i) {
+    for (int exact = 0; exact <= 1; ++exact) {
+      uvc_stream_ctrl_t ctrl = {.dwMaxPayloadTransferSize = 384};
+      reset_mock(MOCK_SUCCESS);
+      max_result = results[i];
+      max_payload = 944;
+      cur_payload = 6144;
+      uvc_error_t result = exact
+          ? uvc_get_stream_ctrl_format_size_interval(&devh, &ctrl, UVC_FRAME_FORMAT_H264,
+                                                      1920, 1080, 333333)
+          : uvc_get_stream_ctrl_format_size(&devh, &ctrl, UVC_FRAME_FORMAT_H264,
+                                             1920, 1080, 30);
+      CHECK(!unexpected_call && call_count == 3 && proposed == 0);
+      CHECK(result == UVC_SUCCESS && ctrl.dwMaxPayloadTransferSize == 6144);
+    }
+  }
+  return EXIT_SUCCESS;
+}
+
+static int check_payload_start(void) {
+  uvc_device_handle_t devh;
+  uvc_device_info_t info;
+  uvc_streaming_interface_t stream_if;
+  uvc_format_desc_t formats[2];
+  uvc_frame_desc_t frames[2];
+  struct libusb_endpoint_descriptor ep = {.bEndpointAddress = 0x81, .wMaxPacketSize = 1024};
+  struct libusb_interface_descriptor alts[] = {
+    {.bInterfaceNumber = 2},
+    {.bInterfaceNumber = 2, .bAlternateSetting = 1, .bNumEndpoints = 1, .endpoint = &ep}
+  };
+  struct libusb_interface iface = {.altsetting = alts, .num_altsetting = 2};
+  struct libusb_config_descriptor config = {.bNumInterfaces = 1, .interface = &iface};
+  uvc_stream_handle_t stream = {.devh = &devh, .stream_if = &stream_if};
+
+  make_graph(&devh, &info, &stream_if, formats, frames);
+  info.config = &config;
+  stream_if.bEndpointAddress = 0x81;
+  frames[0].dwMaxVideoFrameBufferSize = 8192;
+  for (int large = 0; large <= 1; ++large) {
+    reset_mock(MOCK_SUCCESS);
+    max_payload = large ? 944 : 0;
+    cur_payload = large ? 6144 : 0;
+    CHECK(uvc_get_stream_ctrl_format_size(&devh, &stream.cur_ctrl, UVC_FRAME_FORMAT_H264,
+                                          1920, 1080, 30) == UVC_SUCCESS);
+    CHECK(!unexpected_call && stream.cur_ctrl.dwMaxPayloadTransferSize == cur_payload);
+    CHECK(!pthread_mutex_init(&stream.cb_mutex, NULL));
+    uvc_error_t result = uvc_stream_start(&stream, NULL, NULL, 0);
+    CHECK(!pthread_mutex_destroy(&stream.cb_mutex));
+    CHECK(result == UVC_ERROR_INVALID_MODE && !allocations);
+  }
+  return EXIT_SUCCESS;
 }
 
 static int check_selection(enum uvc_frame_format format, uint8_t expected_index) {
@@ -713,6 +836,14 @@ int main(int argc, char **argv) {
   int rows;
 
   CHECK(argc == 3 && strcmp(argv[1], "--case") == 0);
+  if (!strcmp(argv[2], "payload_commit_explicit_empty"))
+    return check_explicit_empty();
+  if (!strcmp(argv[2], "payload_commit_sizes"))
+    return check_payload_sizes();
+  if (!strcmp(argv[2], "payload_commit_unknown_max"))
+    return check_unknown_max();
+  if (!strcmp(argv[2], "payload_commit_start"))
+    return check_payload_start();
   if (strcmp(argv[2], "h264") == 0)
     return check_selection(UVC_FRAME_FORMAT_H264, 4);
   if (strcmp(argv[2], "h265") == 0)

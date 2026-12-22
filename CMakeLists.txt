@@ -264,6 +264,8 @@ if(BUILD_TESTING)
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_get_device_descriptor -Wl,--wrap=uvc_get_device_descriptor -Wl,--wrap=libusb_get_device_list -Wl,--wrap=libusb_free_device_list -Wl,--wrap=libusb_get_config_descriptor -Wl,--wrap=libusb_free_config_descriptor -Wl,--wrap=malloc -Wl,--wrap=realloc -Wl,--wrap=free")
 
   set_property(TARGET uvc_negotiation_assertions APPEND_STRING
+    PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_alloc_transfer")
+  set_property(TARGET uvc_negotiation_assertions APPEND_STRING
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_control_transfer -Wl,--wrap=libusb_detach_kernel_driver -Wl,--wrap=libusb_claim_interface -Wl,--wrap=libusb_attach_kernel_driver -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/02-link.map")
   set_property(TARGET uvc_transfer_assertions APPEND_STRING
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_submit_transfer -Wl,--wrap=libusb_free_transfer -Wl,--wrap=free")
@@ -325,6 +327,7 @@ if(BUILD_TESTING)
     libuvc.descriptor.scanner_vc_zero
     PROPERTIES TIMEOUT 2)
   foreach(case_name h264 h265 near_match probe_set_error probe_get_error
+      payload_commit_explicit_empty payload_commit_sizes payload_commit_unknown_max payload_commit_start
       interface_fallback exact_interval exact_refusal exact_competing exact_readback
       exact_set_error exact_get_error integer_rates integer_refusal
       null_format_id format_ids)

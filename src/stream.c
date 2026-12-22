@@ -78,8 +78,9 @@ static uvc_streaming_interface_t *_uvc_get_stream_if(uvc_device_handle_t *devh, 
 static uvc_stream_handle_t *_uvc_get_stream_by_interface(uvc_device_handle_t *devh, int interface_idx);
 static uvc_frame_desc_t *_uvc_find_frame_desc_stream_if(uvc_streaming_interface_t *stream_if,
     uint16_t format_id, uint16_t frame_id);
+enum probe_policy { PROBE_AUTOMATIC, PROBE_EXPLICIT, PROBE_EXACT_INTERVAL };
 static uvc_error_t _uvc_probe_exchange(uvc_device_handle_t *devh, uvc_stream_ctrl_t *ctrl,
-    uint32_t unanswered);
+    enum probe_policy policy);
 
 struct format_table_entry {
   enum uvc_frame_format format;
@@ -289,6 +290,8 @@ uvc_error_t uvc_query_stream_ctrl(
 
   /* now decode following a GET transfer */
   if (req != UVC_SET_CUR) {
+    if (req == UVC_GET_MAX && err < 26)
+      return UVC_ERROR_IO;
     ctrl->bmHint = SW_TO_SHORT(buf);
     ctrl->bFormatIndex = buf[2];
     ctrl->bFrameIndex = buf[3];
@@ -325,6 +328,12 @@ uvc_error_t uvc_query_stream_ctrl(
   }
 
   return UVC_SUCCESS;
+}
+
+/* GET_MAX is optional. Never resend an earlier attempt's payload. */
+static void _uvc_get_stream_max(uvc_device_handle_t *devh, uvc_stream_ctrl_t *ctrl) {
+  *ctrl = (uvc_stream_ctrl_t){.bInterfaceNumber = ctrl->bInterfaceNumber};
+  uvc_query_stream_ctrl(devh, ctrl, 1, UVC_GET_MAX);
 }
 
 /** @internal
@@ -612,8 +621,7 @@ uvc_error_t uvc_get_stream_ctrl_format_size(
         uvc_error_t claimed = uvc_claim_if(devh, ctrl->bInterfaceNumber);
         if (claimed != UVC_SUCCESS)
           return claimed;
-        /* get the max values */
-        uvc_query_stream_ctrl( devh, ctrl, 1, UVC_GET_MAX);
+        _uvc_get_stream_max(devh, ctrl);
 
         if (frame->intervals) {
           for (interval = frame->intervals; *interval; ++interval) {
@@ -652,7 +660,7 @@ uvc_error_t uvc_get_stream_ctrl_format_size(
   return passed_over ? UVC_ERROR_INVALID_PARAM : UVC_ERROR_INVALID_MODE;
 
 found:
-  return uvc_probe_stream_ctrl(devh, ctrl);
+  return _uvc_probe_exchange(devh, ctrl, PROBE_AUTOMATIC);
 }
 
 /** @internal
@@ -756,15 +764,15 @@ uvc_error_t uvc_get_stream_ctrl_format_size_interval(
   if (result != UVC_SUCCESS)
     return result;
 
-  /* Optional, as for whole rates: it sets the largest payload to accept. */
-  uvc_query_stream_ctrl(devh, ctrl, 1, UVC_GET_MAX);
+  /* Only a complete GET_MAX sets a ceiling for an exact request. */
+  _uvc_get_stream_max(devh, ctrl);
 
   ctrl->bmHint = (1 << 0); /* don't negotiate interval */
   ctrl->bFormatIndex = found->parent->bFormatIndex;
   ctrl->bFrameIndex = found->bFrameIndex;
   ctrl->dwFrameInterval = interval_100ns;
 
-  return _uvc_probe_exchange(devh, ctrl, 0);
+  return _uvc_probe_exchange(devh, ctrl, PROBE_EXACT_INTERVAL);
 }
 
 /** Get a negotiated still control block for some common parameters.
@@ -822,29 +830,17 @@ uvc_error_t uvc_get_still_ctrl_format_size(
     return uvc_probe_still_ctrl(devh, still_ctrl);
 }
 
-static int _uvc_stream_params_negotiated(
-  uvc_stream_ctrl_t *required,
-  uvc_stream_ctrl_t *actual) {
-    return required->bFormatIndex == actual->bFormatIndex &&
-    required->bFrameIndex == actual->bFrameIndex &&
-    /* Backport upstream 047920b (#273): the #178 equality check was too strict.
-     * Some HighSpeed USB cameras return a smaller Max payload than requested. */
-    (!required->dwMaxPayloadTransferSize ||
-     required->dwMaxPayloadTransferSize >= actual->dwMaxPayloadTransferSize);
-}
-
 /** @internal
  * Negotiate streaming parameters with the device
  *
  * @param[in] devh UVC device
  * @param[in,out] ctrl Control block
- * @param[in] unanswered Interval to hand back if the camera's answer is empty,
- *             which leaves the control block as it was
+ * @param[in] policy Only automatic selection treats GET_MAX as a proposal.
  */
 static uvc_error_t _uvc_probe_exchange(
     uvc_device_handle_t *devh,
     uvc_stream_ctrl_t *ctrl,
-    uint32_t unanswered) {
+    enum probe_policy policy) {
   uvc_stream_ctrl_t required_ctrl = *ctrl;
   uvc_error_t result;
 
@@ -852,12 +848,16 @@ static uvc_error_t _uvc_probe_exchange(
   if (result != UVC_SUCCESS)
     return result;
 
-  ctrl->dwFrameInterval = unanswered;
+  if (policy == PROBE_EXACT_INTERVAL)
+    ctrl->dwFrameInterval = 0; /* Report an unanswered interval to the caller. */
   result = uvc_query_stream_ctrl(devh, ctrl, 1, UVC_GET_CUR);
   if (result != UVC_SUCCESS)
     return result;
 
-  if(!_uvc_stream_params_negotiated(&required_ctrl, ctrl)) {
+  if (required_ctrl.bFormatIndex != ctrl->bFormatIndex ||
+      required_ctrl.bFrameIndex != ctrl->bFrameIndex ||
+      (policy != PROBE_AUTOMATIC && required_ctrl.dwMaxPayloadTransferSize &&
+       ctrl->dwMaxPayloadTransferSize > required_ctrl.dwMaxPayloadTransferSize)) {
     UVC_DEBUG("Unable to negotiate streaming format");
     return UVC_ERROR_INVALID_MODE;
   }
@@ -883,7 +883,7 @@ static uvc_error_t _uvc_probe_exchange(
 uvc_error_t uvc_probe_stream_ctrl(
     uvc_device_handle_t *devh,
     uvc_stream_ctrl_t *ctrl) {
-  return _uvc_probe_exchange(devh, ctrl, ctrl->dwFrameInterval);
+  return _uvc_probe_exchange(devh, ctrl, PROBE_EXPLICIT);
 }
 
 /** @internal
