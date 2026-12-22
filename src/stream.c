@@ -447,7 +447,8 @@ static int stream_has_transfers(uvc_stream_handle_t *strmh) {
 /** @brief Reconfigure stream with a new stream format.
  * @ingroup streaming
  *
- * Only a stopped, drained stream may change its buffer bounds.
+ * Only a stopped, drained stream may change its buffer bounds. On success, a
+ * frame that no poll has returned yet is dropped.
  *
  * @param[in] strmh Stream handle
  * @param[in] ctrl Control block, processed using {uvc_probe_stream_ctrl} or
@@ -482,31 +483,38 @@ uvc_error_t uvc_stream_ctrl(uvc_stream_handle_t *strmh, uvc_stream_ctrl_t *ctrl)
     return ret;
   }
 
+  /* A poll that the stop woke may still be copying the held frame. If it gets
+   * the lock only after this, it must find nothing new: the held frame belongs
+   * to the old control, even if the buffers are large enough for the new one. */
+  pthread_mutex_lock(&strmh->cb_mutex);
   if (out) {
     free(strmh->outbuf);
     free(strmh->holdbuf);
     strmh->outbuf = out;
     strmh->holdbuf = hold;
-    strmh->got_bytes = strmh->hold_bytes = 0;
-    strmh->meta_got_bytes = strmh->meta_hold_bytes = 0;
-    strmh->hold_seq = 0;
+    strmh->got_bytes = strmh->meta_got_bytes = 0;
   }
+  strmh->hold_bytes = strmh->meta_hold_bytes = 0;
+  strmh->hold_seq = strmh->last_polled_seq = 0;
   strmh->cur_ctrl = *ctrl;
+  pthread_mutex_unlock(&strmh->cb_mutex);
   return UVC_SUCCESS;
 }
 
 /** @brief Gets current stream control block
  * @ingroup streaming
  *
- * This may be executed whether or not the stream is running.
+ * This may be executed whether or not the stream is running, on any thread and
+ * in a frame callback.
  *
  * @param[in] strmh Stream handle
  * @param[out] ctrl Current control block
  */
 uvc_error_t uvc_stream_get_current_ctrl(uvc_stream_handle_t *strmh, uvc_stream_ctrl_t *ctrl) {
-
-    *ctrl = strmh->cur_ctrl;
-    return UVC_SUCCESS;
+  pthread_mutex_lock(&strmh->cb_mutex);
+  *ctrl = strmh->cur_ctrl;
+  pthread_mutex_unlock(&strmh->cb_mutex);
+  return UVC_SUCCESS;
 }
 
 /** @internal

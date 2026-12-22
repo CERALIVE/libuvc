@@ -93,6 +93,31 @@ static void pause_once(int *point) {
     rendezvous();
   }
 }
+
+/* Set for a poll that is scheduled late: it was woken, but does not get
+ * cb_mutex back before the test's next rendezvous. */
+static _Thread_local int wakes_late;
+/* uvc_stream_ctrl() meets such a poll. 1: when the camera has the new control,
+ * let the poll go on until it is about to copy. 2: let it copy once the old
+ * buffer is freed or the resize asks for cb_mutex, whichever comes first.
+ * 3, only with wakes_at_lock: the camera has the new control, but let the poll
+ * go on only when uvc_stream_ctrl() asks for cb_mutex. */
+static int resizing, wakes_at_lock, freed_in_copy;
+static void meet_poll(void) {
+  resizing = 1;
+  rendezvous(); /* The poll gets cb_mutex back. */
+  rendezvous(); /* It is about to copy. */
+  resizing = 2;
+}
+static void meet_copy(int freed) {
+  resizing = 0;
+  freed_in_copy = freed;
+  rendezvous();
+  if (freed) { /* The poll copies before the new buffer takes the old one's place. */
+    CHECK(!__real_pthread_mutex_lock(&dev.streams->cb_mutex));
+    CHECK(!__real_pthread_mutex_unlock(&dev.streams->cb_mutex));
+  }
+}
 /* A restart resets the held frame only under cb_mutex: whoever takes the
  * lock must find it as the last unlock left it. */
 struct held_view { size_t v[7]; };
@@ -130,6 +155,10 @@ int __wrap_pthread_mutex_lock(pthread_mutex_t *m) {
     stopping->running = 0;
     stopping = NULL;
   }
+  if (resizing == 3 && m == &dev.streams->cb_mutex)
+    meet_poll();
+  if (resizing == 2 && m == &dev.streams->cb_mutex)
+    meet_copy(0);
   return __real_pthread_mutex_lock(m);
 }
 
@@ -216,6 +245,10 @@ static int empty_conversion; /* A converter asks for the 0 bytes of a 0x0 pictur
 
 void *__wrap_realloc(void *old, size_t n) {
   CHECK(n || empty_conversion);
+  if (resizing) { /* The poll owns cb_mutex, and copies after this. */
+    rendezvous();
+    rendezvous();
+  }
   if (refuse(&fail_alloc)) {
     if (expected_refusal) {
       CHECK(old == expected_refusal);
@@ -238,6 +271,7 @@ void *__wrap_calloc(size_t n, size_t size) {
 }
 
 void __wrap_free(void *p) {
+  int held = resizing == 2 && p == dev.streams->holdbuf;
   for (size_t i = 0; i < live; ++i) {
     if (extents[i].ptr == p) {
       extents[i] = extents[--live];
@@ -247,6 +281,8 @@ void __wrap_free(void *p) {
   if (p)
     --buffers;
   __real_free(p);
+  if (held)
+    meet_copy(1);
 }
 
 int __wrap_pthread_mutex_init(pthread_mutex_t *m, const pthread_mutexattr_t *a) {
@@ -302,6 +338,10 @@ int __wrap_libusb_control_transfer(libusb_device_handle *h, uint8_t type,
     if (refuse(&reject_commit))
       return LIBUSB_ERROR_IO;
   }
+  if (resizing && wakes_at_lock)
+    resizing = 3;
+  else if (resizing)
+    meet_poll();
   return length;
 }
 
@@ -502,8 +542,16 @@ static void (*on_wait)(uvc_stream_handle_t *);
 int __wrap_pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {
   if (awaited)
     falls_asleep();
-  if (!waiting)
-    return __real_pthread_cond_wait(c, m);
+  if (!waiting) {
+    int rc = __real_pthread_cond_wait(c, m);
+    if (wakes_late) {
+      wakes_late = 0;
+      CHECK(!pthread_mutex_unlock(m));
+      rendezvous();
+      CHECK(!pthread_mutex_lock(m));
+    }
+    return rc;
+  }
   CHECK(c == &waiting->cb_cond && ++waits <= (replay ? 7 : 2));
   CHECK(!pthread_mutex_unlock(m));
   if (on_wait)
@@ -3002,6 +3050,23 @@ static void *sleep_in_poll(void *arg) {
   return NULL;
 }
 
+static void *wake_late_in_poll(void *arg) {
+  wakes_late = 1;
+  return sleep_in_poll(arg);
+}
+
+/* Starts a poll on its own thread and returns once it sleeps. */
+static pthread_t start_sleeper(void *(*poll)(void *), struct sleeper *p) {
+  pthread_t thread;
+  awaited = 1;
+  CHECK(!pthread_create(&thread, NULL, poll, p));
+  CHECK(!pthread_mutex_lock(&p->s->cb_mutex));
+  while (awaited)
+    CHECK(!__real_pthread_cond_wait(&asleep, &p->s->cb_mutex));
+  CHECK(!pthread_mutex_unlock(&p->s->cb_mutex));
+  return thread;
+}
+
 static void *late_poll(void *arg) {
   pause_before_lock = 1;
   return sleep_in_poll(arg);
@@ -3052,15 +3117,9 @@ static void stop_order(int iso, int poll, int stop_first) {
 static void gone_asleep(int iso, int timed, int stop) {
   uvc_stream_handle_t *s = start_stream(iso);
   struct sleeper p = {s, timed ? 1000000 : 0, UVC_ERROR_OTHER, &s->frame};
-  pthread_t thread;
   if (!stop)
     unplug();
-  awaited = 1;
-  CHECK(!pthread_create(&thread, NULL, sleep_in_poll, &p));
-  CHECK(!pthread_mutex_lock(&s->cb_mutex));
-  while (awaited)
-    CHECK(!__real_pthread_cond_wait(&asleep, &s->cb_mutex));
-  CHECK(!pthread_mutex_unlock(&s->cb_mutex));
+  pthread_t thread = start_sleeper(sleep_in_poll, &p);
   if (stop) {
     cancellations = 0;
     stop_completes = 1;
@@ -3072,6 +3131,96 @@ static void gone_asleep(int iso, int timed, int stop) {
   CHECK(!pthread_join(thread, NULL) && !transfers);
   CHECK(p.result == (stop ? UVC_SUCCESS : UVC_ERROR_IO) && !p.f);
   CHECK(s->lost == !stop);
+  close_stream(s);
+}
+
+/* A poll that a stop has woken can get cb_mutex back only after
+ * uvc_stream_ctrl() has found the stream stopped and drained. If it comes before
+ * the new control, it still copies the last picture under the old mode, and the
+ * old buffers must outlive the copy. If it comes after, no picture is held any
+ * more: neither one that was polled before, nor one that no poll has returned,
+ * which would get the size of the new mode. AT_LOCK is the last moment before
+ * the new control: the poll comes as uvc_stream_ctrl() asks for cb_mutex to store
+ * it, and must not see any of it yet. With other_mode the new control has a
+ * wider frame of the same maximum size, so the buffers stay. */
+enum late_order { AFTER_CONTROL, IN_COPY, AT_LOCK };
+static void late_control(enum late_order order, int other_mode) {
+  int in_copy = order != AFTER_CONTROL;
+  uvc_frame_desc_t *narrow = dev.info->stream_ifs->format_descs->frame_descs;
+  uvc_frame_desc_t wide = *narrow;
+  wide.bFrameIndex = 2;
+  wide.wWidth = 2 * narrow->wWidth;
+  narrow->next = &wide;
+  uvc_stream_handle_t *s = start_stream(0);
+  struct sleeper p = {s, 0, UVC_ERROR_OTHER, &s->frame};
+  uvc_stream_ctrl_t next = ctrl;
+  if (other_mode)
+    next.bFrameIndex = wide.bFrameIndex;
+  else
+    next.dwMaxVideoFrameSize *= 2;
+  int unpolled = in_copy || other_mode;
+  alarm(3);
+  CHECK(!pthread_barrier_init(&gate, NULL, 2));
+  if (!unpolled) {
+    send_packet(UVC_STREAM_EOF, 11);
+    picture(s, 1, 11);
+  }
+  pthread_t thread = start_sleeper(wake_late_in_poll, &p);
+  if (unpolled)
+    send_packet(UVC_STREAM_EOF, 11);
+  cancellations = 0;
+  stop_completes = 1;
+  CHECK(uvc_stream_stop(s) == UVC_SUCCESS && !transfers);
+  stop_completes = 0;
+  resizing = in_copy;
+  wakes_at_lock = order == AT_LOCK;
+  CHECK(uvc_stream_ctrl(s, &next) == UVC_SUCCESS && !resizing);
+  if (!in_copy)
+    rendezvous(); /* The poll gets cb_mutex back. */
+  CHECK(!pthread_join(thread, NULL));
+  CHECK(!freed_in_copy);
+  CHECK(p.result == UVC_SUCCESS);
+  if (in_copy) {
+    check_picture(p.f, 1, 11);
+    CHECK(p.f->width == narrow->wWidth);
+  } else {
+    CHECK(!p.f);
+  }
+  CHECK(s->cur_ctrl.dwMaxVideoFrameSize == next.dwMaxVideoFrameSize);
+  CHECK(s->cur_ctrl.bFrameIndex == next.bFrameIndex);
+  CHECK(!s->hold_seq && !s->hold_bytes && !s->meta_hold_bytes);
+  CHECK(!pthread_barrier_destroy(&gate));
+  alarm(0);
+  close_stream(s);
+  narrow->next = NULL;
+}
+
+struct ctrl_reader { uvc_stream_handle_t *s; uvc_stream_ctrl_t read; };
+static void *read_ctrl(void *arg) {
+  struct ctrl_reader *r = arg;
+  CHECK(uvc_stream_get_current_ctrl(r->s, &r->read) == UVC_SUCCESS);
+  return NULL;
+}
+
+/* Another thread reads the settings while uvc_stream_ctrl() replaces them, and
+ * gets the old or the new ones whole. Only cb_mutex orders the two, so without it
+ * ThreadSanitizer reports a race whichever comes first. */
+static void current_ctrl(void) {
+  uvc_stream_handle_t *s = open_stream();
+  struct ctrl_reader r = {.s = s};
+  uvc_stream_ctrl_t next = ctrl;
+  pthread_t thread;
+  next.bFrameIndex = 2;
+  next.dwMaxVideoFrameSize *= 2;
+  CHECK(!pthread_create(&thread, NULL, read_ctrl, &r));
+  CHECK(uvc_stream_ctrl(s, &next) == UVC_SUCCESS);
+  CHECK(!pthread_join(thread, NULL));
+  const uvc_stream_ctrl_t *whole = r.read.bFrameIndex == next.bFrameIndex ? &next : &ctrl;
+  CHECK(r.read.bFrameIndex == whole->bFrameIndex);
+  CHECK(r.read.dwMaxVideoFrameSize == whole->dwMaxVideoFrameSize);
+  read_ctrl(&r);
+  CHECK(r.read.bFrameIndex == next.bFrameIndex);
+  CHECK(r.read.dwMaxVideoFrameSize == next.dwMaxVideoFrameSize);
   close_stream(s);
 }
 
@@ -4947,6 +5096,19 @@ int main(int argc, char **argv) {
     }
   } else if (lookup_rows(name) || claim_rows(name) || gone_named(name)) {
     ; /* ran */
+  } else if (!strcmp(name, "resize_in_copy")) {
+    late_control(IN_COPY, 0);
+  } else if (!strcmp(name, "resize_before_wake")) {
+    late_control(AFTER_CONTROL, 0);
+  } else if (!strcmp(name, "resize_poll")) {
+    late_control(IN_COPY, 0);
+    late_control(AFTER_CONTROL, 0);
+  } else if (!strcmp(name, "mode_poll")) {
+    late_control(AFTER_CONTROL, 1);
+    late_control(IN_COPY, 1);
+    late_control(AT_LOCK, 1);
+  } else if (!strcmp(name, "current_ctrl")) {
+    current_ctrl();
   } else if (!strcmp(name, "stream_interface")) {
     stream_interface();
   } else if (!strcmp(name, "frame_source")) {
