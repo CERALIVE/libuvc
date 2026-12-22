@@ -35,12 +35,12 @@ jobs:
           mkdir -p "$result_dir"
           printf 'os=%s\nstatus=started\n' "${{ matrix.os }}" > "$result_dir/status.txt"
 
+      # The runner image already has the compilers, CMake, pkg-config and jq.
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y \
-            build-essential cmake pkg-config \
-            libusb-1.0-0-dev libjpeg-dev ccache jq
+          sudo apt-get install -y libusb-1.0-0-dev libjpeg-dev ccache
+          cmake --version
 
       - name: Record compiler identity
         id: compiler
@@ -306,8 +306,8 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y \
-            build-essential cmake pkg-config libusb-1.0-0-dev libjpeg-dev
+          sudo apt-get install -y libusb-1.0-0-dev libjpeg-dev
+          cmake --version
 
       - name: Configure with -fsanitize=thread
         run: |
@@ -344,6 +344,74 @@ jobs:
           fi
           echo "PASS: no ThreadSanitizer reports"
 
+  # A leak or a memory error fails the test that caused it. Only gcc: clang links
+  # its sanitizer runtime into the test executables, where the suite's --wrap
+  # options would redirect the runtime's own calls too.
+  address-sanitizer:
+    name: AddressSanitizer (full suite + leaks)
+    runs-on: ubuntu-24.04
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 200M
+      CCACHE_COMPILERCHECK: content
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libusb-1.0-0-dev libjpeg-dev ccache
+          cmake --version
+
+      - name: Record compiler identity
+        id: compiler
+        run: |
+          fingerprint="$(gcc --version | sha256sum | cut -d' ' -f1)"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+
+      - name: Cache ccache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-asan-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.fingerprint }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'include/**', 'src/**', 'tests/**', '.github/workflows/build.yml') }}
+          restore-keys: |
+            ccache-asan-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.fingerprint }}-
+
+      - name: Configure with -fsanitize=address
+        run: |
+          ccache --zero-stats
+          cmake -S . -B build/asan \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_BUILD_TARGET=Static \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_EXAMPLE=OFF \
+            -DBUILD_TEST=OFF \
+            -DBUILD_TESTING=ON \
+            -DLIBUVC_SANITIZE=address \
+            -DCMAKE_C_COMPILER=gcc \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache
+
+      - name: Build
+        run: cmake --build build/asan --parallel
+
+      # Without this case, a run that cannot see leaks would look clean.
+      - name: Require the leak control
+        run: |
+          set -o pipefail
+          ctest --test-dir build/asan --show-only=json-v1 \
+            | jq -e 'any(.tests[]; .name == "libuvc.sanitizer.leak_is_reported")'
+
+      - name: Run the whole suite under ASan with leak detection
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+        run: ctest --test-dir build/asan --output-on-failure --no-tests=error
+
+      - name: Show ccache statistics
+        if: ${{ always() }}
+        run: ccache --show-stats
+
   # Our compilers give the expected value for some undefined operations, such as
   # a shift into the sign bit of an int, so the assertions alone cannot see them.
   undefined-behavior-sanitizer:
@@ -356,8 +424,8 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y \
-            build-essential cmake pkg-config libusb-1.0-0-dev libjpeg-dev
+          sudo apt-get install -y libusb-1.0-0-dev libjpeg-dev
+          cmake --version
 
       - name: Configure with -fsanitize=undefined
         run: |
@@ -377,3 +445,22 @@ jobs:
       # A report ends the test process with an error, see CMakeLists.txt.
       - name: Run the whole suite under UBSan
         run: ctest --test-dir build/ubsan --output-on-failure --no-tests=error
+
+  # The one check to require: red unless every job above succeeded.
+  summary:
+    name: Summary
+    if: ${{ always() }}
+    needs:
+      - build
+      - thread-sanitizer
+      - address-sanitizer
+      - undefined-behavior-sanitizer
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Fail if any job failed, was cancelled or was skipped
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq 'map_values(.result)' <<< "$NEEDS"
+          jq -e 'all(.[]; .result == "success")' <<< "$NEEDS"

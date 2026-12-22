@@ -363,9 +363,24 @@ the teardown races live in `src/device.c` and run on the libusb event thread:
 `libuvc.race.close_races_status_callback` is the case this exists for: it drives
 `uvc_close()` against a real libusb event thread, and only an instrumented run
 can see a missing happens-before edge between them. Keep the `-R` filter — the
-transfer and frame suites `--wrap` `free()`, which a sanitized
+transfer and frame suites `--wrap` `free()`, which a ThreadSanitizer
 build replaces, so including them reports a mismatched allocator rather than
 anything about this code. A dedicated CI job runs exactly this.
+
+`-DLIBUVC_SANITIZE=address` needs no filter: the wrapped allocators work in a gcc
+build. Don't use clang here. It links its sanitizer runtime into the test
+executables, where `--wrap` would redirect the runtime's own calls too. Another CI
+job runs the whole suite with leak detection on, and any memory error or leak
+fails the case. Configure and build it as above, with `build/asan`, then run:
+
+    ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+      ctest --test-dir build/asan --output-on-failure
+
+This build has one more case, `libuvc.sanitizer.leak_is_reported`. It loses streams
+on purpose and passes only if LeakSanitizer reports them, so a run that cannot see
+leaks fails. Fix a reported leak instead of suppressing it. When a test makes the
+library quarantine a handle, it hands the handle back to the normal close once its
+assertions have run.
 
 `-DLIBUVC_SANITIZE=undefined` needs no filter: another CI job runs the whole suite
 with it, and any report fails the case. It catches what an assertion cannot, such
@@ -448,7 +463,8 @@ The documentation for `libuvc` can currently be found at https://libuvc.github.i
 The GitHub Actions build check uses a bounded compiler cache for both CMake build
 variants. It caches only the workspace-local `.ccache` directory, keyed by the
 runner, compiler identity, and source/build workflow inputs; the `build/` and
-`build-off/` directories are never cached. Local builds do not require ccache, but
+`build-off/` directories are never cached. The AddressSanitizer job keeps a cache of
+its own. Local builds do not require ccache, but
 you can enable it with CMake's compiler launcher options:
 
     cmake -B build \
