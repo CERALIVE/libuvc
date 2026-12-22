@@ -181,7 +181,8 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
 
 - **CI runs saved inputs through the descriptor and payload parsers.** The clang
   job builds upstream's two fuzz targets and replays `test/corpus/`, and a nightly
-  job fuzzes each target for five minutes. The targets now also cover interface
+  job fuzzes each target for five minutes, starting from the inputs that earlier
+  nights found. The targets now also cover interface
   numbers with gaps, descriptors after the endpoint, compressed pictures over the
   camera's limit, pictures that only a new frame ID ends and more metadata than
   its buffer holds. They fail if a published picture is longer than its limit, or

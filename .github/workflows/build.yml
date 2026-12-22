@@ -687,6 +687,13 @@ jobs:
       - name: Build
         run: cmake --build build/clang --parallel
 
+      # Without the fuzz targets the suite would still pass.
+      - name: Require both fuzz corpus replays
+        run: |
+          ctest --test-dir build/clang --show-only=json-v1 \
+            | jq -e '[.tests[].name | select(startswith("fuzz_"))] | sort
+                     == ["fuzz_descriptor_corpus", "fuzz_payload_corpus"]'
+
       - name: Run upstream's suite and replay the fuzz corpora
         run: ctest --test-dir build/clang --output-on-failure --no-tests=error
 
