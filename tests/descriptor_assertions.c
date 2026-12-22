@@ -585,6 +585,55 @@ static int check_high_values(void) {
   return EXIT_SUCCESS;
 }
 
+/* What a program can print about a camera: every setting, or only its formats. */
+static int read_listing(uvc_device_handle_t *handle, int formats_only, char *text, size_t size) {
+  FILE *out = tmpfile();
+  int saved;
+
+  CHECK(out != NULL);
+  if (formats_only) {
+    fflush(stdout);
+    saved = dup(STDOUT_FILENO);
+    CHECK(saved >= 0 && dup2(fileno(out), STDOUT_FILENO) >= 0);
+    uvc_print_frameformats(handle);
+    fflush(stdout);
+    CHECK(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
+  } else {
+    uvc_print_diag(handle, out);
+  }
+  rewind(out);
+  memset(text, 0, size);
+  CHECK(fread(text, 1, size - 1, out) > 0);
+  fclose(out);
+  return EXIT_SUCCESS;
+}
+
+/* MJPEG flags are stored in the byte where the other formats have their depth. */
+static int check_depth(int formats_only) {
+  uvc_format_desc_t formats[] = {
+    {.bDescriptorSubtype = UVC_VS_FORMAT_MJPEG, .bFormatIndex = 1, .bmFlags = 1},
+    {.bDescriptorSubtype = UVC_VS_FORMAT_UNCOMPRESSED, .bFormatIndex = 2, .bBitsPerPixel = 12},
+    {.bDescriptorSubtype = UVC_VS_FORMAT_FRAME_BASED, .bFormatIndex = 3, .bBitsPerPixel = 24}
+  };
+  uvc_streaming_interface_t stream_if = {0};
+  uvc_device_info_t info = {.stream_ifs = &stream_if, .ctrl_if.bcdUVC = 0x0110};
+  uvc_device_handle_t handle = {.info = &info};
+  char text[4096], *mjpeg, *raw;
+  size_t i;
+
+  for (i = 0; i < sizeof(formats) / sizeof(formats[0]); ++i)
+    DL_APPEND(stream_if.format_descs, &formats[i]);
+  CHECK(read_listing(&handle, formats_only, text, sizeof(text)) == EXIT_SUCCESS);
+  mjpeg = strstr(text, "MJPEGFormat(1)\n");
+  raw = strstr(text, "UncompressedFormat(2)\n");
+  CHECK(mjpeg != NULL && raw != NULL && mjpeg < raw);
+  raw[-1] = '\0';
+  CHECK(strstr(mjpeg, "  flags: 01\n") != NULL && strstr(mjpeg, "bits per pixel") == NULL);
+  CHECK(strstr(raw, "bits per pixel: 12\n") != NULL);
+  CHECK(strstr(raw, "bits per pixel: 24\n") != NULL && strstr(raw, "  flags:") == NULL);
+  return EXIT_SUCCESS;
+}
+
 /* A camera can leave every interval at 0. Both listings still describe it, and a
  * rate of 0 is what they already print for an interval above one second. */
 static int check_zero_intervals(int formats_only) {
@@ -596,27 +645,12 @@ static int check_zero_intervals(int formats_only) {
   uvc_streaming_interface_t stream_if = {.format_descs = &format};
   uvc_device_info_t info = {.stream_ifs = &stream_if};
   uvc_device_handle_t handle = {.info = &info};
-  char text[4096] = {0};
-  FILE *out = tmpfile();
-  int saved;
+  char text[4096];
 
-  CHECK(out != NULL);
   DL_APPEND(format.frame_descs, &frames[0]);
   DL_APPEND(format.frame_descs, &frames[1]);
   info.ctrl_if.bcdUVC = 0x0110;
-  if (formats_only) {
-    fflush(stdout);
-    saved = dup(STDOUT_FILENO);
-    CHECK(saved >= 0 && dup2(fileno(out), STDOUT_FILENO) >= 0);
-    uvc_print_frameformats(&handle);
-    fflush(stdout);
-    CHECK(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
-  } else {
-    uvc_print_diag(&handle, out);
-  }
-  rewind(out);
-  CHECK(fread(text, 1, sizeof(text) - 1, out) > 0);
-  fclose(out);
+  CHECK(read_listing(&handle, formats_only, text, sizeof(text)) == EXIT_SUCCESS);
   CHECK(strstr(text, "default interval: 1/0\n") != NULL);
   CHECK(strstr(text, "min interval[0] = 1/0\n") != NULL);
   CHECK(strstr(text, "max interval[0] = 1/0\n") != NULL);
@@ -787,11 +821,16 @@ static int check_format_fields(void) {
   static const struct {
     unsigned char subtype, frame_subtype, size, depth_at, depth;
     uint32_t buffer; /* for 640x480 */
+    char id[5];
   } rows[] = {
     {UVC_VS_FORMAT_MJPEG, UVC_VS_FRAME_MJPEG, 11, 5, 1, 640 * 480 * 2},
     {UVC_VS_FORMAT_UNCOMPRESSED, UVC_VS_FRAME_UNCOMPRESSED, 27, 21, 12, 640 * 480 * 3 / 2},
     {UVC_VS_FORMAT_UNCOMPRESSED, UVC_VS_FRAME_UNCOMPRESSED, 27, 21, 0, 640 * 480 * 2},
-    {UVC_VS_FORMAT_FRAME_BASED, UVC_VS_FRAME_FRAME_BASED, 28, 21, 1, 640 * 480 * 2},
+    /* These declare no buffer size at all. A limit below the depth cut large pictures. */
+    {UVC_VS_FORMAT_FRAME_BASED, UVC_VS_FRAME_FRAME_BASED, 28, 21, 24, 640 * 480 * 3, "H264"},
+    {UVC_VS_FORMAT_FRAME_BASED, UVC_VS_FRAME_FRAME_BASED, 28, 21, 24, 640 * 480 * 3, "H265"},
+    {UVC_VS_FORMAT_FRAME_BASED, UVC_VS_FRAME_FRAME_BASED, 28, 21, 24, 640 * 480 * 3, "P010"},
+    {UVC_VS_FORMAT_FRAME_BASED, UVC_VS_FRAME_FRAME_BASED, 28, 21, 0, 640 * 480 * 2, "H264"},
   };
   size_t i;
 
@@ -804,11 +843,13 @@ static int check_format_fields(void) {
     uvc_format_desc_t *format;
 
     format_block[rows[i].depth_at] = rows[i].depth;
+    if (rows[i].id[0])
+      memcpy(format_block + 5, rows[i].id, 4);
     CHECK(uvc_parse_vs(NULL, &info, &stream_if, format_block, rows[i].size) == UVC_SUCCESS);
     CHECK(uvc_parse_vs(NULL, &info, &stream_if, frame_block, sizeof(frame_block)) == UVC_SUCCESS);
     format = stream_if.format_descs;
-    printf("subtype %d: frames=%d depth or flags=%d buffer=%u\n", rows[i].subtype,
-           format->bNumFrameDescriptors, format->bmFlags,
+    printf("subtype %d %s: frames=%d depth or flags=%d buffer=%u\n", rows[i].subtype,
+           rows[i].id, format->bNumFrameDescriptors, format->bmFlags,
            format->frame_descs->dwMaxVideoFrameBufferSize);
     CHECK(format->bNumFrameDescriptors == 2);
     CHECK(format->bmFlags == rows[i].depth && format->bBitsPerPixel == rows[i].depth);
@@ -850,6 +891,10 @@ int main(int argc, char **argv) {
     return check_zero_intervals(0);
   if (strcmp(argv[2], "format_intervals") == 0)
     return check_zero_intervals(1);
+  if (strcmp(argv[2], "diag_depth") == 0)
+    return check_depth(0);
+  if (strcmp(argv[2], "format_depth") == 0)
+    return check_depth(1);
   if (strcmp(argv[2], "no_match") == 0)
     return check_no_match();
   if (strcmp(argv[2], "unreadable_device") == 0)

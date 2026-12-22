@@ -1628,12 +1628,20 @@ uvc_error_t uvc_set_transfer_buffers(uvc_device_handle_t *devh, uint8_t count) {
   return UVC_SUCCESS;
 }
 
+/* Chroma of half the picture's width and height, so both must be even. */
+static int halves_chroma(enum uvc_frame_format format) {
+  return format == UVC_FRAME_FORMAT_NV12 || format == UVC_FRAME_FORMAT_NV21 ||
+         format == UVC_FRAME_FORMAT_I420 || format == UVC_FRAME_FORMAT_P010;
+}
+
 /** Begin streaming video from the stream into the callback function.
  * @ingroup streaming
  *
  * @param strmh UVC stream
  * @param cb   User callback function. See {uvc_frame_callback_t} for restrictions.
  * @param flags Zero or UVC_STREAM_NOTIFY_LOSS. The low bit is reserved.
+ * @return UVC_ERROR_INVALID_MODE if, among others, NV12, NV21, I420 or P010 has an
+ *         odd width or height, which leaves no layout for its chroma.
  */
 uvc_error_t uvc_stream_start(
     uvc_stream_handle_t *strmh,
@@ -1710,6 +1718,10 @@ uvc_error_t uvc_stream_start(
   strmh->frame_format = uvc_frame_format_for_guid(format_desc->guidFormat);
   if (strmh->frame_format == UVC_FRAME_FORMAT_UNKNOWN) {
     ret = UVC_ERROR_NOT_SUPPORTED;
+    goto fail;
+  }
+  if (halves_chroma(strmh->frame_format) && ((frame_desc->wWidth | frame_desc->wHeight) & 1)) {
+    ret = UVC_ERROR_INVALID_MODE; /* _uvc_populate_frame() would refuse every picture. */
     goto fail;
   }
 
@@ -2009,10 +2021,7 @@ uvc_error_t _uvc_populate_frame(uvc_stream_handle_t *strmh) {
   }
 
   uint64_t minimum = (uint64_t)step * desc->wHeight;
-  if (strmh->frame_format == UVC_FRAME_FORMAT_NV12 ||
-      strmh->frame_format == UVC_FRAME_FORMAT_NV21 ||
-      strmh->frame_format == UVC_FRAME_FORMAT_I420 ||
-      strmh->frame_format == UVC_FRAME_FORMAT_P010) {
+  if (halves_chroma(strmh->frame_format)) {
     if ((desc->wWidth | desc->wHeight) & 1)
       return UVC_ERROR_INVALID_MODE;
     minimum += minimum / 2; /* One interleaved chroma plane, or two half-size ones. */
@@ -2299,7 +2308,8 @@ void uvc_stream_close(uvc_stream_handle_t *strmh) {
     return;
   }
 
-  uvc_release_if(strmh->devh, strmh->stream_if->bInterfaceNumber);
+  if (!strmh->devh->closing)
+    uvc_release_if(strmh->devh, strmh->stream_if->bInterfaceNumber);
 
   if (strmh->frame.library_owns_data) {
     free(strmh->frame.data);

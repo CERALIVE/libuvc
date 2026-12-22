@@ -42,8 +42,12 @@
 uvc_error_t uvc_ensure_frame_size(uvc_frame_t *frame, size_t need_bytes) {
   if (frame->library_owns_data) {
     if (!frame->data || frame->data_bytes != need_bytes) {
+      void *data = realloc(frame->data, need_bytes);
+      /* A refused block leaves the old one in place. Size 0 has freed it. */
+      if (!data && need_bytes)
+        return UVC_ERROR_NO_MEM;
+      frame->data = data;
       frame->data_bytes = need_bytes;
-      frame->data = realloc(frame->data, frame->data_bytes);
     }
     if (!frame->data)
       return UVC_ERROR_NO_MEM;
@@ -106,10 +110,29 @@ static inline unsigned char sat(int i) {
 /** @brief Duplicate a frame, preserving color format
  * @ingroup frame
  *
+ * If @p out does not own its data (library_owns_data is 0), its metadata is copied
+ * only into a buffer of the caller that is large enough, as given by
+ * metadata_bytes. Otherwise the copy has none, and metadata_bytes is 0.
+ *
  * @param in Original frame
  * @param out Duplicate frame
+ * @return UVC_ERROR_NO_MEM if the image does not fit or memory runs out. @p out
+ *         then still holds what it held before.
  */
 uvc_error_t uvc_duplicate_frame(uvc_frame_t *in, uvc_frame_t *out) {
+  size_t metadata_bytes = in->metadata ? in->metadata_bytes : 0;
+
+  if (out->metadata_bytes < metadata_bytes) {
+    if (out->library_owns_data) {
+      void *metadata = realloc(out->metadata, metadata_bytes);
+      if (!metadata)
+        return UVC_ERROR_NO_MEM;
+      out->metadata = metadata;
+    } else {
+      metadata_bytes = 0; /* Nobody would free a block allocated here. */
+    }
+  }
+
   if (uvc_ensure_frame_size(out, in->data_bytes) < 0)
     return UVC_ERROR_NO_MEM;
 
@@ -124,15 +147,9 @@ uvc_error_t uvc_duplicate_frame(uvc_frame_t *in, uvc_frame_t *out) {
 
   memcpy(out->data, in->data, in->data_bytes);
 
-  if (in->metadata && in->metadata_bytes > 0)
-  {
-      if (out->metadata_bytes < in->metadata_bytes)
-      {
-          out->metadata = realloc(out->metadata, in->metadata_bytes);
-      }
-      out->metadata_bytes = in->metadata_bytes;
-      memcpy(out->metadata, in->metadata, in->metadata_bytes);
-  }
+  if (metadata_bytes)
+    memcpy(out->metadata, in->metadata, metadata_bytes);
+  out->metadata_bytes = metadata_bytes;
 
   return UVC_SUCCESS;
 }

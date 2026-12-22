@@ -412,6 +412,7 @@ static const struct exact_row {
   uvc_error_t result;
   uint32_t got; /* the interval handed back */
   int frame;    /* the frame selected, 0 if the camera is never asked */
+  const char *ids[2]; /* of formats 4 and 5, H264 and H265 when NULL */
 } exact_rows[] = {
   {"exact_interval", "listed_2997", .ask = 333667, .list = {333333, 340000, 333667}, .got = 333667, .frame = 1},
   {"exact_interval", "listed_30", .ask = 333333, .list = {333667, 333333}, .got = 333333, .frame = 1},
@@ -457,6 +458,11 @@ static const struct exact_row {
   {"exact_competing", "line", .ask = 333667, .list = {333667}, .twin = LINE, .result = UVC_ERROR_INVALID_MODE},
   {"exact_competing", "two_codecs", .ask = 333667, .list = {333667}, .format = UVC_FRAME_FORMAT_COMPRESSED, .result = UVC_ERROR_INVALID_MODE},
   {"exact_competing", "two_interfaces", .ask = 333667, .list = {333667}, .twin = INTERFACE, .result = UVC_ERROR_INVALID_MODE},
+  /* Formats that upstream v0.0.10 taught the library. Before, only the first was known. */
+  {"exact_competing", "yuy2_and_i420", .ask = 333667, .list = {333667}, .format = UVC_FRAME_FORMAT_UNCOMPRESSED, .ids = {"YUY2", "I420"}, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_competing", "yuy2_and_nv21", .ask = 333667, .list = {333667}, .format = UVC_FRAME_FORMAT_UNCOMPRESSED, .ids = {"YUY2", "NV21"}, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_competing", "y800_and_y8", .ask = 333667, .list = {333667}, .format = UVC_FRAME_FORMAT_GRAY8, .ids = {"Y800", "Y8  "}, .result = UVC_ERROR_INVALID_MODE},
+  {"exact_competing", "yuy2_by_name", .ask = 333667, .list = {333667}, .format = UVC_FRAME_FORMAT_YUYV, .ids = {"YUY2", "I420"}, .got = 333667, .frame = 1},
 
   {"exact_readback", "changed_interval", .ask = 333667, .list = {333667}, .answer = OTHER_INTERVAL, .got = 400000, .frame = 1},
   {"exact_readback", "zero_interval", .ask = 333667, .list = {333667}, .answer = ZERO_INTERVAL, .got = 0, .frame = 1},
@@ -501,6 +507,10 @@ static int check_exact(const struct exact_row *r) {
   if (r->format == UVC_FRAME_FORMAT_H265) { /* listed second, also as format 4 */
     formats[0].bFormatIndex = 5;
     formats[1].bFormatIndex = 4;
+  }
+  if (r->ids[0]) {
+    memcpy(formats[0].guidFormat, r->ids[0], 4);
+    memcpy(formats[1].guidFormat, r->ids[1], 4);
   }
   other.bInterfaceNumber = 1;
   info.stream_ifs = NULL;

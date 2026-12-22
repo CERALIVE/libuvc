@@ -191,12 +191,15 @@ void uvc_print_diag(uvc_device_handle_t *devh, FILE *stream) {
           case UVC_VS_FORMAT_MJPEG:
           case UVC_VS_FORMAT_FRAME_BASED:
             fprintf(stream,
-                "\t\%s(%d)\n"
-                "\t\t  bits per pixel: %d\n"
-                "\t\t  GUID: ",
+                "\t\%s(%d)\n",
                 _uvc_name_for_format_subtype(fmt_desc->bDescriptorSubtype),
-                fmt_desc->bFormatIndex,
-                fmt_desc->bBitsPerPixel);
+                fmt_desc->bFormatIndex);
+            /* MJPEG has flags in the byte where the others have their depth. */
+            if (fmt_desc->bDescriptorSubtype == UVC_VS_FORMAT_MJPEG)
+              fprintf(stream, "\t\t  flags: %02x\n", fmt_desc->bmFlags);
+            else
+              fprintf(stream, "\t\t  bits per pixel: %d\n", fmt_desc->bBitsPerPixel);
+            fprintf(stream, "\t\t  GUID: ");
 
             for (i = 0; i < 16; ++i)
               fprintf(stream, "%02x", fmt_desc->guidFormat[i]);
@@ -312,12 +315,14 @@ void uvc_print_frameformats(uvc_device_handle_t *devh) {
           case UVC_VS_FORMAT_UNCOMPRESSED:
           case UVC_VS_FORMAT_MJPEG:
           case UVC_VS_FORMAT_FRAME_BASED:
-            printf("         \%s(%d)\n"
-                "            bits per pixel: %d\n"
-                "            GUID: ",
+            printf("         \%s(%d)\n",
                 _uvc_name_for_format_subtype(fmt_desc->bDescriptorSubtype),
-                fmt_desc->bFormatIndex,
-                fmt_desc->bBitsPerPixel);
+                fmt_desc->bFormatIndex);
+            if (fmt_desc->bDescriptorSubtype == UVC_VS_FORMAT_MJPEG)
+              printf("            flags: %02x\n", fmt_desc->bmFlags);
+            else
+              printf("            bits per pixel: %d\n", fmt_desc->bBitsPerPixel);
+            printf("            GUID: ");
 
             for (i = 0; i < 16; ++i)
               printf("%02x", fmt_desc->guidFormat[i]);

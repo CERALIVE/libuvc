@@ -225,6 +225,8 @@ void *__wrap_realloc(void *old, size_t n) {
   }
   if (!old)
     ++buffers;
+  else if (!n)
+    --buffers; /* freed, and nothing comes back */
   return __real_realloc(old, n);
 }
 
@@ -715,6 +717,84 @@ static void empty_frame(void) {
   CHECK(!buffers);
 }
 
+/* An output that cannot grow stays as it was, and can be used again. */
+static void refused_growth(void) {
+  uvc_frame_t *in = uvc_allocate_frame(8), *out = uvc_allocate_frame(3);
+  void *old = out->data;
+
+  memset(in->data, 128, 8);
+  memcpy(old, "abc", 3);
+  in->frame_format = UVC_FRAME_FORMAT_YUYV;
+  in->width = in->height = 2;
+  fail_alloc = 1;
+  expected_refusal = old;
+  CHECK(uvc_yuyv2bgr(in, out) == UVC_ERROR_NO_MEM && !fail_alloc);
+  CHECK(out->data == old && out->data_bytes == 3 && !memcmp(old, "abc", 3));
+  CHECK(uvc_yuyv2bgr(in, out) == UVC_SUCCESS && out->data_bytes == 12);
+  /* A 0x0 picture asks for no bytes, which frees the block instead. */
+  in->width = in->height = 0;
+  empty_conversion = 1;
+  CHECK(uvc_yuyv2bgr(in, out) == UVC_ERROR_NO_MEM && !out->data && !out->data_bytes);
+  empty_conversion = 0;
+  uvc_free_frame(out);
+  uvc_free_frame(in);
+  CHECK(!buffers);
+}
+
+static uvc_frame_t *frame_with_metadata(size_t bytes, size_t meta, int value) {
+  uvc_frame_t *f = uvc_allocate_frame(bytes);
+  memset(f->data, value, bytes);
+  f->metadata = malloc(meta);
+  f->metadata_bytes = meta;
+  memset(f->metadata, value, meta);
+  return f;
+}
+
+/* Only a frame of the library gets a new block for the metadata, because nobody
+ * would free it for a frame of the caller. */
+static void duplicate_metadata(void) {
+  uint8_t image[8] = {0}, room[2] = {0};
+  uvc_frame_t *in = frame_with_metadata(5, 2, 7), *out = uvc_allocate_frame(0);
+  uvc_frame_t own = {.data = image, .data_bytes = sizeof(image)};
+
+  CHECK(uvc_duplicate_frame(in, out) == UVC_SUCCESS);
+  CHECK(out->metadata_bytes == 2 && !memcmp(out->metadata, "\7\7", 2));
+  int before = buffers;
+  CHECK(uvc_duplicate_frame(in, &own) == UVC_SUCCESS);
+  CHECK(!memcmp(image, "\7\7\7\7\7\0", 6));
+  CHECK(!own.metadata && !own.metadata_bytes && buffers == before);
+  own.metadata = room;
+  own.metadata_bytes = sizeof(room);
+  CHECK(uvc_duplicate_frame(in, &own) == UVC_SUCCESS && own.metadata == room);
+  CHECK(own.metadata_bytes == 2 && !memcmp(room, "\7\7", 2));
+  own.metadata_bytes = 1; /* too little room */
+  CHECK(uvc_duplicate_frame(in, &own) == UVC_SUCCESS && own.metadata == room);
+  CHECK(!own.metadata_bytes && buffers == before);
+  /* The next picture has none, so the last one's must not stay. */
+  in->metadata_bytes = 0;
+  CHECK(uvc_duplicate_frame(in, out) == UVC_SUCCESS && !out->metadata_bytes);
+  uvc_free_frame(out);
+  uvc_free_frame(in);
+  CHECK(!buffers);
+}
+
+/* A copy that runs out of memory at either block leaves the output as it was. */
+static void duplicate_refused(void) {
+  uvc_frame_t *in = frame_with_metadata(5, 3, 7), *out = frame_with_metadata(2, 1, 1);
+
+  for (int refused = 2; refused >= 1; --refused) {
+    fail_alloc = refused;
+    CHECK(uvc_duplicate_frame(in, out) == UVC_ERROR_NO_MEM && !fail_alloc);
+    CHECK(out->data_bytes == 2 && !memcmp(out->data, "\1\1", 2));
+    CHECK(out->metadata_bytes == 1 && *(uint8_t *)out->metadata == 1);
+  }
+  CHECK(uvc_duplicate_frame(in, out) == UVC_SUCCESS && out->data_bytes == 5);
+  CHECK(out->metadata_bytes == 3 && !memcmp(out->metadata, in->metadata, 3));
+  uvc_free_frame(out);
+  uvc_free_frame(in);
+  CHECK(!buffers);
+}
+
 static void failed_open(int sync, int index, int preclaimed) {
   uvc_stream_handle_t *s = NULL;
   dev.claimed = preclaimed;
@@ -860,21 +940,56 @@ static void packet(uvc_stream_handle_t *s, uint8_t flags, uint8_t value) {
   _uvc_process_payload(s, p, sizeof(p));
 }
 
+/* What a case wants an isochronous transfer to hold, in a build that allows
+ * LIBUVC_PACKETS_PER_TRANSFER_MAX of them. */
+static int packets(int wanted) {
+  return wanted < LIBUVC_PACKETS_PER_TRANSFER_MAX ? wanted : LIBUVC_PACKETS_PER_TRANSFER_MAX;
+}
+
+/* One packet's result: n bytes, copied from b unless they are in the buffer. */
+struct iso_packet { int status, n; const uint8_t *b; };
+enum { NOT_REPORTED = -1 }; /* the backend leaves what the submission set */
+
+static void report_packet(struct libusb_transfer *t, int i, struct iso_packet p) {
+  CHECK(i < t->num_iso_packets);
+  if (p.b)
+    memcpy(libusb_get_iso_packet_buffer_simple(t, i), p.b, p.n);
+  if (p.status != NOT_REPORTED) {
+    t->iso_packet_desc[i].status = p.status;
+    t->iso_packet_desc[i].actual_length = p.n;
+  }
+}
+
+/* Reports two packets in t, for the caller to set its status and complete it.
+ * With one packet per transfer, the first completes here on its own and t is left
+ * with the second. An empty good packet says nothing and needs no transfer. */
+static void report_packets(struct libusb_transfer *t, struct iso_packet first,
+                           struct iso_packet second) {
+  t->actual_length = 0; /* libusb reports isochronous progress per packet. */
+  report_packet(t, 0, first);
+  if (t->num_iso_packets == 2) {
+    report_packet(t, 1, second);
+  } else if (second.status != LIBUSB_TRANSFER_COMPLETED || second.n) {
+    CHECK(t->num_iso_packets == 1);
+    t->status = LIBUSB_TRANSFER_COMPLETED;
+    completing = 1;
+    t->callback(t);
+    CHECK(!completing);
+    report_packet(t, 0, second);
+  }
+}
+
 /* The same n bytes as one completion of pending[0] through the transport:
  * a bulk payload, or the first ISO packet with an empty second packet. */
 static void send_bytes(const uint8_t *p, int n) {
   struct libusb_transfer *t = pending[0];
   memcpy(t->buffer, p, n);
-  t->status = LIBUSB_TRANSFER_COMPLETED;
-  if (t->num_iso_packets) {
-    t->actual_length = 0;
-    t->iso_packet_desc[0].status = LIBUSB_TRANSFER_COMPLETED;
-    t->iso_packet_desc[0].actual_length = n;
-    t->iso_packet_desc[1].status = LIBUSB_TRANSFER_COMPLETED;
-    t->iso_packet_desc[1].actual_length = 0;
-  } else {
+  if (t->num_iso_packets)
+    report_packets(t, (struct iso_packet){LIBUSB_TRANSFER_COMPLETED, n},
+                   (struct iso_packet){LIBUSB_TRANSFER_COMPLETED});
+  else
     t->actual_length = n;
-  }
+  t->status = LIBUSB_TRANSFER_COMPLETED;
   completing = 1;
   t->callback(t);
   CHECK(!completing);
@@ -1093,13 +1208,12 @@ static void iso_damage(int idle) {
   tick = 0;
   uvc_stream_handle_t *s = start_stream(1);
   struct libusb_transfer *t = pending[0];
-  CHECK(t->num_iso_packets == 2);
+  CHECK(t->num_iso_packets == packets(2));
   packet(s, UVC_STREAM_EOF, 1);
+  report_packets(t, (struct iso_packet){LIBUSB_TRANSFER_COMPLETED, 3,
+                                        (uint8_t[]){2, UVC_STREAM_FID, 2}},
+                 (struct iso_packet){LIBUSB_TRANSFER_ERROR});
   t->status = LIBUSB_TRANSFER_COMPLETED;
-  memcpy(t->buffer, (uint8_t[]){2, UVC_STREAM_FID, 2}, 3);
-  t->iso_packet_desc[0].status = LIBUSB_TRANSFER_COMPLETED;
-  t->iso_packet_desc[0].actual_length = 3;
-  t->iso_packet_desc[1].status = LIBUSB_TRANSFER_ERROR;
   completing = 1;
   t->callback(t);
   CHECK(!completing && s->got_bytes == 1 && s->frame_had_errors);
@@ -1115,10 +1229,10 @@ static void iso_damage(int idle) {
   /* Loss before the first readable FID must still suppress the tail. */
   if (idle) /* A header-only packet of the finished picture doesn't claim the loss. */
     _uvc_process_payload(s, (uint8_t[]){2, UVC_STREAM_EOH}, 2);
-  t->iso_packet_desc[0].status = LIBUSB_TRANSFER_ERROR;
-  t->iso_packet_desc[1].status = LIBUSB_TRANSFER_COMPLETED;
-  t->iso_packet_desc[1].actual_length = 3;
-  memcpy(t->buffer + 16, (uint8_t[]){2, UVC_STREAM_FID | UVC_STREAM_EOF, 4}, 3);
+  report_packets(t, (struct iso_packet){LIBUSB_TRANSFER_ERROR},
+                 (struct iso_packet){LIBUSB_TRANSFER_COMPLETED, 3,
+                                     (uint8_t[]){2, UVC_STREAM_FID | UVC_STREAM_EOF, 4}});
+  t->status = LIBUSB_TRANSFER_COMPLETED;
   completing = 1;
   t->callback(t);
   CHECK(!completing && s->hold_seq == 1 && s->seq == 5 && tick == 1);
@@ -1145,10 +1259,9 @@ static void complete(struct libusb_transfer *t, enum event event, uint8_t bits) 
     memcpy(t->buffer, (uint8_t[]){2, bits | flags[event]}, 2);
   t->status = LIBUSB_TRANSFER_COMPLETED;
   if (t->num_iso_packets) {
-    t->iso_packet_desc[0].status = event == LOSS ? LIBUSB_TRANSFER_ERROR : LIBUSB_TRANSFER_COMPLETED;
-    t->iso_packet_desc[0].actual_length = length;
-    t->iso_packet_desc[1].status = LIBUSB_TRANSFER_COMPLETED;
-    t->iso_packet_desc[1].actual_length = 0;
+    report_packets(t, (struct iso_packet){event == LOSS ? LIBUSB_TRANSFER_ERROR
+                                                        : LIBUSB_TRANSFER_COMPLETED, length},
+                   (struct iso_packet){LIBUSB_TRANSFER_COMPLETED});
   } else {
     if (event == LOSS) /* Keeps the payload boundary, unlike an overflow. */
       t->status = LIBUSB_TRANSFER_STALL;
@@ -1289,8 +1402,8 @@ static void report_during(void) {
 
 /* One real completion of t carrying n bytes {header_length, EOH | flags,
  * value...}. ISO puts them in the first packet, reported with
- * packet_status, and gives the second packet status cut; a negative cut
- * leaves the second packet unreported. */
+ * packet_status, and gives the second packet status cut, or leaves it
+ * NOT_REPORTED. */
 static uint8_t header_length = 2;
 static int packet_status = LIBUSB_TRANSFER_COMPLETED;
 static void wire(struct libusb_transfer *t, int status, uint8_t flags,
@@ -1301,18 +1414,11 @@ static void wire(struct libusb_transfer *t, int status, uint8_t flags,
     t->buffer[0] = header_length;
     t->buffer[1] = UVC_STREAM_EOH | flags;
   }
-  t->status = status;
-  if (!t->num_iso_packets) {
+  if (!t->num_iso_packets)
     t->actual_length = n;
-  } else {
-    t->actual_length = 0; /* libusb reports isochronous progress per packet. */
-    t->iso_packet_desc[0].status = packet_status;
-    t->iso_packet_desc[0].actual_length = n;
-    if (cut >= 0) {
-      t->iso_packet_desc[1].status = cut;
-      t->iso_packet_desc[1].actual_length = 0;
-    }
-  }
+  else
+    report_packets(t, (struct iso_packet){packet_status, n}, (struct iso_packet){cut});
+  t->status = status;
   completing = 1;
   t->callback(t);
   CHECK(!completing);
@@ -1388,7 +1494,7 @@ static const struct regression {
    .buffer = -1, .first = UVC_STREAM_EOF, .next = UVC_STREAM_FID | UVC_STREAM_EOF,
    .next_value = 44, .recover = UVC_STREAM_EOF, .attempt = 3, .recovered = 3, .fresh = 4},
   {"d3c ISO completed transfer leaves a packet unreported", .iso = 1, .complete = 1,
-   .cut = -1, .buffer = UVC_STREAM_FID, .first = UVC_STREAM_EOF, .buffered = 20,
+   .cut = NOT_REPORTED, .buffer = UVC_STREAM_FID, .first = UVC_STREAM_EOF, .buffered = 20,
    .lost = UVC_STREAM_FID, .lost_value = 33, .n = 8,
    .next = UVC_STREAM_FID | UVC_STREAM_EOF, .next_value = 44,
    .recover = UVC_STREAM_EOF, .attempt = 3, .recovered = 3, .fresh = 4},
@@ -1414,6 +1520,7 @@ static void regression(const struct regression *r) {
     wire(t, done, r->buffer, r->buffered, 3, done);
   int status = r->complete ? done : LIBUSB_TRANSFER_TIMED_OUT;
   if (r->stale) {
+    report_packets(t, (struct iso_packet){NOT_REPORTED}, (struct iso_packet){NOT_REPORTED});
     t->status = status;
     completing = 1;
     t->callback(t);
@@ -1634,7 +1741,6 @@ static void fire(uvc_stream_handle_t *s, int iso, const struct retry_shape *k, i
   struct libusb_transfer *t = pending[0];
   uint8_t flags = UVC_STREAM_EOH | (fid ? UVC_STREAM_FID : 0);
   int terminal = k->status == LIBUSB_TRANSFER_ERROR;
-  t->status = k->status;
   if (!iso) {
     uint8_t p[] = {k->headerless ? 0 : 2, flags | (eof ? UVC_STREAM_EOF : 0), 9, 9, 9};
     memcpy(t->buffer, p, sizeof(p));
@@ -1648,13 +1754,12 @@ static void fire(uvc_stream_handle_t *s, int iso, const struct retry_shape *k, i
       model_rest(); /* Each shape ends short of a full request. */
   } else {
     int last = k->pkt[1].data ? 1 : 0;
-    t->actual_length = 0;
+    uint8_t p[2][3];
+    struct iso_packet sent[2];
     for (int i = 0; i < 2; ++i) {
       int status = k->pkt[i].status, end = eof && i == last;
-      uint8_t p[] = {2, flags | (end ? UVC_STREAM_EOF : 0), 9 - i};
-      memcpy(t->buffer + 16 * i, p, sizeof(p));
-      t->iso_packet_desc[i].status = status;
-      t->iso_packet_desc[i].actual_length = k->pkt[i].data ? sizeof(p) : 0;
+      memcpy(p[i], (uint8_t[]){2, flags | (end ? UVC_STREAM_EOF : 0), 9 - i}, 3);
+      sent[i] = (struct iso_packet){status, k->pkt[i].data ? sizeof(p[i]) : 0, p[i]};
       if (terminal)
         continue;
       if (status == LIBUSB_TRANSFER_COMPLETED) {
@@ -1667,7 +1772,9 @@ static void fire(uvc_stream_handle_t *s, int iso, const struct retry_shape *k, i
       }
     }
     model_anonymous(); /* The transfer ended early, open picture or not. */
+    report_packets(t, sent[0], sent[1]);
   }
+  t->status = k->status;
   if (terminal) { /* The library retires the slot instead of resubmitting. */
     pending[0] = pending[1];
     pending[1] = NULL;
@@ -2125,14 +2232,11 @@ static void script_row(const struct script_row *r) {
     struct libusb_transfer *t = pending[0];
     int terminal = p->status == LIBUSB_TRANSFER_ERROR;
     memcpy(t->buffer, p->b, p->n);
+    if (r->iso)
+      report_packets(t, (struct iso_packet){p->status, p->n},
+                     (struct iso_packet){LIBUSB_TRANSFER_COMPLETED});
     t->status = p->status;
     t->actual_length = p->n;
-    if (r->iso) {
-      t->iso_packet_desc[0].status = p->status;
-      t->iso_packet_desc[0].actual_length = p->n;
-      t->iso_packet_desc[1].status = LIBUSB_TRANSFER_COMPLETED;
-      t->iso_packet_desc[1].actual_length = 0;
-    }
     if (terminal) {
       pending[0] = pending[1];
       pending[1] = NULL;
@@ -3631,7 +3735,7 @@ static void spec_iso_fire(uvc_stream_handle_t *s) {
   completing = 1;
   t->callback(t);
   CHECK(!completing);
-  for (int i = 0; i < 2; ++i)
+  for (int i = 0; i < t->num_iso_packets; ++i)
     spec_apply(spec_iso.units[i], spec_iso.bytes[i]);
   if (status != LIBUSB_TRANSFER_COMPLETED) {
     spec_apply((struct spec_unit){SPEC_UNNAMED}, 0);
@@ -3659,7 +3763,7 @@ static void spec_iso_unit(uvc_stream_handle_t *s, const uint8_t *b, size_t n,
     return;
   }
   if (!spec_iso.slot && !spec_random(16)) {
-    spec_iso.outage = spec_random(2);
+    spec_iso.outage = spec_random(t->num_iso_packets);
     spec_iso.status = outages[spec_random(4)];
     spec_iso.style = spec_random(3);
   }
@@ -3713,7 +3817,7 @@ static void spec_iso_unit(uvc_stream_handle_t *s, const uint8_t *b, size_t n,
   spec_iso.bytes[spec_iso.slot] = reported ? d->actual_length : 0;
   spec_iso.units[spec_iso.slot++] = reported
       ? spec_packet(d->status, b, d->actual_length, u) : (struct spec_unit){SPEC_UNNAMED};
-  if (spec_iso.slot == 2)
+  if (spec_iso.slot == t->num_iso_packets)
     spec_iso_fire(s);
 }
 
@@ -4048,13 +4152,11 @@ static void live_deliver(int iso, int status, const uint8_t *b, size_t n, size_t
   int terminal = !iso && status == LIBUSB_TRANSFER_ERROR;
   memcpy(t->buffer, b, n);
   t->status = iso ? LIBUSB_TRANSFER_COMPLETED : status;
-  t->actual_length = iso ? 0 : reported;
-  if (iso) {
-    t->iso_packet_desc[0].status = status;
-    t->iso_packet_desc[0].actual_length = reported;
-    t->iso_packet_desc[1].status = LIBUSB_TRANSFER_COMPLETED;
-    t->iso_packet_desc[1].actual_length = 0;
-  }
+  if (iso)
+    report_packets(t, (struct iso_packet){status, reported},
+                   (struct iso_packet){LIBUSB_TRANSFER_COMPLETED});
+  else
+    t->actual_length = reported;
   if (terminal) {
     pending[0] = pending[1];
     pending[1] = NULL;
@@ -4186,8 +4288,8 @@ static void live_loss(int iso, int kind, size_t n, enum after after, int paused)
     for (int i = 0; i < paused; ++i)
       live_next();
     if (kind == UNREPORTED || kind == EARLY_END) {
-      if (kind == EARLY_END)
-        t->iso_packet_desc[0] = t->iso_packet_desc[1] = (struct libusb_iso_packet_descriptor){16};
+      for (int i = 0; kind == EARLY_END && i < t->num_iso_packets; ++i)
+        report_packet(t, i, (struct iso_packet){LIBUSB_TRANSFER_COMPLETED});
       t->status = kind == EARLY_END ? LIBUSB_TRANSFER_TIMED_OUT : LIBUSB_TRANSFER_COMPLETED;
       completing = 1;
       t->callback(t);
@@ -4431,6 +4533,36 @@ static void bulk_endpoints(void) {
   close_stream(s);
 }
 
+/* These formats halve the picture's width and height for their chroma, so an odd
+ * size has no layout. A start that accepted one never delivered a picture. */
+static void odd_size_start(void) {
+  static const struct { char id[5]; int halved; } formats[] = {
+    {"NV12", 1}, {"I420", 1}, {"NV21", 1}, {"P010", 1}, {"YUY2", 0}, {"H264", 0}
+  };
+  static const uint16_t sizes[][2] = {{33, 17}, {33, 18}, {34, 17}, {34, 18}};
+  uvc_format_desc_t *format = dev.info->stream_ifs->format_descs;
+
+  for (size_t i = 0; i < 2 * sizeof(formats) / sizeof(formats[0]); ++i)
+    for (size_t j = 0; j < sizeof(sizes) / sizeof(sizes[0]); ++j) {
+      int refused = formats[i / 2].halved && j < 3;
+      memcpy(format->guidFormat, formats[i / 2].id, 4);
+      format->frame_descs->wWidth = sizes[j][0];
+      format->frame_descs->wHeight = sizes[j][1];
+      interface.num_altsetting = 1 + i % 2;
+      uvc_stream_handle_t *s = open_stream();
+      alt = -1;
+      uvc_error_t result = uvc_stream_start(s, NULL, NULL, 0);
+      printf("%s %dx%d %s: result=%d\n", formats[i / 2].id, sizes[j][0], sizes[j][1],
+             i % 2 ? "ISO" : "bulk", result);
+      CHECK(result == (refused ? UVC_ERROR_INVALID_MODE : UVC_SUCCESS));
+      /* Refused before it selects an altsetting or allocates anything. */
+      CHECK(submits == (refused ? 0 : 2) && transfers == submits);
+      CHECK(s->running == !refused && alt == (refused || !(i % 2) ? -1 : 1));
+      alt = 0;
+      close_stream(s);
+    }
+}
+
 /* The other interface comes first and reuses the stream's format and frame
  * indices for other sizes. The camera reports no size limit, so the limit, the
  * picture and the endpoint all come from descriptors. They must be the
@@ -4480,7 +4612,8 @@ static void stream_interface(void) {
     CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_SUCCESS && submits == 2 && alt == 1);
     for (int j = 0; j < submits; ++j) {
       CHECK(pending[j]->endpoint == TARGET && pending[j]->iso_packet_desc[0].length == 16);
-      CHECK(pending[j]->num_iso_packets == (i ? 3 : 1)); /* 40 or 8 bytes */
+      CHECK(pending[j]->num_iso_packets == packets(i ? 3 : 1)); /* 40 or 8 bytes */
+      CHECK(pending[j]->length == 16 * packets(i ? 3 : 1));
     }
     uvc_frame_t *f = poll_frame(s, d->dwMaxVideoFrameBufferSize, 1);
     CHECK(f->width == d->wWidth && f->height == d->wHeight && f->step == 2u * d->wWidth);
@@ -4548,7 +4681,7 @@ static void budget_row(const struct budget_row *r) {
     CHECK(result == UVC_SUCCESS && submits == 2 && alt == r->alt);
     for (int i = 0; i < submits; ++i) {
       struct libusb_transfer *t = pending[i];
-      CHECK(t->endpoint == TARGET && t->num_iso_packets == (r->length == 16 ? 2 : 1));
+      CHECK(t->endpoint == TARGET && t->num_iso_packets == packets(r->length == 16 ? 2 : 1));
       CHECK((unsigned)t->length == t->num_iso_packets * r->length);
       for (int p = 0; p < t->num_iso_packets; ++p)
         CHECK(t->iso_packet_desc[p].length == r->length);
@@ -4810,6 +4943,14 @@ int main(int argc, char **argv) {
     frame_source();
   } else if (!strcmp(name, "empty_frame")) {
     empty_frame();
+  } else if (!strcmp(name, "refused_growth")) {
+    refused_growth();
+  } else if (!strcmp(name, "duplicate_metadata")) {
+    duplicate_metadata();
+  } else if (!strcmp(name, "duplicate_refused")) {
+    duplicate_refused();
+  } else if (!strcmp(name, "odd_size_start")) {
+    odd_size_start();
   } else if (!strcmp(name, "header_warning")) {
     header_warning();
   } else if (!strcmp(name, "leak_control")) {

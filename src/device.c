@@ -1773,18 +1773,17 @@ uvc_error_t uvc_parse_vs_format_mjpeg(uvc_streaming_interface_t *stream_if,
  *
  * Adapted from saki4510t/UVCCamera 328d14d, guarded strictly on the degenerate
  * cases (upstream rewrote dwMaxVideoFrameBufferSize unconditionally). The buffer
- * size mirrors the zero-frame-size fixup in uvc_query_stream_ctrl: only
- * uncompressed formats have a real bBitsPerPixel. MJPEG keeps its bmFlags in the
- * same byte, so compressed formats (MJPEG, frame-based), and uncompressed ones
- * that leave it at 0, get w*h*2.
+ * size mirrors the zero-frame-size fixup in uvc_query_stream_ctrl. MJPEG keeps
+ * its bmFlags in the byte of bBitsPerPixel, so it gets w*h*2, like a format that
+ * leaves its depth at 0. A frame-based format never declares a buffer size, and a
+ * limit below its depth would cut large pictures, so its depth counts too.
  */
 static void uvc_repair_frame_desc(uvc_format_desc_t *format,
                                   uvc_frame_desc_t *frame) {
   uint32_t min_interval, max_interval, repaired;
 
   if (frame->dwMaxVideoFrameBufferSize == 0 && frame->wWidth && frame->wHeight) {
-    if (format->bDescriptorSubtype == UVC_VS_FORMAT_UNCOMPRESSED &&
-        format->bBitsPerPixel)
+    if (format->bDescriptorSubtype != UVC_VS_FORMAT_MJPEG && format->bBitsPerPixel)
       frame->dwMaxVideoFrameBufferSize =
         (uint32_t) format->bBitsPerPixel * frame->wWidth * frame->wHeight / 8;
     else
@@ -2261,14 +2260,17 @@ void uvc_close(uvc_device_handle_t *devh) {
   UVC_ENTER();
   uvc_context_t *ctx = devh->dev->ctx;
 
-  if (devh->streams)
-    uvc_stop_streaming(devh);
-
   /* The status interrupt transfer rides the VideoControl interface's endpoint and
-   * re-arms itself from _uvc_status_callback(), so it MUST be stopped before that
+   * re-arms itself from _uvc_status_callback(), so it MUST be stopped before any
    * interface is released below -- see uvc_stop_status_xfer(). */
   if (!uvc_stop_status_xfer(devh))
     devh->has_quarantined_status_xfer = 1;
+
+  /* Ending a stream releases its interface, except here: whether anything may be
+   * released is only known once every stream has ended, see the quarantine below. */
+  devh->closing = 1;
+  if (devh->streams)
+    uvc_stop_streaming(devh);
 
   /* devh-lifetime hotfix (round 2): if uvc_stop_streaming() -> uvc_stream_close()
    * had to quarantine any of this device's streams (a dead/unplugged device
@@ -2305,6 +2307,9 @@ void uvc_close(uvc_device_handle_t *devh) {
    * doing nothing, because uvcvideo then probes the function while usbfs still
    * holds the streaming interfaces, finds no streaming interface for the
    * terminal and registers no video node at all.
+   *
+   * That holds for the streams that ended cleanly as well, so uvc_stream_close()
+   * left their interfaces claimed and armed too (devh->closing).
    *
    * So the reattach has to happen after this process's usbfs handle is gone,
    * which is when there is no longer a transfer to race. devh->reattach_guard

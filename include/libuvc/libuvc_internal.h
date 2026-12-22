@@ -440,6 +440,11 @@ struct uvc_device_handle {
    * still owned by libusb. Quarantines the handle for the same reason
    * has_quarantined_stream does: a late callback dereferences devh. */
   uint8_t has_quarantined_status_xfer;
+  /** Set by uvc_close() before it ends the streams. uvc_stream_close() then leaves
+   * the stream's interface claimed and its reattach guard armed: uvc_close()
+   * releases every interface itself, VideoControl last, or none at all when it
+   * quarantines the handle. */
+  uint8_t closing;
   /** Out-of-process backstop that hands the kernel driver back for every
    * interface this handle still holds, however the process ends -- including
    * the exits that run no user code at all (SIGKILL, SIGSEGV, the watchdog's

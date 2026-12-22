@@ -207,6 +207,24 @@ TEST(PayloadHeader, DataBeyondFrameSizeDoesNotUnderflowTheClamp) {
   EXPECT_LE(f.handle()->got_bytes, kFrameBytes);
 }
 
+/* CeraLive: the case above starts a new frame, because a full healthy one is
+ * published at once. This one crosses the end of the frame inside a packet. */
+TEST(PayloadHeader, DataCrossingTheFrameSizeIsClamped) {
+  StreamFixture f;
+  uvc_stream_handle_t *strmh = f.handle();
+
+  std::vector<uint8_t> most{0x02, 0x00};
+  most.resize(2 + kFrameBytes - 1, 0x5a);
+  f.Process(most);
+  ASSERT_EQ(strmh->got_bytes, kFrameBytes - 1);
+
+  f.Process({0x02, 0x00, 0x11, 0x22, 0x33, 0x44});
+  EXPECT_EQ(strmh->got_bytes, 0u);
+  ASSERT_EQ(strmh->hold_bytes, kFrameBytes);
+  EXPECT_EQ(strmh->holdbuf[kFrameBytes - 2], 0x5a);
+  EXPECT_EQ(strmh->holdbuf[kFrameBytes - 1], 0x11);
+}
+
 /* Metadata is clamped the same way and had the same underflow. */
 TEST(PayloadHeader, MetadataBeyondBufferDoesNotUnderflowTheClamp) {
   StreamFixture f;

@@ -127,6 +127,8 @@ jobs:
               "libuvc.descriptor.after_endpoint",
               "libuvc.descriptor.parser_short_block",
               "libuvc.descriptor.format_fields",
+              "libuvc.descriptor.diag_depth",
+              "libuvc.descriptor.format_depth",
               "libuvc.negotiation.exact_competing",
               "libuvc.negotiation.exact_get_error",
               "libuvc.negotiation.exact_interval",
@@ -198,6 +200,10 @@ jobs:
               "libuvc.frame.transfers_gone_iso",
               "libuvc.frame.frame_source",
               "libuvc.frame.empty_frame",
+              "libuvc.frame.refused_growth",
+              "libuvc.frame.duplicate_metadata",
+              "libuvc.frame.duplicate_refused",
+              "libuvc.frame.odd_size_start",
               "libuvc.teardown.status_xfer_stops_before_control_release",
               "libuvc.teardown.every_claimed_interface_released_control_last",
               "libuvc.teardown.no_status_endpoint_unchanged",
@@ -206,6 +212,9 @@ jobs:
               "libuvc.teardown.cancel_not_found_still_drains",
               "libuvc.teardown.undeliverable_status_xfer_quarantines",
               "libuvc.teardown.quarantined_handle_stays_armed",
+              "libuvc.teardown.linked_stream_released_after_status",
+              "libuvc.teardown.quarantined_status_keeps_linked_stream",
+              "libuvc.teardown.quarantined_stream_keeps_other_stream",
               "libuvc.reattach.rebinds_after_sigkill",
               "libuvc.reattach.disarmed_interfaces_are_not_rebound",
               "libuvc.reattach.busy_interface_is_retried",
@@ -228,7 +237,7 @@ jobs:
           ctest --test-dir "$result_dir/build" --show-only=json-v1 \
             > "$result_dir/inventory.json"
           jq -e --argjson expected "$REGRESSION_TESTS" '
-            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 120)
+            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 129)
           ' "$result_dir/inventory.json" \
             2>&1 | tee "$result_dir/inventory-check.log"
 
@@ -276,15 +285,15 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-noguard --parallel
-          # Remove only the ten guard-specific cases from the verified inventory.
+          # Remove only the twelve guard-specific cases from the verified inventory.
           inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
           ctest --test-dir build-noguard --show-only=json-v1 \
             | jq -e --slurpfile full "$inventory" '
-                     (.tests | length == 110)
+                     (.tests | length == 117)
                      and (([.tests[].name] | sort) ==
                           ([$full[0].tests[].name | select(
                             (startswith("libuvc.reattach.") or
-                             . == "libuvc.teardown.quarantined_handle_stays_armed") | not)] | sort))
+                             startswith("libuvc.teardown.quarantined_")) | not)] | sort))
                      and ([.tests[].name] | map(startswith("libuvc.reattach.")) | any | not)'
           ctest --test-dir build-noguard --output-on-failure --no-tests=error
           echo "PASS: guard OFF variant builds and keeps the pre-guard suite green"
@@ -295,6 +304,14 @@ jobs:
           echo "PASS: shared library produced"
           test -f build/libuvc.a
           echo "PASS: static library produced"
+
+      - name: Check the library as other projects use it
+        run: |
+          cmake --install build --prefix "$PWD/build/prefix"
+          cmake -S tests/package/installed -B build/installed -DCMAKE_PREFIX_PATH="$PWD/build/prefix"
+          cmake --build build/installed
+          cmake -S tests/package/embedded -B build/embedded
+          echo "PASS: static package links, DISABLE_JPEG leaves libjpeg out of a parent's build"
 
       - name: Show ccache statistics
         if: ${{ always() }}
@@ -417,7 +434,7 @@ jobs:
           ctest --test-dir build/asan --show-only=json-v1 \
             | jq -er --argjson regression "$REGRESSION_TESTS" '
                 ($regression + ["libuvc.sanitizer.leak_is_reported"] | sort) as $expected
-                | if (.tests | length == 121) and ([.tests[].name] | sort) == $expected
+                | if (.tests | length == 130) and ([.tests[].name] | sort) == $expected
                   then $expected[]
                   else error("Unexpected ASan test inventory") end
               ' > build/asan/expected.txt
@@ -481,10 +498,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # clang only recommends the sanitizer runtimes. 18 is what clang is on 24.04.
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y clang libgtest-dev libusb-1.0-0-dev libjpeg-dev
+          sudo apt-get install -y clang libclang-rt-18-dev libgtest-dev libusb-1.0-0-dev libjpeg-dev
           cmake --version
           clang --version
 

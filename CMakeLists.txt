@@ -88,6 +88,8 @@ set(SOURCES
 
 find_package(LibUSB)
 
+# Not JPEG_FOUND: a parent project that uses JPEG itself has set that already.
+set(LIBUVC_HAS_JPEG FALSE)
 if(DISABLE_JPEG)
   message(STATUS "libuvc will not support JPEG decoding.")
 else()
@@ -169,7 +171,7 @@ foreach(target_name IN LISTS UVC_TARGETS)
     # libusb-1.0 used internally so we link to it privately.
     PRIVATE LibUSB::LibUSB ${threads}
   )
-  if(JPEG_FOUND)
+  if(LIBUVC_HAS_JPEG)
     target_link_libraries(${target_name}
       PRIVATE JPEG::JPEG
     )
@@ -246,9 +248,14 @@ if(BUILD_TESTING)
   endif()
 
   foreach(test_target ${UVC_TEST_TARGETS})
+    # The cases count packets too, so they need the library's limit.
+    if(NOT "${LIBUVC_PACKETS_PER_TRANSFER_MAX}" STREQUAL "")
+      target_compile_definitions(${test_target}
+        PRIVATE LIBUVC_PACKETS_PER_TRANSFER_MAX=${LIBUVC_PACKETS_PER_TRANSFER_MAX})
+    endif()
     target_link_libraries(${test_target}
       PRIVATE uvc_static LibUSB::LibUSB ${threads})
-    if(JPEG_FOUND)
+    if(LIBUVC_HAS_JPEG)
       target_link_libraries(${test_target} PRIVATE JPEG::JPEG)
     endif()
   endforeach()
@@ -301,6 +308,8 @@ if(BUILD_TESTING)
       high_values
       diag_intervals
       format_intervals
+      diag_depth
+      format_depth
       no_match
       unreadable_device
       no_camera_terminal
@@ -334,7 +343,8 @@ if(BUILD_TESTING)
       bulk_sync header_fields stream_lost restart_inside header_warning live_bulk live_iso
       live_model cost_bulk cost_iso stream_interface endpoint_budget
       interface_lookup claim_numbers transfers_gone_bulk transfers_gone_iso
-      frame_source empty_frame)
+      frame_source empty_frame refused_growth duplicate_metadata duplicate_refused
+      odd_size_start)
     add_test(NAME libuvc.frame.${case_name}
       COMMAND uvc_frame_assertions --case ${case_name})
     set_tests_properties(libuvc.frame.${case_name} PROPERTIES TIMEOUT 5)
@@ -350,7 +360,8 @@ if(BUILD_TESTING)
       sparse_interfaces_control_released_last
       high_index_interfaces_released
       cancel_not_found_still_drains
-      undeliverable_status_xfer_quarantines)
+      undeliverable_status_xfer_quarantines
+      linked_stream_released_after_status)
     add_test(NAME libuvc.teardown.${case_name}
       COMMAND uvc_teardown_assertions --case ${case_name})
   endforeach()
@@ -359,12 +370,16 @@ if(BUILD_TESTING)
     PROPERTIES TIMEOUT 5)
 
   if(LIBUVC_REATTACH_GUARD)
-    # Asserts what a quarantining close leaves behind FOR the backstop, so it
-    # only means anything when the backstop is compiled in.
-    add_test(NAME libuvc.teardown.quarantined_handle_stays_armed
-      COMMAND uvc_teardown_assertions --case quarantined_handle_stays_armed)
-    set_tests_properties(libuvc.teardown.quarantined_handle_stays_armed
-      PROPERTIES TIMEOUT 5)
+    # These assert what a quarantining close leaves behind FOR the backstop, so
+    # they only mean anything when the backstop is compiled in.
+    foreach(case_name
+        quarantined_handle_stays_armed
+        quarantined_status_keeps_linked_stream
+        quarantined_stream_keeps_other_stream)
+      add_test(NAME libuvc.teardown.${case_name}
+        COMMAND uvc_teardown_assertions --case ${case_name})
+      set_tests_properties(libuvc.teardown.${case_name} PROPERTIES TIMEOUT 5)
+    endforeach()
 
     set_property(TARGET uvc_reattach_guard_assertions APPEND_STRING
       PROPERTY LINK_FLAGS " -Wl,--wrap=ioctl -Wl,--wrap=libusb_detach_kernel_driver -Wl,--wrap=libusb_claim_interface -Wl,--wrap=libusb_release_interface -Wl,--wrap=libusb_set_interface_alt_setting -Wl,--wrap=libusb_attach_kernel_driver -Wl,--wrap=libusb_get_device_descriptor -Wl,--wrap=libusb_get_bus_number -Wl,--wrap=libusb_get_device_address")
@@ -515,7 +530,7 @@ if(LIBUVC_INSTALL)
     DESTINATION ${CMAKE_INSTALL_CMAKEDIR}
   )
 
-  if(JPEG_FOUND)
+  if(LIBUVC_HAS_JPEG)
     # If we have used JPEG library we need to 
     # add linker flag for it in config file for pkgconfig
     set(PKGCONFIG_JPEG_LDFLAG "-ljpeg")

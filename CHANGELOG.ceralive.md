@@ -49,6 +49,13 @@ names the author of every commit. The changes that a program or a camera notices
   `uvc_stream_get_current_ctrl()` (upstream #202 by @jksiezni), and the id `Y8  ` for
   GRAY8 (upstream #353 by @drinkcat). An id of all zeros no longer matches a group of
   formats (upstream #354 by @drinkcat).
+- **An exact-interval request can match two streams where it matched one.**
+  `uvc_get_stream_ctrl_format_size_interval()` then returns `UVC_ERROR_INVALID_MODE`.
+  This happens for `UVC_FRAME_FORMAT_UNCOMPRESSED` on a camera that offers the size and
+  interval in YUY2 and also in I420 or NV21, and for GRAY8 on one that offers them as
+  both `Y800` and `Y8  `. In the first case, ask for the format itself.
+- **The printed listings show an MJPEG format's flags as `flags`.** They are kept now,
+  and share a byte with the bits per pixel of the other formats.
 - **Status reports:** the attributes 3 and 4 of UVC 1.5 have names, and a reserved
   value is reported as `UVC_STATUS_ATTRIBUTE_UNKNOWN` (upstream #346 by @drinkcat).
 - **Build:** CMake 3.21 or newer is required. New options are `DISABLE_JPEG`,
@@ -65,9 +72,6 @@ What stays different from upstream 0.0.10:
   `uvc_get_power_mode_bitmap()` returns the same byte under its own type.
 - **`uvc_device_descriptor_t.bcdUVC` keeps its name.** It has never been filled. Use
   `uvc_get_spec_version()`.
-- **The size of a frame that declares none** is width x height x 2 for every
-  compressed format. A frame-based format that gave a number of bits per pixel used
-  that number before. MJPEG flags, which are now kept, share that byte.
 - Upstream's tests are built with `LIBUVC_BUILD_GTEST`, not `BUILD_TESTING`, and
   sanitizers with `LIBUVC_SANITIZE`, not `ENABLE_SANITIZERS`. The number of transfers
   is set at run time, not by CMake. The Android example is left out.
@@ -182,6 +186,26 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
   builds and tests the `OFF` variant too.
 
 ### Fixed
+
+- **`uvc_close()` no longer gives a stream's interface back too early.** With a stream
+  still open, it released that interface and handed its driver back before it had
+  stopped the status transfer, and did so even when the transfer never ended and the
+  handle had to be kept. The status transfer now stops first. If the handle is kept,
+  because of that transfer or of any stream's, no interface is released and all stay
+  armed for the reattach helper. `uvc_stream_close()` is unchanged.
+- **NV12, NV21, I420 and P010 with an odd width or height are refused at start.**
+  `uvc_stream_start()` returned success and no frame was ever delivered. It now returns
+  `UVC_ERROR_INVALID_MODE`.
+- **Running out of memory leaves an output frame as it was.** The converters lost its
+  old image block, and `uvc_duplicate_frame()` crashed when the metadata did not fit.
+  Both return `UVC_ERROR_NO_MEM` and the frame can be used again.
+- **`uvc_duplicate_frame()` leaks no metadata.** For an output that does not own its
+  data, it allocated a block that nobody freed. It now copies the metadata only into a
+  buffer of the caller that is large enough, and otherwise sets `metadata_bytes` to 0.
+  A picture without metadata no longer keeps that of the one copied before.
+- **`DISABLE_JPEG` also works in a project that uses libjpeg itself.** An embedded
+  libuvc still linked it. The installed CMake package now finds the thread library that
+  the static library needs.
 
 - **A negative whole rate is refused.** `uvc_get_stream_ctrl_format_size()`
   divided by the rate, so a negative one wrapped into an interval of about seven

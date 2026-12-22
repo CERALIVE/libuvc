@@ -101,22 +101,23 @@ Linux CTest suite. Configure, build, inspect, and run its static build with:
       -DBUILD_TESTING=ON
     cmake --build build/regression --parallel
     ctest --test-dir build/regression --show-only=json-v1 \
-      | jq -e '.tests | length == 120'
+      | jq -e '.tests | length == 129'
     ctest --test-dir build/regression --output-on-failure --no-tests=error
 
-The 120 cases are grouped as descriptor (26: `h264`, `h265`,
+The 129 cases are grouped as descriptor (28: `h264`, `h265`,
 `truncated_format`, `truncated_frame`, `degenerate_h26x`,
 `scanner_vc_header_short`, `scanner_vc_oversized`, `scanner_vc_zero`,
 `scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`,
 `interface_numbers`, `missing_altsetting`, `descriptor_lengths`,
 `missing_format`, `foreign_descriptor`, `high_values`, `diag_intervals`,
 `format_intervals`, `no_match`, `unreadable_device`, `no_camera_terminal`,
-`encoding_unit`, `after_endpoint`, `parser_short_block`, `format_fields`),
+`encoding_unit`, `after_endpoint`, `parser_short_block`, `format_fields`,
+`diag_depth`, `format_depth`),
 negotiation (16: `h264`, `h265`, `near_match`, `probe_set_error`,
 `probe_get_error`, `interface_fallback`, `exact_interval`, `exact_refusal`,
 `exact_competing`, `exact_readback`, `exact_set_error`, `exact_get_error`,
 `integer_rates`, `integer_refusal`, `null_format_id`, `format_ids`),
-transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (52:
+transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (56:
 `raw`, `compressed`, `metadata`, `image`,
 `wait_image`, `meta_failure`, `callback`, `open_buffers`, `sync`, `transfer`,
 `buffer`, `thread`, `submission`, `bounds`, `boundaries`, `wire_bounds`,
@@ -128,14 +129,17 @@ transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (52:
 `restart_inside`, `header_warning`, `live_bulk`, `live_iso`,
 `live_model`, `cost_bulk`, `cost_iso`, `stream_interface`,
 `endpoint_budget`, `interface_lookup`, `claim_numbers`,
-`transfers_gone_bulk`, `transfers_gone_iso`, `frame_source`, `empty_frame`),
+`transfers_gone_bulk`, `transfers_gone_iso`, `frame_source`, `empty_frame`,
+`refused_growth`, `duplicate_metadata`, `duplicate_refused`, `odd_size_start`),
 control (2: `power_mode`, `short_transfer`), status (2: `short_error_packet`,
-`reserved_attribute`), teardown (8:
+`reserved_attribute`), teardown (11:
 `status_xfer_stops_before_control_release`,
 `every_claimed_interface_released_control_last`,
 `no_status_endpoint_unchanged`, `sparse_interfaces_control_released_last`,
 `high_index_interfaces_released`, `cancel_not_found_still_drains`,
-`undeliverable_status_xfer_quarantines`, `quarantined_handle_stays_armed`),
+`undeliverable_status_xfer_quarantines`, `linked_stream_released_after_status`,
+`quarantined_handle_stays_armed`, `quarantined_status_keeps_linked_stream`,
+`quarantined_stream_keeps_other_stream`),
 reattach (9: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 `busy_interface_is_retried`, `rebinds_despite_a_foreign_atfork_handler`,
 `connect_ioctl_is_what_libusb_would_issue`,
@@ -145,8 +149,8 @@ reattach (9: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 (1: `close_races_status_callback`), and event_thread
 (1: `reopen_services_events`).
 
-The ten guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
-`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 110 guard-independent cases, and CI
+The twelve guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
+`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 117 guard-independent cases, and CI
 runs that configuration too so a rollback stays a real rollback. Four of the
 reattach cases really do `SIGKILL` a forked victim process — that is the point,
 since the defect is defined by cleanup code never running. One of those four
@@ -157,7 +161,8 @@ claim that fails in a process that stays alive, which is a different defect with
 the same symptom.
 
 CI runs this suite without camera hardware on Ubuntu 22.04
-and Ubuntu 24.04. See
+and Ubuntu 24.04. It also builds the two projects in `tests/package/`: one links the
+installed static library, the other embeds libuvc with `DISABLE_JPEG`. See
 `docs/evidence/uvc-camera-compat-stability.md` for its exact scope.
 
 ### Upstream's test suite
@@ -432,7 +437,9 @@ not visible from the call site — all regression-locked by the
    from the kernel driver it was just handed back to; the final `libusb_close()`
    then leaves it bound to nothing and the camera's `/dev/videoN` never returns.
    `status_mutex` keeps the callback's stopping-check and its resubmission atomic
-   against that stop.
+   against that stop. This includes the interface of a stream that is still open:
+   `uvc_close()` ends the stream after the status transfer, and releases its
+   interface with the others. `uvc_stream_close()` on its own releases it at once.
 2. **Every interface in `devh->claimed` is released, VideoControl LAST.** A
    failed negotiation can leave the streaming interface claimed, and reattaching
    the driver to VideoControl is what triggers `uvcvideo`'s probe — a probe that
@@ -484,11 +491,12 @@ not visible from the call site — all regression-locked by the
    invariant 1's defect exactly; with a quarantined stream the in-flight URB
    rides a VideoStreaming interface, so releasing VideoControl alone would make
    `uvcvideo` probe while usbfs still holds the streaming interfaces and
-   register no video node at all (invariant 2, in reverse). Both leave the
+   register no video node at all (invariant 2, in reverse). The interfaces of
+   streams that ended cleanly stay claimed with the rest. Both leave the
    handle armed and let the helper repair the binding once this process — and
    the transfer it was racing — is gone. A quarantine is a leak bounded by the
    process lifetime, not a wedged camera.
-   `libuvc.teardown.quarantined_handle_stays_armed` locks that down.
+   The `libuvc.teardown.quarantined_*` cases lock that down.
 
 ## Examples
 
