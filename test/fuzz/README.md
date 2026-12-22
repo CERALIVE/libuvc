@@ -7,8 +7,8 @@ the natural fuzzing target.
 
 `fuzz_descriptor` drives those parsers with a synthetic USB configuration
 whose class-specific descriptor bytes come from the fuzzer. It is the same
-shape as the reproducer in [libuvc/libuvc#300][300], and finds that bug from
-an empty corpus in under a minute.
+shape as the reproducer in [libuvc/libuvc#300][300]. `uvc_scan_streaming()`
+now rejects the missing interface with `UVC_ERROR_INVALID_DEVICE`.
 
 The entry point is `uvc_scan_control()` — the same function `uvc_open()`
 calls once it has a configuration descriptor. It selects the VideoControl
@@ -65,8 +65,7 @@ is only reachable with
 ./build-fuzz/test/fuzz_descriptor -max_len=16384 -max_total_time=60 corpus
 ```
 
-From an empty corpus this finds an out-of-bounds read in a few seconds. To
-keep going past the first crash and collect distinct ones:
+To keep fuzzing if a new input causes a crash and collect distinct crashes:
 
 ```sh
 ./build-fuzz/test/fuzz_descriptor -fork=4 -ignore_crashes=1 \

@@ -5,7 +5,7 @@ is merged into this fork, and why. The next sync starts from it.
 
 - Range: `68d07a00e11d1944e27b7295ee69673239c00b4b` (v0.0.7, our base) to
   `0cdcd62f93e4f37bdce5ebd729cd7fcabc402f24` (v0.0.10), 107 commits without merges.
-- Line numbers in our code are at fork commit `3a5ecc2`.
+- Line numbers in our code are at fork commit `3a5ecc2` unless noted otherwise.
 - Merge: `89c1405c50432fa762d16cf2ed86a43604ba850b`. Review fixes:
   `0ecbbb630b768a793082d087889602a69eca95bf`.
 - Pull request and issue numbers are those of `libuvc/libuvc`. "From" names the
@@ -14,7 +14,7 @@ is merged into this fork, and why. The next sync starts from it.
 | Verdict | Meaning | Commits |
 |---|---|---|
 | taken | Comes in as it is | 46 |
-| taken and adapted | Comes in with changes, or only in part | 31 |
+| taken and adapted | Comes in with changes, or only in part. Some changes arrive in the later steps named in their rows. | 31 |
 | ours kept | Our code stays, for the reason given | 7 |
 | dropped | Does not come in | 15 |
 | already ours | We had the same fix before | 8 |
@@ -44,7 +44,7 @@ is merged into this fork, and why. The next sync starts from it.
 | a6e73373 | device: Drop redundant newline from converted UVC_DEBUG call | Nicolas Boichat (@drinkcat) | #308 | ours kept | `src/device.c:410-411`. Only rewords the call that `5ae4bb8b` introduces. | 5 merge |
 | f982541e | pkgconfig: fix libdir and includedir paths | Jari Vetoniemi (@Cloudef) | #269 | taken | Ours puts the prefix in front of a directory that can already be absolute (`libuvc.pc.in:1-2`). | 5 merge |
 | cf5b46df | add basic UVC 1.50 support | Johannes Schlatow (@jschlatow) | #187 | taken and adapted | The 1.5 header is already accepted (`2f32812`, `src/device.c:1295-1297`). The 48-byte request merges without a conflict: restore ours (`src/stream.c:206-215`) in the merge, then step 8 adds it with checks on short answers. The clock still comes from the VideoControl header (`src/stream.c:277-279`). | 8 probe size |
-| 8ec3dc0c | Cleanup payload handling and fix an issue in populating frame data | Jakub Księżniak (@jksiezni) | #202 | ours kept | Our payload code is a rewrite (`src/stream.c:1056-1192`). Frames already use the stream's own descriptor lookup (`81371e5`, `src/stream.c:1917-1918`). One line merges without a conflict: it names the clock flag `UVC_STREAM_SCR` (`src/stream.c:1152`). The value is the same, so it can stay. | 5 merge |
+| 8ec3dc0c | Cleanup payload handling and fix an issue in populating frame data | Jakub Księżniak (@jksiezni) | #202 | ours kept | Our payload code is a rewrite (`src/stream.c:1056-1192`). Frames already use the stream's own descriptor lookup (`81371e5`, `src/stream.c:1917-1918`). Two hunks came in: `UVC_STREAM_PTS` and `UVC_STREAM_SCR` replace the same bit values with named constants (`src/stream.c:1190` and `src/stream.c:1201` at `5dc9eb51`). | 5 merge |
 | 9626c816 | Update utlist.h to version 2.0.2 | Jakub Księżniak (@jksiezni) | #202 | taken | The list macros we use keep their names and arguments. `DL_DELETE` now also asserts that the element has a previous link, which `DL_APPEND` always sets. | 5 merge |
 | ba936dc2 | Add function to get current control block from a stream | Jakub Księżniak (@jksiezni) | #202 | taken | New function only. It copies `cur_ctrl`, which ours changes only while the stream is stopped (`src/stream.c:418-450`). | 5 merge |
 | 94a188c8 | new cmake option DISABLE_JPEG | Reini Urban (@rurban) | #306 (from #287) | taken and adapted | The default (OFF) keeps JPEG support on. Linking uses `LIBUVC_HAS_JPEG`, not `JPEG_FOUND`, which a parent project may have set. | 5 merge |
@@ -131,7 +131,7 @@ is merged into this fork, and why. The next sync starts from it.
 | b0e9bc78 | stream: Set uvc_frame_t source to the device handle | Nicolas Boichat (@drinkcat) | #352 | taken and adapted | Ours never sets it. The line goes into our publication block (`src/stream.c:1992-2001`). Reported in #268 by @platinum78. | 5 merge |
 | d8161bbd | stream: Accept "Y8  " as an alias GUID for GRAY8 | Nicolas Boichat (@drinkcat) | #353 | taken | Previously only `Y800` matched (`src/stream.c:119-120`). An exact-interval request for GRAY8 now returns `UVC_ERROR_INVALID_MODE` if both `Y800` and `Y8  ` match the same size and interval. | 5 merge |
 | d3b3862c | stream: Mark ABS_FMT format table entries as abstract | Nicolas Boichat (@drinkcat) | #354 | taken | Ours has the same wrong flag (`src/stream.c:97`). | 5 merge |
-| 1085c805 | device: Fix off-by-four size checks in frame-based frame parser | Nicolas Boichat (@drinkcat) | #356 | already ours | `3d19246`, `src/device.c:1756-1765`. | 5 merge |
+| 1085c805 | device: Fix off-by-four size checks in frame-based frame parser | Nicolas Boichat (@drinkcat) | #356 | already ours | We already had the size checks (`3d19246`, `src/device.c:1756-1765`). We took the upstream regression test (`test/test_descriptor.cc:514-573` at `5dc9eb51`). | 5 merge |
 | 22163661 | device: Set bNumFrameDescriptors for uncompressed and MJPEG formats | Nicolas Boichat (@drinkcat) | #355 | taken | Ours leaves the field at 0 (`src/device.c:1603-1608`, `src/device.c:1673-1677`). | 5 merge |
 | 8c2a7624 | device: Stop clobbering MJPEG bmFlags | Nicolas Boichat (@drinkcat) | #355 | taken and adapted | Only MJPEG changes: its flags share storage with bits per pixel (`src/device.c:1711-1716`). Ignore that byte when repairing the size and print it as flags in both listings (`0ecbbb6`). | 5 merge |
 | 4d8dce30 | device: Skip UVC 1.5 encoding units instead of rejecting the device | Nicolas Boichat (@drinkcat) | #358 | taken | Ours refuses the whole camera (`src/device.c:1491-1492`). | 5 merge |

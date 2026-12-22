@@ -110,14 +110,16 @@ static inline unsigned char sat(int i) {
 /** @brief Duplicate a frame, preserving color format
  * @ingroup frame
  *
- * If @p out does not own its data (library_owns_data is 0), its metadata is copied
- * only into a buffer of the caller that is large enough, as given by
- * metadata_bytes. Otherwise the copy has none, and metadata_bytes is 0.
+ * For caller-owned output (library_owns_data is 0), set metadata_bytes to the
+ * size of the metadata buffer before every call, or 0 if there is no buffer.
+ * On success, metadata_bytes is the number of bytes copied, or 0 if the input
+ * has no metadata or the buffer is too small.
  *
  * @param in Original frame
  * @param out Duplicate frame
- * @return UVC_ERROR_NO_MEM if the image does not fit or memory runs out. @p out
- *         then still holds what it held before.
+ * @return UVC_ERROR_NO_MEM if the image does not fit or memory runs out.
+ *         A failed copy can change @p out. For example, a zero-byte image
+ *         can free the previous library-owned image and return UVC_ERROR_NO_MEM.
  */
 uvc_error_t uvc_duplicate_frame(uvc_frame_t *in, uvc_frame_t *out) {
   size_t metadata_bytes = in->metadata ? in->metadata_bytes : 0;

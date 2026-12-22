@@ -767,6 +767,16 @@ static void duplicate_metadata(void) {
   own.metadata_bytes = sizeof(room);
   CHECK(uvc_duplicate_frame(in, &own) == UVC_SUCCESS && own.metadata == room);
   CHECK(own.metadata_bytes == 2 && !memcmp(room, "\7\7", 2));
+  in->metadata_bytes = 0;
+  own.metadata_bytes = sizeof(room);
+  CHECK(uvc_duplicate_frame(in, &own) == UVC_SUCCESS && own.metadata == room);
+  CHECK(!own.metadata_bytes);
+  /* Restore the capacity after the empty result. */
+  in->metadata_bytes = 2;
+  memset(in->metadata, 3, 2);
+  own.metadata_bytes = sizeof(room);
+  CHECK(uvc_duplicate_frame(in, &own) == UVC_SUCCESS && own.metadata == room);
+  CHECK(own.metadata_bytes == 2 && !memcmp(room, "\3\3", 2));
   own.metadata_bytes = 1; /* too little room */
   CHECK(uvc_duplicate_frame(in, &own) == UVC_SUCCESS && own.metadata == room);
   CHECK(!own.metadata_bytes && buffers == before);

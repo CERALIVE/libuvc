@@ -49,6 +49,10 @@ names the author of every commit. The changes that a program or a camera notices
   `uvc_stream_get_current_ctrl()` (upstream #202 by @jksiezni), and the id `Y8  ` for
   GRAY8 (upstream #353 by @drinkcat). An id of all zeros no longer matches a group of
   formats (upstream #354 by @drinkcat).
+- **Whole-rate requests use the first match.** If a camera lists I420 before YUY2
+  at the requested size and frame rate, `uvc_get_stream_ctrl_format_size()` with
+  `UVC_FRAME_FORMAT_UNCOMPRESSED` can now select I420 instead of YUY2.
+  `uvc_any2bgr()` cannot convert I420. Ask for `UVC_FRAME_FORMAT_YUYV` to get YUY2.
 - **An exact-interval request can match two streams where it matched one.**
   `uvc_get_stream_ctrl_format_size_interval()` then returns `UVC_ERROR_INVALID_MODE`.
   This happens for `UVC_FRAME_FORMAT_UNCOMPRESSED` on a camera that offers the size and
