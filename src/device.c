@@ -150,7 +150,10 @@ uvc_error_t uvc_find_device(
   while (!found_dev && (test_dev = list[dev_idx++]) != NULL) {
     uvc_device_descriptor_t *desc;
 
-    if (uvc_get_device_descriptor(test_dev, &desc) != UVC_SUCCESS)
+    ret = uvc_get_device_descriptor(test_dev, &desc);
+    if (ret == UVC_ERROR_NO_MEM)
+      break; /* This may be the camera, so "not found" would be wrong. */
+    if (ret != UVC_SUCCESS)
       continue;
 
     if ((!vid || desc->idVendor == vid)
@@ -171,8 +174,10 @@ uvc_error_t uvc_find_device(
     UVC_EXIT(UVC_SUCCESS);
     return UVC_SUCCESS;
   } else {
-    UVC_EXIT(UVC_ERROR_NO_DEVICE);
-    return UVC_ERROR_NO_DEVICE;
+    if (ret != UVC_ERROR_NO_MEM)
+      ret = UVC_ERROR_NO_DEVICE;
+    UVC_EXIT(ret);
+    return ret;
   }
 }
 
@@ -216,23 +221,38 @@ uvc_error_t uvc_find_devices(
   found_dev = 0;
 
   list_internal = malloc(sizeof(*list_internal));
+  if (list_internal == NULL) {
+    uvc_free_device_list(list, 1);
+    UVC_EXIT(UVC_ERROR_NO_MEM);
+    return UVC_ERROR_NO_MEM;
+  }
   *list_internal = NULL;
 
   while ((test_dev = list[dev_idx++]) != NULL) {
     uvc_device_descriptor_t *desc;
 
-    if (uvc_get_device_descriptor(test_dev, &desc) != UVC_SUCCESS)
+    ret = uvc_get_device_descriptor(test_dev, &desc);
+    if (ret == UVC_ERROR_NO_MEM)
+      break;
+    if (ret != UVC_SUCCESS)
       continue;
 
     if ((!vid || desc->idVendor == vid)
         && (!pid || desc->idProduct == pid)
         && (!sn || (desc->serialNumber && !strcmp(desc->serialNumber, sn)))) {
+      uvc_device_t **longer = realloc(list_internal, (num_uvc_devices + 2) * sizeof(*longer));
+
+      if (longer == NULL) {
+        uvc_free_device_descriptor(desc);
+        ret = UVC_ERROR_NO_MEM;
+        break;
+      }
+      list_internal = longer;
+
       found_dev = 1;
       uvc_ref_device(test_dev);
 
       num_uvc_devices++;
-      list_internal = realloc(list_internal, (num_uvc_devices + 1) * sizeof(*list_internal));
-
       list_internal[num_uvc_devices - 1] = test_dev;
       list_internal[num_uvc_devices] = NULL;
     }
@@ -241,6 +261,12 @@ uvc_error_t uvc_find_devices(
   }
 
   uvc_free_device_list(list, 1);
+
+  if (ret == UVC_ERROR_NO_MEM) {
+    uvc_free_device_list(list_internal, 1);
+    UVC_EXIT(ret);
+    return ret;
+  }
 
   if (found_dev) {
     *devs = list_internal;
@@ -313,6 +339,11 @@ uvc_error_t uvc_wrap(
 #endif
 
   dev = calloc(1, sizeof(uvc_device_t));
+  if (dev == NULL) {
+    libusb_close(usb_devh);
+    UVC_EXIT(UVC_ERROR_NO_MEM);
+    return UVC_ERROR_NO_MEM;
+  }
   dev->ctx = context;
   dev->usb_dev = libusb_get_device(usb_devh);
 
@@ -364,6 +395,12 @@ static uvc_error_t uvc_open_internal(
   uvc_ref_device(dev);
 
   internal_devh = calloc(1, sizeof(*internal_devh));
+  if (internal_devh == NULL) {
+    libusb_close(usb_devh);
+    uvc_unref_device(dev);
+    UVC_EXIT(UVC_ERROR_NO_MEM);
+    return UVC_ERROR_NO_MEM;
+  }
   internal_devh->dev = dev;
   internal_devh->usb_devh = usb_devh;
   pthread_mutex_init(&internal_devh->status_mutex, NULL);
@@ -482,12 +519,15 @@ uvc_error_t uvc_get_device_info(uvc_device_handle_t *devh,
     return UVC_ERROR_NO_MEM;
   }
 
-  if (libusb_get_config_descriptor(devh->dev->usb_dev,
-				   0,
-				   &(internal_info->config)) != 0) {
+  ret = libusb_get_config_descriptor(devh->dev->usb_dev,
+				     0,
+				     &(internal_info->config));
+  if (ret != UVC_SUCCESS) {
     free(internal_info);
-    UVC_EXIT(UVC_ERROR_IO);
-    return UVC_ERROR_IO;
+    if (ret != UVC_ERROR_NO_MEM)
+      ret = UVC_ERROR_IO;
+    UVC_EXIT(ret);
+    return ret;
   }
 
   ret = uvc_scan_control(devh, internal_info);
@@ -501,6 +541,20 @@ uvc_error_t uvc_get_device_info(uvc_device_handle_t *devh,
 
   UVC_EXIT(ret);
   return ret;
+}
+
+/** @internal
+ * @brief Frees a still image frame descriptor that is in no list
+ */
+static void uvc_free_still_frame_desc(uvc_still_frame_desc_t *still_frame) {
+  uvc_still_frame_res_t *still_res, *still_res_tmp;
+
+  DL_FOREACH_SAFE(still_frame->imageSizePatterns, still_res, still_res_tmp) {
+    free(still_res);
+  }
+
+  free(still_frame->bCompression);
+  free(still_frame);
 }
 
 /**
@@ -520,7 +574,6 @@ void uvc_free_device_info(uvc_device_info_t *info) {
   uvc_format_desc_t *format, *format_tmp;
   uvc_frame_desc_t *frame, *frame_tmp;
   uvc_still_frame_desc_t *still_frame, *still_frame_tmp;
-  uvc_still_frame_res_t *still_res, *still_res_tmp;
 
   UVC_ENTER();
 
@@ -556,14 +609,7 @@ void uvc_free_device_info(uvc_device_info_t *info) {
 
       if(format->still_frame_desc) {
         DL_FOREACH_SAFE(format->still_frame_desc, still_frame, still_frame_tmp) {
-          DL_FOREACH_SAFE(still_frame->imageSizePatterns, still_res, still_res_tmp) {
-            free(still_res);
-          }
-
-          if(still_frame->bCompression) {
-              free(still_frame->bCompression);
-          }
-          free(still_frame);
+          uvc_free_still_frame_desc(still_frame);
         }
       }
 
@@ -583,12 +629,48 @@ void uvc_free_device_info(uvc_device_info_t *info) {
   UVC_EXIT_VOID();
 }
 
+/** @internal
+ * @brief Read the strings that a device descriptor names
+ *
+ * A string that the device does not have, or does not answer for, stays NULL.
+ */
+static uvc_error_t get_device_strings(
+        struct libusb_device_handle *usb_devh,
+        const struct libusb_device_descriptor *usb_desc,
+        uvc_device_descriptor_t *desc) {
+  const struct {
+    uint8_t index;
+    const char **text;
+  } strings[] = {
+    {usb_desc->iSerialNumber, &desc->serialNumber},
+    {usb_desc->iManufacturer, &desc->manufacturer},
+    {usb_desc->iProduct, &desc->product}
+  };
+  unsigned char buf[64];
+  size_t i;
+
+  for (i = 0; i < sizeof(strings) / sizeof(strings[0]); ++i) {
+    int bytes = libusb_get_string_descriptor_ascii(
+        usb_devh, strings[i].index, buf, sizeof(buf));
+
+    if (bytes == LIBUSB_ERROR_NO_MEM)
+      return UVC_ERROR_NO_MEM;
+    if (bytes <= 0)
+      continue;
+
+    *strings[i].text = strdup((const char*) buf);
+    if (*strings[i].text == NULL)
+      return UVC_ERROR_NO_MEM;
+  }
+
+  return UVC_SUCCESS;
+}
+
 static uvc_error_t get_device_descriptor(
         uvc_device_handle_t *devh,
         uvc_device_descriptor_t **desc) {
   uvc_device_descriptor_t *desc_internal;
   struct libusb_device_descriptor usb_desc;
-  struct libusb_device_handle *usb_devh;
   uvc_error_t ret;
 
   UVC_ENTER();
@@ -598,8 +680,6 @@ static uvc_error_t get_device_descriptor(
     return UVC_ERROR_INVALID_PARAM;
   }
 
-  usb_devh = devh->usb_devh;
-
   ret = libusb_get_device_descriptor(devh->dev->usb_dev, &usb_desc);
 
   if (ret != UVC_SUCCESS) {
@@ -608,28 +688,19 @@ static uvc_error_t get_device_descriptor(
   }
 
   desc_internal = calloc(1, sizeof(*desc_internal));
+  if (desc_internal == NULL) {
+    UVC_EXIT(UVC_ERROR_NO_MEM);
+    return UVC_ERROR_NO_MEM;
+  }
   desc_internal->idVendor = usb_desc.idVendor;
   desc_internal->idProduct = usb_desc.idProduct;
 
-  unsigned char buf[64];
-
-  int bytes = libusb_get_string_descriptor_ascii(
-          usb_devh, usb_desc.iSerialNumber, buf, sizeof(buf));
-
-  if (bytes > 0)
-    desc_internal->serialNumber = strdup((const char*) buf);
-
-  bytes = libusb_get_string_descriptor_ascii(
-          usb_devh, usb_desc.iManufacturer, buf, sizeof(buf));
-
-  if (bytes > 0)
-    desc_internal->manufacturer = strdup((const char*) buf);
-
-  bytes = libusb_get_string_descriptor_ascii(
-          usb_devh, usb_desc.iProduct, buf, sizeof(buf));
-
-  if (bytes > 0)
-    desc_internal->product = strdup((const char*) buf);
+  ret = get_device_strings(devh->usb_devh, &usb_desc, desc_internal);
+  if (ret != UVC_SUCCESS) {
+    uvc_free_device_descriptor(desc_internal);
+    UVC_EXIT(ret);
+    return ret;
+  }
 
   *desc = desc_internal;
 
@@ -666,34 +737,27 @@ uvc_error_t uvc_get_device_descriptor(
   }
 
   desc_internal = calloc(1, sizeof(*desc_internal));
+  if (desc_internal == NULL) {
+    UVC_EXIT(UVC_ERROR_NO_MEM);
+    return UVC_ERROR_NO_MEM;
+  }
   desc_internal->idVendor = usb_desc.idVendor;
   desc_internal->idProduct = usb_desc.idProduct;
 
-  if (libusb_open(dev->usb_dev, &usb_devh) == 0) {
-    unsigned char buf[64];
-
-    int bytes = libusb_get_string_descriptor_ascii(
-        usb_devh, usb_desc.iSerialNumber, buf, sizeof(buf));
-
-    if (bytes > 0)
-      desc_internal->serialNumber = strdup((const char*) buf);
-
-    bytes = libusb_get_string_descriptor_ascii(
-        usb_devh, usb_desc.iManufacturer, buf, sizeof(buf));
-
-    if (bytes > 0)
-      desc_internal->manufacturer = strdup((const char*) buf);
-
-    bytes = libusb_get_string_descriptor_ascii(
-        usb_devh, usb_desc.iProduct, buf, sizeof(buf));
-
-    if (bytes > 0)
-      desc_internal->product = strdup((const char*) buf);
-
+  ret = libusb_open(dev->usb_dev, &usb_devh);
+  if (ret == UVC_SUCCESS) {
+    ret = get_device_strings(usb_devh, &usb_desc, desc_internal);
     libusb_close(usb_devh);
-  } else {
+  } else if (ret != UVC_ERROR_NO_MEM) {
     UVC_DEBUG("can't open device %04x:%04x, not fetching serial etc.",
 	      usb_desc.idVendor, usb_desc.idProduct);
+    ret = UVC_SUCCESS;
+  }
+
+  if (ret != UVC_SUCCESS) {
+    uvc_free_device_descriptor(desc_internal);
+    UVC_EXIT(ret);
+    return ret;
   }
 
   *desc = desc_internal;
@@ -765,11 +829,17 @@ uvc_error_t uvc_get_device_list(
   num_usb_devices = libusb_get_device_list(ctx->usb_ctx, &usb_dev_list);
 
   if (num_usb_devices < 0) {
-    UVC_EXIT(UVC_ERROR_IO);
-    return UVC_ERROR_IO;
+    uvc_error_t ret = num_usb_devices == LIBUSB_ERROR_NO_MEM ? UVC_ERROR_NO_MEM : UVC_ERROR_IO;
+    UVC_EXIT(ret);
+    return ret;
   }
 
   list_internal = malloc(sizeof(*list_internal));
+  if (list_internal == NULL) {
+    libusb_free_device_list(usb_dev_list, 1);
+    UVC_EXIT(UVC_ERROR_NO_MEM);
+    return UVC_ERROR_NO_MEM;
+  }
   *list_internal = NULL;
 
   num_uvc_devices = 0;
@@ -778,10 +848,12 @@ uvc_error_t uvc_get_device_list(
   while ((usb_dev = usb_dev_list[++dev_idx]) != NULL) {
     got_interface = 0;
 
-    if (libusb_get_device_descriptor(usb_dev, &desc) != LIBUSB_SUCCESS)
-      continue;
-
-    if (libusb_get_config_descriptor(usb_dev, 0, &config) != 0)
+    int err = libusb_get_device_descriptor(usb_dev, &desc);
+    if (err == LIBUSB_SUCCESS)
+      err = libusb_get_config_descriptor(usb_dev, 0, &config);
+    if (err == LIBUSB_ERROR_NO_MEM)
+      goto no_mem; /* This may be a camera, so the list would lack it. */
+    if (err != LIBUSB_SUCCESS)
       continue;
 
     for (interface_idx = 0;
@@ -821,15 +893,20 @@ uvc_error_t uvc_get_device_list(
     libusb_free_config_descriptor(config);
 
     if (got_interface) {
+      uvc_device_t **longer = realloc(list_internal, (num_uvc_devices + 2) * sizeof(*longer));
+      if (longer == NULL)
+        goto no_mem;
+      list_internal = longer;
+
       uvc_device_t *uvc_dev = malloc(sizeof(*uvc_dev));
+      if (uvc_dev == NULL)
+        goto no_mem;
       uvc_dev->ctx = ctx;
       uvc_dev->ref = 0;
       uvc_dev->usb_dev = usb_dev;
       uvc_ref_device(uvc_dev);
 
       num_uvc_devices++;
-      list_internal = realloc(list_internal, (num_uvc_devices + 1) * sizeof(*list_internal));
-
       list_internal[num_uvc_devices - 1] = uvc_dev;
       list_internal[num_uvc_devices] = NULL;
 
@@ -845,6 +922,12 @@ uvc_error_t uvc_get_device_list(
 
   UVC_EXIT(UVC_SUCCESS);
   return UVC_SUCCESS;
+
+no_mem:
+  uvc_free_device_list(list_internal, 1);
+  libusb_free_device_list(usb_dev_list, 1);
+  UVC_EXIT(UVC_ERROR_NO_MEM);
+  return UVC_ERROR_NO_MEM;
 }
 
 /**
@@ -1122,18 +1205,34 @@ uvc_error_t uvc_claim_if(uvc_device_handle_t *devh, int idx) {
       && ret != LIBUSB_ERROR_NOT_SUPPORTED) {
     UVC_DEBUG("not claiming interface %d: unable to detach kernel driver (%s)",
               idx, uvc_strerror(ret));
-    /* The driver is still exactly where it was, so there is nothing to hand
-     * back and nothing for the helper to repair. */
-    uvc_reattach_guard_disarm(devh->reattach_guard, idx);
+    /* The driver is still exactly where it was. Unless an earlier call left it
+     * detached, there is nothing to hand back and nothing for the helper to
+     * repair. */
+    if (!(devh->driver_owed & ( 1u << idx )))
+      uvc_reattach_guard_disarm(devh->reattach_guard, idx);
     UVC_EXIT(ret);
     return ret;
   }
+  if (ret == UVC_SUCCESS)
+    devh->driver_owed |= ( 1u << idx );
 
   UVC_DEBUG("claiming interface %d", idx);
   ret = libusb_claim_interface(devh->usb_devh, idx);
 
   if (ret == UVC_SUCCESS) {
     devh->claimed |= ( 1u << idx );
+    UVC_EXIT(ret);
+    return ret;
+  }
+
+  if (!(devh->driver_owed & ( 1u << idx ))) {
+    /* There was no driver to take, now or in an earlier call, so there is none to
+     * hand back. libusb also answers NOT_FOUND while another process holds the
+     * interface through usbfs, and neither this process nor the helper may
+     * disturb that one. */
+    UVC_DEBUG("interface %d not claimed (%s); it had no kernel driver to detach",
+              idx, uvc_strerror(ret));
+    uvc_reattach_guard_disarm(devh->reattach_guard, idx);
     UVC_EXIT(ret);
     return ret;
   }
@@ -1153,6 +1252,7 @@ uvc_error_t uvc_claim_if(uvc_device_handle_t *devh, int idx) {
    * function's business, not the caller's. */
   if (reattach == UVC_SUCCESS || reattach == LIBUSB_ERROR_NOT_FOUND
       || reattach == LIBUSB_ERROR_NOT_SUPPORTED) {
+    devh->driver_owed &= ~( 1u << idx );
     uvc_reattach_guard_disarm(devh->reattach_guard, idx);
     UVC_DEBUG("interface %d not claimed (%s); kernel driver handed back",
               idx, uvc_strerror(ret));
@@ -1212,8 +1312,12 @@ uvc_error_t uvc_release_if(uvc_device_handle_t *devh, int idx) {
      * back. A hard reattach failure leaves it armed, so the backstop retries it
      * once this process's usbfs handle -- and the claim the reattach lost to --
      * is gone. */
-    if (ret == UVC_SUCCESS)
+    if (ret == UVC_SUCCESS) {
+      devh->driver_owed &= ~( 1u << idx );
       uvc_reattach_guard_disarm(devh->reattach_guard, idx);
+    } else {
+      devh->driver_owed |= ( 1u << idx );
+    }
   }
 
   UVC_EXIT(ret);
@@ -1238,18 +1342,23 @@ uvc_error_t uvc_scan_control(uvc_device_handle_t *devh, uvc_device_info_t *info)
 
   UVC_ENTER();
 
-  ret = UVC_SUCCESS;
   if_desc = NULL;
 
   uvc_device_descriptor_t* dev_desc;
   int haveTISCamera = 0;
-  if ( get_device_descriptor ( devh, &dev_desc ) == UVC_SUCCESS ) {
+  ret = get_device_descriptor ( devh, &dev_desc );
+  if ( ret == UVC_ERROR_NO_MEM ) {
+    UVC_EXIT(ret);
+    return ret;
+  }
+  if ( ret == UVC_SUCCESS ) {
     if ( 0x199e == dev_desc->idVendor && ( 0x8101 == dev_desc->idProduct ||
         0x8102 == dev_desc->idProduct )) {
       haveTISCamera = 1;
     }
     uvc_free_device_descriptor ( dev_desc );
   }
+  ret = UVC_SUCCESS; /* A descriptor that cannot be read only hides that quirk. */
 
   for (interface_idx = 0; interface_idx < info->config->bNumInterfaces; ++interface_idx) {
     if (info->config->interface[interface_idx].num_altsetting < 1)
@@ -1271,7 +1380,8 @@ uvc_error_t uvc_scan_control(uvc_device_handle_t *devh, uvc_device_info_t *info)
   }
 
   info->ctrl_if.bInterfaceNumber = if_desc->bInterfaceNumber;
-  if (if_desc->bNumEndpoints != 0) {
+  /* The array can be NULL all the same, see uvc_scan_streaming(). */
+  if (if_desc->bNumEndpoints != 0 && if_desc->endpoint != NULL) {
     info->ctrl_if.bEndpointAddress = if_desc->endpoint[0].bEndpointAddress;
   }
 
@@ -1391,6 +1501,10 @@ uvc_error_t uvc_parse_vc_input_terminal(uvc_device_t *dev,
   }
 
   term = calloc(1, sizeof(*term));
+  if (term == NULL) {
+    UVC_EXIT(UVC_ERROR_NO_MEM);
+    return UVC_ERROR_NO_MEM;
+  }
 
   term->bTerminalID = block[3];
   term->wTerminalType = SW_TO_SHORT(&block[4]);
@@ -1425,6 +1539,10 @@ uvc_error_t uvc_parse_vc_processing_unit(uvc_device_t *dev,
   }
 
   unit = calloc(1, sizeof(*unit));
+  if (unit == NULL) {
+    UVC_EXIT(UVC_ERROR_NO_MEM);
+    return UVC_ERROR_NO_MEM;
+  }
   unit->bUnitID = block[3];
   unit->bSourceID = block[4];
 
@@ -1455,6 +1573,10 @@ uvc_error_t uvc_parse_vc_selector_unit(uvc_device_t *dev,
   }
 
   unit = calloc(1, sizeof(*unit));
+  if (unit == NULL) {
+    UVC_EXIT(UVC_ERROR_NO_MEM);
+    return UVC_ERROR_NO_MEM;
+  }
   unit->bUnitID = block[3];
 
   DL_APPEND(info->ctrl_if.selector_unit_descs, unit);
@@ -1485,6 +1607,10 @@ uvc_error_t uvc_parse_vc_extension_unit(uvc_device_t *dev,
   }
 
   unit = calloc(1, sizeof(*unit));
+  if (unit == NULL) {
+    UVC_EXIT(UVC_ERROR_NO_MEM);
+    return UVC_ERROR_NO_MEM;
+  }
   unit->bUnitID = block[3];
   memcpy(unit->guidExtensionCode, &block[4], 16);
 
@@ -1615,6 +1741,10 @@ uvc_error_t uvc_scan_streaming(uvc_device_t *dev,
   }
 
   stream_if = calloc(1, sizeof(*stream_if));
+  if (stream_if == NULL) {
+    UVC_EXIT(UVC_ERROR_NO_MEM);
+    return UVC_ERROR_NO_MEM;
+  }
   stream_if->parent = info;
   stream_if->bInterfaceNumber = if_desc->bInterfaceNumber;
   DL_APPEND(info->stream_ifs, stream_if);
@@ -1681,6 +1811,10 @@ uvc_error_t uvc_parse_vs_format_uncompressed(uvc_streaming_interface_t *stream_i
   }
 
   uvc_format_desc_t *format = calloc(1, sizeof(*format));
+  if (format == NULL) {
+    UVC_EXIT(UVC_ERROR_NO_MEM);
+    return UVC_ERROR_NO_MEM;
+  }
 
   format->parent = stream_if;
   format->bDescriptorSubtype = block[2];
@@ -1717,6 +1851,10 @@ uvc_error_t uvc_parse_vs_frame_format(uvc_streaming_interface_t *stream_if,
   }
 
   uvc_format_desc_t *format = calloc(1, sizeof(*format));
+  if (format == NULL) {
+    UVC_EXIT(UVC_ERROR_NO_MEM);
+    return UVC_ERROR_NO_MEM;
+  }
 
   format->parent = stream_if;
   format->bDescriptorSubtype = block[2];
@@ -1752,6 +1890,10 @@ uvc_error_t uvc_parse_vs_format_mjpeg(uvc_streaming_interface_t *stream_if,
   }
 
   uvc_format_desc_t *format = calloc(1, sizeof(*format));
+  if (format == NULL) {
+    UVC_EXIT(UVC_ERROR_NO_MEM);
+    return UVC_ERROR_NO_MEM;
+  }
 
   format->parent = stream_if;
   format->bDescriptorSubtype = block[2];
@@ -1850,6 +1992,10 @@ uvc_error_t uvc_parse_vs_frame_frame(uvc_streaming_interface_t *stream_if,
 
   format = stream_if->format_descs->prev;
   frame = calloc(1, sizeof(*frame));
+  if (frame == NULL) {
+    UVC_EXIT(UVC_ERROR_NO_MEM);
+    return UVC_ERROR_NO_MEM;
+  }
 
   frame->parent = format;
 
@@ -1871,6 +2017,11 @@ uvc_error_t uvc_parse_vs_frame_frame(uvc_streaming_interface_t *stream_if,
   } else {
     uint32_t interval;
     frame->intervals = calloc(block[21] + 1, sizeof(frame->intervals[0]));
+    if (frame->intervals == NULL) {
+      free(frame);
+      UVC_EXIT(UVC_ERROR_NO_MEM);
+      return UVC_ERROR_NO_MEM;
+    }
     p = &block[26];
 
     for (i = 0; i < block[21]; ++i) {
@@ -1917,6 +2068,10 @@ uvc_error_t uvc_parse_vs_frame_uncompressed(uvc_streaming_interface_t *stream_if
 
   format = stream_if->format_descs->prev;
   frame = calloc(1, sizeof(*frame));
+  if (frame == NULL) {
+    UVC_EXIT(UVC_ERROR_NO_MEM);
+    return UVC_ERROR_NO_MEM;
+  }
 
   frame->parent = format;
 
@@ -1938,6 +2093,11 @@ uvc_error_t uvc_parse_vs_frame_uncompressed(uvc_streaming_interface_t *stream_if
   } else {
     uint32_t interval;
     frame->intervals = calloc(block[25] + 1, sizeof(frame->intervals[0]));
+    if (frame->intervals == NULL) {
+      free(frame);
+      UVC_EXIT(UVC_ERROR_NO_MEM);
+      return UVC_ERROR_NO_MEM;
+    }
     p = &block[26];
 
     for (i = 0; i < block[25]; ++i) {
@@ -1985,6 +2145,10 @@ uvc_error_t uvc_parse_vs_still_image_frame(uvc_streaming_interface_t *stream_if,
 
   format = stream_if->format_descs->prev;
   frame = calloc(1, sizeof(*frame));
+  if (frame == NULL) {
+    UVC_EXIT(UVC_ERROR_NO_MEM);
+    return UVC_ERROR_NO_MEM;
+  }
 
   frame->parent = format;
 
@@ -1998,6 +2162,11 @@ uvc_error_t uvc_parse_vs_still_image_frame(uvc_streaming_interface_t *stream_if,
 
   for (i = 1; i <= numImageSizePatterns; ++i) {
     uvc_still_frame_res_t* res = calloc(1, sizeof(uvc_still_frame_res_t));
+    if (res == NULL) {
+      uvc_free_still_frame_desc(frame);
+      UVC_EXIT(UVC_ERROR_NO_MEM);
+      return UVC_ERROR_NO_MEM;
+    }
     res->bResolutionIndex = i;
     res->wWidth = SW_TO_SHORT(p);
     p += 2;
@@ -2013,6 +2182,11 @@ uvc_error_t uvc_parse_vs_still_image_frame(uvc_streaming_interface_t *stream_if,
   if(frame->bNumCompressionPattern)
   {
       frame->bCompression = calloc(frame->bNumCompressionPattern, sizeof(frame->bCompression[0]));
+      if (frame->bCompression == NULL) {
+        uvc_free_still_frame_desc(frame);
+        UVC_EXIT(UVC_ERROR_NO_MEM);
+        return UVC_ERROR_NO_MEM;
+      }
       for(i = 0; i < frame->bNumCompressionPattern; ++i)
       {
           ++p;

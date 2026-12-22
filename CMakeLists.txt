@@ -228,6 +228,7 @@ if(BUILD_TESTING)
   # Its own copy of device.c, so that the debug messages are compiled too.
   add_executable(uvc_status_assertions tests/status_assertions.c src/device.c)
   target_compile_definitions(uvc_status_assertions PRIVATE UVC_DEBUGGING)
+  add_executable(uvc_reattach_guard_assertions tests/reattach_guard_assertions.c)
 
   set(UVC_TEST_TARGETS
     uvc_descriptor_assertions
@@ -238,14 +239,8 @@ if(BUILD_TESTING)
     uvc_status_race_assertions
     uvc_event_thread_assertions
     uvc_control_assertions
-    uvc_status_assertions)
-
-  # The backstop is Linux-only and can be configured out, so its cases only
-  # exist when it does.
-  if(LIBUVC_REATTACH_GUARD)
-    add_executable(uvc_reattach_guard_assertions tests/reattach_guard_assertions.c)
-    list(APPEND UVC_TEST_TARGETS uvc_reattach_guard_assertions)
-  endif()
+    uvc_status_assertions
+    uvc_reattach_guard_assertions)
 
   foreach(test_target ${UVC_TEST_TARGETS})
     # The cases count packets too, so they need the library's limit.
@@ -260,8 +255,20 @@ if(BUILD_TESTING)
     endif()
   endforeach()
 
-  set_property(TARGET uvc_descriptor_assertions APPEND_STRING
-    PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_get_device_descriptor -Wl,--wrap=uvc_get_device_descriptor -Wl,--wrap=libusb_get_device_list -Wl,--wrap=libusb_free_device_list -Wl,--wrap=libusb_get_config_descriptor -Wl,--wrap=libusb_free_config_descriptor -Wl,--wrap=malloc -Wl,--wrap=realloc -Wl,--wrap=free")
+  foreach(seam malloc calloc realloc strdup free uvc_get_device_descriptor
+      libusb_get_device_descriptor libusb_get_device_list libusb_free_device_list
+      libusb_get_config_descriptor libusb_free_config_descriptor
+      libusb_ref_device libusb_unref_device libusb_get_device
+      libusb_open libusb_wrap_sys_device libusb_close
+      libusb_get_bus_number libusb_get_device_address libusb_get_string_descriptor_ascii
+      libusb_set_auto_detach_kernel_driver libusb_detach_kernel_driver
+      libusb_attach_kernel_driver libusb_claim_interface
+      libusb_release_interface libusb_set_interface_alt_setting
+      libusb_alloc_transfer libusb_free_transfer
+      libusb_submit_transfer libusb_cancel_transfer nanosleep)
+    set_property(TARGET uvc_descriptor_assertions APPEND_STRING
+      PROPERTY LINK_FLAGS " -Wl,--wrap=${seam}")
+  endforeach()
 
   set_property(TARGET uvc_negotiation_assertions APPEND_STRING
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_alloc_transfer")
@@ -330,7 +337,15 @@ if(BUILD_TESTING)
       encoding_unit
       after_endpoint
       parser_short_block
-      format_fields)
+      format_fields
+      null_endpoint_control
+      alloc_sweep_open
+      alloc_sweep_wrap
+      alloc_sweep_list
+      alloc_sweep_find
+      libusb_no_mem_open
+      libusb_no_mem_list
+      libusb_no_mem_find)
     add_test(NAME libuvc.descriptor.${case_name}
       COMMAND uvc_descriptor_assertions --case ${case_name})
   endforeach()
@@ -366,7 +381,8 @@ if(BUILD_TESTING)
       start_cause_no_device start_cause_no_mem start_cause_busy start_cause_access
       start_cause_io start_cause_other thread_failure_first_open thread_failure_reopen
       thread_failure_second_device open_status_refused
-      open_transfer_refused companion_no_mem init_no_mem)
+      open_transfer_refused companion_no_mem init_no_mem
+      null_endpoint_bulk null_endpoint_iso)
     add_test(NAME libuvc.frame.${case_name}
       COMMAND uvc_frame_assertions --case ${case_name})
     set_tests_properties(libuvc.frame.${case_name} PROPERTIES TIMEOUT 5)
@@ -391,6 +407,18 @@ if(BUILD_TESTING)
     libuvc.teardown.undeliverable_status_xfer_quarantines
     PROPERTIES TIMEOUT 5)
 
+  set_property(TARGET uvc_reattach_guard_assertions APPEND_STRING
+    PROPERTY LINK_FLAGS " -Wl,--wrap=pipe2 -Wl,--wrap=ioctl -Wl,--wrap=libusb_detach_kernel_driver -Wl,--wrap=libusb_claim_interface -Wl,--wrap=libusb_release_interface -Wl,--wrap=libusb_set_interface_alt_setting -Wl,--wrap=libusb_attach_kernel_driver -Wl,--wrap=libusb_get_device_descriptor -Wl,--wrap=libusb_get_bus_number -Wl,--wrap=libusb_get_device_address")
+  # What a claim still owes the kernel does not depend on the backstop.
+  foreach(case_name
+      driver_owed_after_detach_error
+      driver_owed_after_missing_driver)
+    add_test(NAME libuvc.claim.${case_name}
+      COMMAND uvc_reattach_guard_assertions --case ${case_name})
+  endforeach()
+
+  # The backstop is Linux-only and can be configured out, so its cases only
+  # exist when it does.
   if(LIBUVC_REATTACH_GUARD)
     # These assert what a quarantining close leaves behind FOR the backstop, so
     # they only mean anything when the backstop is compiled in.
@@ -403,8 +431,6 @@ if(BUILD_TESTING)
       set_tests_properties(libuvc.teardown.${case_name} PROPERTIES TIMEOUT 5)
     endforeach()
 
-    set_property(TARGET uvc_reattach_guard_assertions APPEND_STRING
-      PROPERTY LINK_FLAGS " -Wl,--wrap=ioctl -Wl,--wrap=libusb_detach_kernel_driver -Wl,--wrap=libusb_claim_interface -Wl,--wrap=libusb_release_interface -Wl,--wrap=libusb_set_interface_alt_setting -Wl,--wrap=libusb_attach_kernel_driver -Wl,--wrap=libusb_get_device_descriptor -Wl,--wrap=libusb_get_bus_number -Wl,--wrap=libusb_get_device_address")
     foreach(case_name
         rebinds_after_sigkill
         disarmed_interfaces_are_not_rebound
@@ -413,6 +439,9 @@ if(BUILD_TESTING)
         connect_ioctl_is_what_libusb_would_issue
         claiming_an_interface_arms_the_guard
         claim_failure_after_detach_reattaches
+        claim_failure_without_detach_not_found
+        claim_failure_without_detach_not_supported
+        claim_failure_without_detach_after_failed_reattach
         failed_reattach_after_failed_claim_stays_armed
         detach_failure_leaves_nothing_armed)
       add_test(NAME libuvc.reattach.${case_name}

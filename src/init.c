@@ -149,9 +149,9 @@ void uvc_exit(uvc_context_t *ctx) {
    * path, DL_DELETEs devh from ctx->open_devices and then uvc_free_devh(devh)s
    * it. A plain DL_FOREACH reads el->next in its increment step AFTER the body
    * runs, so once uvc_close() has freed the current node the next iteration
-   * dereferences freed memory -- a use-after-free reproducible whenever two or
-   * more devices are open on the same context (e.g. one quarantined handle plus
-   * one live normally-open device). Iterate with DL_FOREACH_SAFE, which caches
+   * dereferences freed memory. One open device is enough: the loop has to read
+   * that node's next to learn that it was the last. Iterate with
+   * DL_FOREACH_SAFE, which caches
    * next in devh_tmp BEFORE the body runs, mirroring uvc_stop_streaming()'s
    * DL_FOREACH_SAFE over devh->streams (uvc_stream_close() frees strmh the same
    * way). */

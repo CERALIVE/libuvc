@@ -5300,6 +5300,31 @@ static void odd_size_start(void) {
     }
 }
 
+/* libusb before 1.0.30 can report endpoints without an array for them, if the
+ * descriptors are cut short. Such an altsetting has no endpoint to stream from: it
+ * is passed over, and without another the start is refused before it selects an
+ * altsetting or allocates anything. */
+static void null_endpoint(int iso) {
+  struct libusb_endpoint_descriptor ep = {.bEndpointAddress = TARGET, .wMaxPacketSize = 16};
+  struct libusb_interface_descriptor alts[3] = {
+    {.bNumEndpoints = 1}, {.bAlternateSetting = 1, .bNumEndpoints = 1},
+    {.bAlternateSetting = 2, .bNumEndpoints = 1, .endpoint = &ep}
+  };
+  interface.altsetting = alts;
+  interface.num_altsetting = iso ? 2 : 1;
+  uvc_stream_handle_t *s = open_stream();
+  alt = -1;
+  fail_transfer = fail_alloc = fail_submit = 1;
+  CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_ERROR_INVALID_MODE && alt == -1);
+  CHECK(fail_transfer && fail_alloc && fail_submit && !transfers && !s->running);
+  alt = fail_transfer = fail_alloc = fail_submit = 0;
+  if (iso) {
+    interface.num_altsetting = 3;
+    CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_SUCCESS && submits == 2 && alt == 2);
+  }
+  close_stream(s);
+}
+
 /* The other interface comes first and reuses the stream's format and frame
  * indices for other sizes. The camera reports no size limit, so the limit, the
  * picture and the endpoint all come from descriptors. They must be the
@@ -5702,6 +5727,8 @@ int main(int argc, char **argv) {
     companion_no_mem();
   } else if (!strcmp(name, "init_no_mem")) {
     init_no_mem();
+  } else if (!strcmp(name, "null_endpoint_bulk") || !strcmp(name, "null_endpoint_iso")) {
+    null_endpoint(!strcmp(name, "null_endpoint_iso"));
   } else if (!strcmp(name, "stream_interface")) {
     stream_interface();
   } else if (!strcmp(name, "frame_source")) {

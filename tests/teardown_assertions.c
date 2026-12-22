@@ -279,6 +279,13 @@ static uvc_stream_handle_t *link_stream(uvc_device_handle_t *devh, uint8_t iface
   return strmh;
 }
 
+/* For a close that must free the handle and its transfer. Our own pointer to the
+ * transfer would hide one that it failed to free from the leak check. */
+static void close_and_forget(uvc_device_handle_t *devh) {
+  uvc_close(devh);
+  status_xfer = NULL;
+}
+
 /* A camera whose VideoControl interface carries a status interrupt endpoint. The
  * URB must stop before the interface it rides on is released: a submission that
  * lands after libusb_attach_kernel_driver() makes usbfs re-claim the interface,
@@ -289,7 +296,7 @@ static int check_status_xfer_stops_before_control_release(void) {
   int last_submit, release_ctrl;
 
   CHECK(devh != NULL);
-  uvc_close(devh);
+  close_and_forget(devh);
 
   CHECK(count_of(OP_CANCEL) >= 1);
   release_ctrl = index_of_first(OP_RELEASE, 0);
@@ -360,7 +367,7 @@ static int check_generic_layout(int ctrl_iface, const int *stream_ifaces,
 
   devh = make_handle_on(claimed, ctrl_endpoint, (uint8_t) ctrl_iface);
   CHECK(devh != NULL);
-  uvc_close(devh);
+  close_and_forget(devh);
 
   release_ctrl = index_of_first(OP_RELEASE, ctrl_iface);
   CHECK(release_ctrl >= 0);
@@ -409,7 +416,7 @@ static int check_cancel_not_found_still_drains(void) {
 
   CHECK(devh != NULL);
   cancel_returns_not_found = 1;
-  uvc_close(devh);
+  close_and_forget(devh);
 
   CHECK(count_of(OP_CANCEL) == 1);
   callback = index_of_first_any(OP_CALLBACK);
@@ -429,7 +436,7 @@ static int check_linked_stream_released_after_status(void) {
   int callback;
 
   CHECK(devh != NULL && link_stream(devh, 5) != NULL);
-  uvc_close(devh);
+  close_and_forget(devh);
 
   callback = index_of_last(OP_CALLBACK);
   CHECK(callback >= 0);
@@ -456,9 +463,7 @@ static int close_quarantined_handle(uvc_device_handle_t *devh) {
   deliver_callbacks = 1;
   op_count = 0;
   DL_APPEND(ctx.open_devices, devh);
-  uvc_close(devh);
-  /* This pointer would hide a transfer that the close failed to free. */
-  status_xfer = NULL;
+  close_and_forget(devh);
 
   CHECK(count_of(OP_RELEASE) == held);
   CHECK(count_of(OP_CLOSE) == 1);
