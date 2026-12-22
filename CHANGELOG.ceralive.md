@@ -84,6 +84,10 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
 
 ### Changed
 
+- Automatic negotiation accepts larger payloads without relaxing explicit
+  limits or start-time bandwidth checks. Based on libuvc/libuvc#292 by
+  soonwon jang (@soonwonjang); reported in #282 by @fbzhong.
+
 - **A stream that stops delivering frames says so.** Once payloads are dropped,
   and the bytes of eight maximum-size frames pass without a published one, the
   library warns once on stderr, and `uvc_stream_get_frame()` returns

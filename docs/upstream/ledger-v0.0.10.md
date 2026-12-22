@@ -25,7 +25,7 @@ is merged into this fork, and why. The next sync starts from it.
 |---|---|
 | 3 CI gate | Leak check in CI, unused workflows removed |
 | 5 merge | The merge of v0.0.10 itself |
-| 7 payload size | Accept the payload size the camera commits |
+| 7 payload size | Automatic selection accepts the camera's payload. Explicit requests keep their nonzero ceiling. |
 | 8 probe size | 48-byte probe and commit for UVC 1.5 cameras |
 | 10 start errors | Return why a stream did not start |
 | 12 MJPEG | MJPEG tests and hardening |
@@ -68,7 +68,7 @@ is merged into this fork, and why. The next sync starts from it.
 | 04ce1984 | ci: Guard the libuvc.h marker extraction | Nicolas Boichat (@drinkcat) | #305 | taken and adapted | The marker check goes with `3a61c0d7`. Our header has one marker pair (`include/libuvc/libuvc.h:675`, `include/libuvc/libuvc.h:795`). | 13 warnings |
 | 8b810b08 | example: Print data_bytes with %zu | Nicolas Boichat (@drinkcat) | #321 | taken | Example program only. | 5 merge |
 | 47b19e7c | ci: Build for Android | Nicolas Boichat (@drinkcat) | #321 | dropped | Android is not a platform we ship. | 5 merge |
-| 2dc815ec | Remove Check for dwMaxPayloadTransferSize in _uvc_stream_params_negotiated Function | soonwon jang (@soonwonjang) | #292 | taken and adapted | The merge keeps our rule (`src/stream.c:776-785`). Step 7 accepts a larger payload in automatic negotiation. Explicit requests stay strict (`tests/negotiation_assertions.c:384`). Also reported in #282 by @fbzhong. | 7 payload size |
+| 2dc815ec | Remove Check for dwMaxPayloadTransferSize in _uvc_stream_params_negotiated Function | soonwon jang (@soonwonjang) | #292 | taken and adapted | `_uvc_probe_exchange` accepts a larger payload only for automatic selection or an unknown ceiling. Failed or sub-26-byte GET_MAX replies leave no stale ceiling. Format, frame and transfer errors still matter (`tests/negotiation_assertions.c`, `payload_commit_*`). Also reported in #282 by @fbzhong. | 7 payload size |
 | 8ab29757 | Fix warnings reported by -Wall | Nicolas Boichat (@drinkcat) | #311 | taken and adapted | Takes the `src/diag.c` and `src/example.c` parts. Ours already compares with `UVC_SUCCESS` (`src/stream.c:1812`). | 5 merge |
 | ca3e81db | cmake: Add options to enable warnings and warnings-as-errors | Nicolas Boichat (@drinkcat) | #311 | taken | Both options come in. Warnings stay non-fatal for users. | 5 merge |
 | 5c7884e1 | ci: Build with -Wall -Werror | Nicolas Boichat (@drinkcat) | #311 | taken and adapted | Becomes our own `warnings` job. | 13 warnings |
@@ -273,7 +273,7 @@ Git does not offer a dropped change again. Check every row here at the next sync
 | MJPEG in both printed listings | Flags. | Bits per pixel. | `8c2a7624` |
 | Rate 0, or a step of 0, on an interval range | Skip rate 0. With step 0 only the minimum interval matches. If a range was passed over and no other frame matches, return `UVC_ERROR_INVALID_PARAM` (`src/stream.c:547-559`, `src/stream.c:585-589`, `src/stream.c:603`). | Rate 0 takes the shortest interval. A step of 0 allows the whole range. | `8e89bb09` |
 | Clock after a probe | Always from the VideoControl header (`src/stream.c:277-279`). | From the camera's probe answer. | `cf5b46df` |
-| Larger committed payload | Automatic requests accept it from step 7. Explicit requests refuse it (`src/stream.c:776-785`). | Always accepted. | `2dc815ec` |
+| Larger committed payload | Automatic selection accepts it for the same format and frame. Direct probes and exact intervals reject increases above a nonzero proposal. Start still checks isochronous capacity before allocating transfers. | Always accepted. | `2dc815ec` |
 | Failed probe transfer | The error is returned (`src/stream.c:802-809`). | Ignored. | none |
 | Payload header that is short or reports an error | The whole picture is dropped (`src/stream.c:1097-1116`, `src/stream.c:1133-1138`). | Only that payload is dropped. | `051eeb64`, `8ec3dc0c` |
 | Payload size of 0 at start | Refused (`src/stream.c:1610-1611`). | The first setting with bandwidth is used. | `38a143fb` |

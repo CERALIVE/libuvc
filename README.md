@@ -101,10 +101,10 @@ Linux CTest suite. Configure, build, inspect, and run its static build with:
       -DBUILD_TESTING=ON
     cmake --build build/regression --parallel
     ctest --test-dir build/regression --show-only=json-v1 \
-      | jq -e '.tests | length == 129'
+      | jq -e '.tests | length == 133'
     ctest --test-dir build/regression --output-on-failure --no-tests=error
 
-The 129 cases are grouped as descriptor (28: `h264`, `h265`,
+The 133 cases are grouped as descriptor (28: `h264`, `h265`,
 `truncated_format`, `truncated_frame`, `degenerate_h26x`,
 `scanner_vc_header_short`, `scanner_vc_oversized`, `scanner_vc_zero`,
 `scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`,
@@ -113,7 +113,9 @@ The 129 cases are grouped as descriptor (28: `h264`, `h265`,
 `format_intervals`, `no_match`, `unreadable_device`, `no_camera_terminal`,
 `encoding_unit`, `after_endpoint`, `parser_short_block`, `format_fields`,
 `diag_depth`, `format_depth`),
-negotiation (16: `h264`, `h265`, `near_match`, `probe_set_error`,
+negotiation (20: `h264`, `h265`, `near_match`, `probe_set_error`,
+`payload_commit_explicit_empty`, `payload_commit_sizes`, `payload_commit_start`,
+`payload_commit_unknown_max`,
 `probe_get_error`, `interface_fallback`, `exact_interval`, `exact_refusal`,
 `exact_competing`, `exact_readback`, `exact_set_error`, `exact_get_error`,
 `integer_rates`, `integer_refusal`, `null_format_id`, `format_ids`),
@@ -150,7 +152,7 @@ reattach (9: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 (1: `reopen_services_events`).
 
 The twelve guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
-`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 117 guard-independent cases, and CI
+`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 121 guard-independent cases, and CI
 runs that configuration too so a rollback stays a real rollback. Four of the
 reattach cases really do `SIGKILL` a forked victim process — that is the point,
 since the defect is defined by cleanup code never running. One of those four
@@ -252,7 +254,12 @@ because the lost payload may have been that frame's first one.
 A bulk stream starts only if the first altsetting of its interface lists a
 bulk IN endpoint at the stream's exact address, direction bit included;
 otherwise `uvc_stream_start()` returns `UVC_ERROR_INVALID_MODE` before it
-allocates a request. The negotiated payload size is a byte count. A camera
+allocates a request. The negotiated payload size is a byte count.
+`uvc_get_stream_ctrl_format_size()` accepts a larger payload for the same
+format and frame. Start still requires enough isochronous bandwidth.
+`uvc_probe_stream_ctrl()` and `uvc_get_stream_ctrl_format_size_interval()`
+keep a nonzero proposal as a ceiling. A failed `GET_MAX` or a reply shorter
+than 26 bytes leaves that ceiling unknown. A camera
 that answers 0 for it to `GET_MAX` sets no limit on its `GET_CUR` answer, and
 a 0 from `GET_CUR` keeps the size that was proposed; the frame descriptor's bit
 rate is never used instead. A camera that answers 0 to both cannot start:
