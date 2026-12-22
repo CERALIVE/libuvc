@@ -88,7 +88,8 @@ The rows of #25 still check the old result with raw pictures.
 ### Cameras still unqualified
 
 All of them. The tests simulate USB, so nothing here shows how a physical camera behaves
-with this version. That includes cameras that worked with an earlier one:
+with this version. The board measurements in the entries below are older than the merge of
+v0.0.10 and qualify nothing here. Cameras that worked with an earlier version are unqualified too:
 
 - DJI action cameras, the Osmo Pocket 3 among them
 - HDMI capture devices that present themselves as USB cameras
@@ -173,7 +174,7 @@ What stays different from upstream 0.0.10:
   `uvc_get_spec_version()`.
 - **An MJPEG picture of the wrong size is refused before it is decoded.** Upstream
   refuses it afterwards. By then a progressive picture had been read into memory for
-  the size it claims.
+  the size it claims: 519 bytes that claim 4096x4096 took 49 MB.
 - **An MJPEG frame whose output size does not fit in `size_t` is refused** with
   `UVC_ERROR_NO_MEM`. Upstream's size wraps to a small one. On a system with 32-bit
   sizes, the decoder then wrote past the end of the buffer.
@@ -292,7 +293,10 @@ Boichat (@drinkcat) the size check and the tests that ours follow (upstream #323
   executes none of them, and the kernel does not re-probe a UVC interface when
   usbfs's claim is dropped at fd-close, so both interfaces stay at
   `driver = NONE` indefinitely and only a manual `uvcvideo/bind` or a USB
-  unbind/bind recovers the camera.
+  unbind/bind recovers the camera. Measured on an RK3588 board with a DJI Osmo
+  Pocket 3: 10 kills across three unrelated holder processes, 10 wedges, none
+  self-recovering; the same processes stopped with `SIGTERM`, which lets
+  `uvc_close()` run, recovered 3/3.
 
   Nothing inside the dying process can fix that, because the defining property
   of the failure is that the dying process runs nothing. So the reattach now
@@ -504,8 +508,15 @@ Boichat (@drinkcat) the size check and the tests that ours follow (upstream #323
   another SRT thread held that mutex at the instant of the guard's fork it was
   locked in the child with no thread left alive to release it.
 
-  `helper_main()` then never ran, so nothing was reattached, and the child kept every
-  descriptor the fork had copied.
+  Captured by attaching gdb to a stuck child on an RK3588 board:
+  `pthread_mutex_lock` ← `srt::CUDT::closeInternal` ← `CUDTUnited::cleanupAllSockets`
+  ← `CUDTUnited::cleanupAtFork` ← `fork` ← `uvc_reattach_guard_create`, with
+  `strace` showing an untimed `FUTEX_WAIT_PRIVATE`. `helper_main()` never ran, so
+  nothing was reattached **and** nothing was closed: the child kept the ~99
+  descriptors the fork had copied — the usbfs node, the ALSA capture device, the
+  MPP encoder — and ignored every `SIGTERM`, so the next run found its audio
+  device busy and its camera taken. systemd logged `Found left-over process …
+  in control group while starting unit` on essentially every restart.
 
   `uvc_reattach_guard_create()` now creates both processes with a raw `clone(2)`
   system call. `fork(2)` is defined as `clone(2)` with flags of just `SIGCHLD`,
@@ -523,7 +534,10 @@ Boichat (@drinkcat) the size check and the tests that ours follow (upstream #323
   device, a kernel racing the same interface — therefore left the interface
   bound to nothing, and nothing came back for it: `uvc_release_if()` skips any
   interface absent from `devh->claimed`, so the driver stayed off for the rest
-  of the process's life. No kill and no crash were involved.
+  of the process's life. No kill and no crash were involved. Measured on an
+  RK3588 board as a partial claim (`5-1:1.0=usbfs`, `5-1:1.1=NONE`) that
+  persisted **83 seconds** with nothing killed, ending in the watchdog cycle
+  that the reattach guard above exists to break.
 
   The window is wider in practice than the code suggests, because the claims are
   split across two moments: `uvc_open()` claims only the VideoControl interface,
@@ -544,13 +558,14 @@ Boichat (@drinkcat) the size check and the tests that ours follow (upstream #323
   armed so the helper repairs it once this process is gone. Same rule
   `uvc_release_if()` already applied.
 
-  The claim cases of `libuvc.reattach.*` and `libuvc.claim.*` lock it down.
+  Three new regression cases lock it down, all reproducing the defect first.
   With `LIBUVC_REATTACH_GUARD=OFF` the reattach on claim failure still runs; only
   the arm/disarm bookkeeping compiles out, so the `OFF` build gets the repair
   without the backstop.
 
 - **`uvc_close()` left the camera's kernel driver detached, so `/dev/videoN`
-  never came back.** Two independent teardown defects:
+  never came back.** Two independent teardown defects, both reproduced on a
+  Rockchip RK3588 board with a DJI Osmo Pocket 3:
 
   1. **The VideoControl status interrupt transfer was never stopped.**
      `uvc_open_internal()` submits it when the VideoControl interface carries a
@@ -562,7 +577,7 @@ Boichat (@drinkcat) the size check and the tests that ours follow (upstream #323
      claimed:
 
      ```
-     usbfs: process N (...) did not claim interface 0 before use
+     usb 5-1: usbfs: process 104350 (...) did not claim interface 0 before use
      ```
 
      usbfs re-claims the interface on that path, evicting the driver that had
@@ -588,11 +603,13 @@ Boichat (@drinkcat) the size check and the tests that ours follow (upstream #323
      VideoStreaming interfaces itself, so releasing control first made it log
      `No streaming interface found for terminal N` and register no video node.
 
-  A camera whose VideoControl interface has no status endpoint never submitted the
-  transfer and is unaffected by (1).
+  Cameras whose VideoControl interface exposes no status endpoint (e.g. the RØDE
+  HDMI-to-USB-C) never submitted the transfer and are unaffected by (1); their
+  teardown is byte-identical.
 
-  Covered by the hardware-independent `libuvc.teardown.*` cases, which `--wrap`
-  the libusb entry points into an ordered operation log and drive the real `uvc_close()`.
+  Covered by four new hardware-independent CTest cases
+  (`libuvc.teardown.*`) that `--wrap` the libusb entry points into an ordered
+  operation log and drive the real `uvc_close()`.
 
 - **Data race and use-after-free in the teardown fix above.** The stop path was
   correct in shape but not actually synchronized, and both defects are on the
@@ -638,12 +655,14 @@ Boichat (@drinkcat) the size check and the tests that ours follow (upstream #323
   real `uvc_close()` against a real libusb event thread over repeated iterations,
   by `libuvc.teardown.cancel_not_found_still_drains`, and by a new
   `LIBUVC_SANITIZE` CMake option with a CI job that fails on any ThreadSanitizer
-  report.
+  report. On the pre-fix code TSan reports data races in `_uvc_status_callback()`
+  and `uvc_free_devh()`, a heap-use-after-free in `_uvc_status_callback()`, and a
+  destroy-of-a-locked-mutex in `uvc_free_devh()`.
 
 - **Teardown release order is now covered on a generic interface layout.** The
   original cases all used VideoControl at interface 0 with at most one
-  VideoStreaming interface, a shape that a release loop which merely
-  special-cased index 0 would also have satisfied.
+  VideoStreaming interface — the reproduction device's shape, which a release
+  loop that merely special-cased index 0 would also have satisfied.
   `libuvc.teardown.sparse_interfaces_control_released_last` and
   `libuvc.teardown.high_index_interfaces_released` drive a nonzero VideoControl
   index with three scattered VideoStreaming interfaces, at low and high indices.
