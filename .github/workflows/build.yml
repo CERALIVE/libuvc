@@ -223,6 +223,19 @@ jobs:
               "libuvc.frame.resize_poll",
               "libuvc.frame.mode_poll",
               "libuvc.frame.current_ctrl",
+              "libuvc.frame.start_cause_no_device",
+              "libuvc.frame.start_cause_no_mem",
+              "libuvc.frame.start_cause_busy",
+              "libuvc.frame.start_cause_access",
+              "libuvc.frame.start_cause_io",
+              "libuvc.frame.start_cause_other",
+              "libuvc.frame.thread_failure_first_open",
+              "libuvc.frame.thread_failure_reopen",
+              "libuvc.frame.thread_failure_second_device",
+              "libuvc.frame.open_status_refused",
+              "libuvc.frame.open_transfer_refused",
+              "libuvc.frame.companion_no_mem",
+              "libuvc.frame.init_no_mem",
               "libuvc.teardown.status_xfer_stops_before_control_release",
               "libuvc.teardown.every_claimed_interface_released_control_last",
               "libuvc.teardown.no_status_endpoint_unchanged",
@@ -248,7 +261,9 @@ jobs:
               "libuvc.status.short_error_packet",
               "libuvc.status.reserved_attribute",
               "libuvc.race.close_races_status_callback",
-              "libuvc.event_thread.reopen_services_events"
+              "libuvc.event_thread.reopen_services_events",
+              "libuvc.event_thread.failed_open_stops_thread",
+              "libuvc.event_thread.close_stops_thread"
             ]
         run: |
           set -o pipefail
@@ -256,7 +271,7 @@ jobs:
           ctest --test-dir "$result_dir/build" --show-only=json-v1 \
             > "$result_dir/inventory.json"
           jq -e --argjson expected "$REGRESSION_TESTS" '
-            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 148)
+            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 163)
           ' "$result_dir/inventory.json" \
             2>&1 | tee "$result_dir/inventory-check.log"
 
@@ -308,7 +323,7 @@ jobs:
           inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
           ctest --test-dir build-noguard --show-only=json-v1 \
             | jq -e --slurpfile full "$inventory" '
-                     (.tests | length == 136)
+                     (.tests | length == 151)
                      and (([.tests[].name] | sort) ==
                           ([$full[0].tests[].name | select(
                             (startswith("libuvc.reattach.") or
@@ -454,7 +469,7 @@ jobs:
           ctest --test-dir build/asan --show-only=json-v1 \
             | jq -er --argjson regression "$REGRESSION_TESTS" '
                 ($regression + ["libuvc.sanitizer.leak_is_reported"] | sort) as $expected
-                | if (.tests | length == 149) and ([.tests[].name] | sort) == $expected
+                | if (.tests | length == 164) and ([.tests[].name] | sort) == $expected
                   then $expected[]
                   else error("Unexpected ASan test inventory") end
               ' > build/asan/expected.txt

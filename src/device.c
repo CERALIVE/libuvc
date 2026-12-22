@@ -357,6 +357,7 @@ static uvc_error_t uvc_open_internal(
   uvc_error_t ret;
   uvc_device_handle_t *internal_devh;
   struct libusb_device_descriptor desc;
+  int started_thread = 0;
 
   UVC_ENTER();
 
@@ -379,6 +380,26 @@ static uvc_error_t uvc_open_internal(
 
   libusb_get_device_descriptor(dev->usb_dev, &desc);
   internal_devh->is_isight = (desc.idVendor == 0x05ac && desc.idProduct == 0x8501);
+
+  if (dev->ctx->own_usb_ctx && dev->ctx->open_devices == NULL
+      && !dev->ctx->has_quarantined_device) {
+    /* Since this is our first device, we need to spawn the event handler thread.
+     * context-lifetime hotfix (round 3): but NOT if this context has a
+     * quarantined device -- open_devices was emptied when uvc_close() unlinked
+     * that quarantined handle, yet its event handler thread was intentionally
+     * never killed and is still looping on ctx->usb_ctx. Spawning here would run
+     * a SECOND thread waiting for events on the same
+     * libusb context (a reconnect after a dead-device disconnect hits exactly
+     * this). The surviving first thread already services the whole context,
+     * including this newly-opened device, so reopening needs no new thread.
+     *
+     * Before the status transfer is submitted: without the thread nothing would
+     * ever hand a submitted transfer back, so a failure here could not free it. */
+    ret = uvc_start_handler_thread(dev->ctx);
+    if (ret != UVC_SUCCESS)
+      goto fail;
+    started_thread = 1;
+  }
 
   if (internal_devh->info->ctrl_if.bEndpointAddress) {
     internal_devh->status_xfer = libusb_alloc_transfer(0);
@@ -417,20 +438,6 @@ static uvc_error_t uvc_open_internal(
     }
   }
 
-  if (dev->ctx->own_usb_ctx && dev->ctx->open_devices == NULL
-      && !dev->ctx->has_quarantined_device) {
-    /* Since this is our first device, we need to spawn the event handler thread.
-     * context-lifetime hotfix (round 3): but NOT if this context has a
-     * quarantined device -- open_devices was emptied when uvc_close() unlinked
-     * that quarantined handle, yet its event handler thread was intentionally
-     * never killed and is still looping on ctx->usb_ctx. Spawning here would run
-     * a SECOND thread calling libusb_handle_events_completed() on the same
-     * libusb context (a reconnect after a dead-device disconnect hits exactly
-     * this). The surviving first thread already services the whole context,
-     * including this newly-opened device, so reopening needs no new thread. */
-    uvc_start_handler_thread(dev->ctx);
-  }
-
   DL_APPEND(dev->ctx->open_devices, internal_devh);
   *devh = internal_devh;
 
@@ -442,6 +449,8 @@ static uvc_error_t uvc_open_internal(
   if ( internal_devh->info ) {
     uvc_release_if(internal_devh, internal_devh->info->ctrl_if.bInterfaceNumber);
   }
+  if (started_thread)
+    uvc_stop_handler_thread(dev->ctx);
   libusb_close(usb_devh);
   uvc_unref_device(dev);
   uvc_free_devh(internal_devh);
@@ -2339,9 +2348,8 @@ void uvc_close(uvc_device_handle_t *devh) {
   uvc_release_claimed_ifs(devh);
 
   /* If we are managing the libusb context and this is the last open device,
-   * then we need to cancel the handler thread. When we call libusb_close,
-   * it'll cause a return from the thread's libusb_handle_events call, after
-   * which the handler thread will check the flag we set and then exit.
+   * then we need to cancel the handler thread. It is running: no device opens
+   * without it.
    *
    * context-lifetime hotfix (round 4): but NOT if this context has ever
    * quarantined a device. Once has_quarantined_device is set, an earlier
@@ -2351,23 +2359,18 @@ void uvc_close(uvc_device_handle_t *devh) {
    * outstanding transfer may still reference ctx->usb_ctx). A later NORMAL
    * close of another device reopened on this same context (e.g. a reconnect
    * whose negotiation or stream-start failed before any streaming, so this
-   * handle never quarantined) would otherwise TRUE-branch here -- it is the
+   * handle never quarantined) would otherwise stop the thread here -- it is the
    * only/last open device -- and kill+join that surviving handler thread. That
    * both risks joining a possibly-wedged thread and, worse, leaves
    * has_quarantined_device == 1 with the thread dead: uvc_open_internal()'s
    * spawn guard (also gated on !has_quarantined_device) then never starts a
    * replacement, silently killing all future event servicing on the context.
    * So once quarantined, uvc_close() must never again touch the shared handler
-   * thread's lifetime -- take the else branch, releasing only THIS device's own
-   * USB handle. */
+   * thread's lifetime -- release only THIS device's own USB handle. */
   if (ctx->own_usb_ctx && ctx->open_devices == devh && devh->next == NULL
-      && !ctx->has_quarantined_device) {
-    ctx->kill_handler_thread = 1;
-    libusb_close(devh->usb_devh);
-    pthread_join(ctx->handler_thread, NULL);
-  } else {
-    libusb_close(devh->usb_devh);
-  }
+      && !ctx->has_quarantined_device)
+    uvc_stop_handler_thread(ctx);
+  libusb_close(devh->usb_devh);
 
   DL_DELETE(ctx->open_devices, devh);
 

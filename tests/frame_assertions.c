@@ -56,7 +56,9 @@ static uvc_stream_ctrl_t ctrl = {
   .dwMaxVideoFrameSize = 32, .dwMaxPayloadTransferSize = 16
 };
 static struct libusb_interface interface;
-static int fail_alloc, fail_transfer, fail_submit, fail_thread, fail_sync;
+static int fail_alloc, fail_calloc, fail_transfer, fail_submit, fail_thread, fail_sync;
+static int fail_companion;
+static int submit_refusal = LIBUSB_ERROR_IO; /* what a refused first request returns */
 static void *expected_refusal;
 static int buffers, transfers, submits, submit_attempts, callbacks, alt, threads;
 static int detaches, claims, releases, attaches;
@@ -167,7 +169,121 @@ int __wrap_clock_gettime(clockid_t id, struct timespec *ts) {
   return 0;
 }
 
+/* Cameras opened whole, by uvc_open() on a context with its own event thread.
+ * A handle points at its camera. An interrupt or a cancelled status request
+ * wakes the thread, also if it is not waiting yet, as in libusb. */
+static struct whole_camera {
+  uvc_device_t dev;
+  int opened, detached, claimed, submitted;
+} whole[2];
+static uvc_context_t context = {.own_usb_ctx = 1};
+static struct libusb_interface_descriptor control = {.bInterfaceClass = 14, .bInterfaceSubClass = 1,
+  .endpoint = &(struct libusb_endpoint_descriptor){.bEndpointAddress = 0x83,
+                                                   .bmAttributes = LIBUSB_TRANSFER_TYPE_INTERRUPT}};
+static pthread_mutex_t event_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t event_cond = PTHREAD_COND_INITIALIZER;
+static struct libusb_transfer *cancelled_status;
+static int interrupted;
+
+static int usb_contexts; /* started and not yet ended; also stands for one */
+int __wrap_libusb_init(libusb_context **usb_ctx) {
+  CHECK(usb_ctx);
+  *usb_ctx = (libusb_context *)&usb_contexts;
+  ++usb_contexts;
+  return LIBUSB_SUCCESS;
+}
+void __wrap_libusb_exit(libusb_context *usb_ctx) {
+  CHECK(usb_ctx == (libusb_context *)&usb_contexts && usb_contexts == 1);
+  --usb_contexts;
+}
+
+static struct whole_camera *whole_camera(void *h) {
+  return h == &whole[0] || h == &whole[1] ? h : NULL;
+}
+
+static void wake_events(struct libusb_transfer *cancelled) {
+  CHECK(!pthread_mutex_lock(&event_mutex) && !cancelled_status);
+  cancelled_status = cancelled;
+  interrupted |= !cancelled;
+  CHECK(!pthread_cond_signal(&event_cond) && !pthread_mutex_unlock(&event_mutex));
+}
+
+void __wrap_libusb_interrupt_event_handler(libusb_context *usb_ctx) {
+  CHECK(usb_ctx == context.usb_ctx);
+  wake_events(NULL);
+}
+
+int __wrap_libusb_handle_events_timeout_completed(libusb_context *usb_ctx, struct timeval *limit,
+                                                  int *completed) {
+  CHECK(usb_ctx == context.usb_ctx && limit && !completed);
+  CHECK(!pthread_mutex_lock(&event_mutex));
+  while (!cancelled_status && !interrupted)
+    CHECK(!__real_pthread_cond_wait(&event_cond, &event_mutex));
+  struct libusb_transfer *t = cancelled_status;
+  cancelled_status = NULL;
+  interrupted = 0;
+  CHECK(!pthread_mutex_unlock(&event_mutex));
+  if (t) {
+    whole_camera(t->dev_handle)->submitted = 0;
+    t->status = LIBUSB_TRANSFER_CANCELLED;
+    t->callback(t);
+  }
+  return LIBUSB_SUCCESS;
+}
+
+int __wrap_libusb_open(libusb_device *d, libusb_device_handle **h) {
+  struct whole_camera *c = whole_camera(d);
+  CHECK(c && !c->opened);
+  c->opened = 1;
+  *h = (libusb_device_handle *)c;
+  return LIBUSB_SUCCESS;
+}
+
+void __wrap_libusb_close(libusb_device_handle *h) {
+  struct whole_camera *c = whole_camera(h);
+  CHECK(c && c->opened && !c->claimed && !c->submitted);
+  c->opened = 0;
+}
+
+int __wrap_libusb_get_config_descriptor(libusb_device *d, uint8_t index,
+                                        struct libusb_config_descriptor **config) {
+  static const struct libusb_interface interfaces[] = {{.altsetting = &control, .num_altsetting = 1}};
+  static struct libusb_config_descriptor whole_config = {.bNumInterfaces = 1, .interface = interfaces};
+  CHECK(whole_camera(d) && !index);
+  *config = &whole_config;
+  return LIBUSB_SUCCESS;
+}
+void __wrap_libusb_free_config_descriptor(struct libusb_config_descriptor *config) {
+  (void)config;
+}
+int __wrap_libusb_get_device_descriptor(libusb_device *d, struct libusb_device_descriptor *desc) {
+  CHECK(whole_camera(d));
+  memset(desc, 0, sizeof(*desc));
+  return LIBUSB_SUCCESS;
+}
+int __wrap_libusb_get_string_descriptor_ascii(libusb_device_handle *h, uint8_t index,
+                                              unsigned char *data, int length) {
+  (void)h, (void)index, (void)data, (void)length;
+  return LIBUSB_ERROR_NOT_SUPPORTED;
+}
+/* No device has these, so a guard left armed by a failed test finds nothing. */
+uint8_t __wrap_libusb_get_bus_number(libusb_device *d) { (void)d; return 0; }
+uint8_t __wrap_libusb_get_device_address(libusb_device *d) { (void)d; return 0; }
+libusb_device *__wrap_libusb_ref_device(libusb_device *d) { return d; }
+void __wrap_libusb_unref_device(libusb_device *d) { (void)d; }
+
+void __real_uvc_reattach_guard_destroy(uvc_reattach_guard_t *);
+void __wrap_uvc_reattach_guard_destroy(uvc_reattach_guard_t *guard) {
+  CHECK(!uvc_reattach_guard_armed_mask(guard));
+  __real_uvc_reattach_guard_destroy(guard);
+}
+
 int __wrap_libusb_cancel_transfer(struct libusb_transfer *t) {
+  if (whole_camera(t->dev_handle)) {
+    CHECK(whole_camera(t->dev_handle)->submitted);
+    wake_events(t);
+    return 0;
+  }
   CHECK(cancellations < submits && t == pending[cancellations]);
   ++cancellations;
   return 0;
@@ -264,6 +380,8 @@ void *__wrap_realloc(void *old, size_t n) {
 }
 
 void *__wrap_calloc(size_t n, size_t size) {
+  if (refuse(&fail_calloc))
+    return NULL;
   void *p = __real_calloc(n, size);
   CHECK(p);
   ++buffers;
@@ -345,25 +463,50 @@ int __wrap_libusb_control_transfer(libusb_device_handle *h, uint8_t type,
   return length;
 }
 
+int __real_libusb_get_ss_endpoint_companion_descriptor(libusb_context *,
+    const struct libusb_endpoint_descriptor *, struct libusb_ss_endpoint_companion_descriptor **);
+int __wrap_libusb_get_ss_endpoint_companion_descriptor(libusb_context *usb_ctx,
+    const struct libusb_endpoint_descriptor *endpoint,
+    struct libusb_ss_endpoint_companion_descriptor **companion) {
+  if (refuse(&fail_companion))
+    return LIBUSB_ERROR_NO_MEM;
+  return __real_libusb_get_ss_endpoint_companion_descriptor(usb_ctx, endpoint, companion);
+}
+
 int __wrap_libusb_set_interface_alt_setting(libusb_device_handle *h, int i, int a) {
+  if (whole_camera(h))
+    return 0;
   CHECK(h == dev.usb_devh && i == ctrl.bInterfaceNumber);
   alt = a;
   return 0;
 }
 
 int __wrap_libusb_detach_kernel_driver(libusb_device_handle *h, int i) {
+  if (whole_camera(h)) {
+    whole_camera(h)->detached = 1;
+    return 0;
+  }
   CHECK(h == dev.usb_devh && i == ctrl.bInterfaceNumber);
   ++detaches;
   return 0;
 }
 
 int __wrap_libusb_claim_interface(libusb_device_handle *h, int i) {
+  if (whole_camera(h)) {
+    whole_camera(h)->claimed = 1;
+    return 0;
+  }
   CHECK(h == dev.usb_devh && i == ctrl.bInterfaceNumber);
   ++claims;
   return 0;
 }
 
 int __wrap_libusb_release_interface(libusb_device_handle *h, int i) {
+  if (whole_camera(h)) {
+    CHECK(whole_camera(h)->claimed && !whole_camera(h)->submitted);
+    whole_camera(h)->claimed = 0;
+    return 0;
+  }
   CHECK(h == dev.usb_devh && i == ctrl.bInterfaceNumber && !transfers && !threads);
   ++releases;
   return 0;
@@ -372,6 +515,10 @@ int __wrap_libusb_release_interface(libusb_device_handle *h, int i) {
 static uint32_t also_held; /* claims that outlive the one being released */
 
 int __wrap_libusb_attach_kernel_driver(libusb_device_handle *h, int i) {
+  if (whole_camera(h)) {
+    whole_camera(h)->detached = 0;
+    return 0;
+  }
   CHECK(h == dev.usb_devh && i == ctrl.bInterfaceNumber && dev.claimed == also_held);
   ++attaches;
   return 0;
@@ -391,6 +538,13 @@ void __wrap_libusb_free_transfer(struct libusb_transfer *t) {
 }
 
 int __wrap_libusb_submit_transfer(struct libusb_transfer *t) {
+  if (whole_camera(t->dev_handle)) {
+    CHECK(t->type == LIBUSB_TRANSFER_TYPE_INTERRUPT && t->endpoint == 0x83);
+    if (refuse(&fail_submit))
+      return submit_refusal;
+    whole_camera(t->dev_handle)->submitted = 1;
+    return 0;
+  }
   if (completing) {
     pause_once(&pause_before_lock); /* A completion that didn't lock at all. */
     pause_once(&pause_in_submit);
@@ -424,7 +578,7 @@ int __wrap_libusb_submit_transfer(struct libusb_transfer *t) {
   }
   ++submit_attempts;
   if (refuse(&fail_submit))
-    return LIBUSB_ERROR_IO;
+    return submit_refusal;
   pending[submits++] = t;
   last_signalled = 0;
   return 0;
@@ -2456,7 +2610,8 @@ static void failed_start(void) {
   interface.num_altsetting = 2;
   uvc_stream_handle_t *s = open_stream();
   fail_submit = 1;
-  CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_ERROR_IO && !submits && !fail_submit);
+  submit_refusal = LIBUSB_ERROR_NO_MEM;
+  CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_ERROR_NO_MEM && !submits && !fail_submit);
   CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_SUCCESS && submits == 2);
   send_bytes((uint8_t[]){2, 0x83, 22}, 3); /* the end of picture 1 */
   poll_byte(s, 0, 0);
@@ -2465,6 +2620,187 @@ static void failed_start(void) {
   close_stream(s);
   printf("%s: 1 published\n", during);
   during[0] = 0;
+}
+
+static void start_callback(uvc_frame_t *f, void *arg) {
+  check_picture(f, *(unsigned *)arg, 12);
+  ++callbacks;
+  rendezvous();
+}
+
+/* After a refused start the next one delivers picture seq: the second one if
+ * the camera had begun unseen. Returns the size of its packets. */
+static unsigned start_delivers(uvc_stream_handle_t *s, unsigned seq, int callback) {
+  uvc_frame_callback_t *cb = callback ? start_callback : NULL;
+  cancellations = 0;
+  CHECK(!pthread_barrier_init(&gate, NULL, 2));
+  CHECK(uvc_stream_start(s, cb, &seq, 0) == UVC_SUCCESS && submits == 2 && threads == callback);
+  unsigned packet = pending[0]->num_iso_packets ? pending[0]->iso_packet_desc[0].length : 0;
+  if (seq == 2)
+    send_packet(UVC_STREAM_EOF, 11);
+  send_packet(UVC_STREAM_FID | UVC_STREAM_EOF, 12);
+  if (callback)
+    rendezvous();
+  else
+    picture(s, seq, 12);
+  stop_completes = 1;
+  CHECK(uvc_stream_stop(s) == UVC_SUCCESS && callbacks == callback && !threads);
+  stop_completes = 0;
+  CHECK(!pthread_barrier_destroy(&gate));
+  close_stream(s);
+  return packet;
+}
+
+/* A start whose first request libusb refuses returns the cause, calls nothing
+ * and leaves nothing behind. */
+static void refused_start(int cause, uvc_error_t result, int iso, int callback) {
+  unsigned seq = 1 + iso;
+  uvc_frame_callback_t *cb = callback ? start_callback : NULL;
+  interface.num_altsetting = 1 + iso;
+  callbacks = 0;
+  uvc_stream_handle_t *s = open_stream();
+  fail_submit = 1;
+  submit_refusal = cause;
+  CHECK(uvc_stream_start(s, cb, &seq, UVC_STREAM_NOTIFY_LOSS) == result);
+  CHECK(!fail_submit && !s->running && !s->user_cb && !callbacks);
+  CHECK(!submits && !transfers && !threads && !alt);
+  start_delivers(s, seq, callback);
+}
+
+/* A SuperSpeed companion that can't be read for lack of memory is not a missing
+ * one: the endpoint alone gives a smaller packet than the camera may send. The
+ * start fails before it selects the interface, so the camera has not begun. */
+static void companion_no_mem(void) {
+  uint8_t companion[] = {6, LIBUSB_DT_SS_ENDPOINT_COMPANION, 0, 0, 24, 0};
+  struct libusb_endpoint_descriptor ep = {.bEndpointAddress = 0x81, .wMaxPacketSize = 16,
+    .extra = companion, .extra_length = sizeof(companion)};
+  struct libusb_interface_descriptor alts[2] = {
+    {0}, {.bAlternateSetting = 1, .bNumEndpoints = 1, .endpoint = &ep}};
+  interface.altsetting = alts;
+  interface.num_altsetting = 2;
+  for (int callback = 0; callback < 2; ++callback) {
+    uvc_stream_handle_t *s = open_stream();
+    alt = -1;
+    callbacks = 0;
+    fail_companion = 1;
+    CHECK(uvc_stream_start(s, callback ? start_callback : NULL, NULL, UVC_STREAM_NOTIFY_LOSS) ==
+          UVC_ERROR_NO_MEM);
+    CHECK(!fail_companion && alt == -1 && !s->running && !s->user_cb && !callbacks);
+    CHECK(!submits && !transfers && !threads);
+    CHECK(start_delivers(s, 1, callback) == 24);
+  }
+}
+
+static int start_causes(const char *name) {
+  static const struct { const char *name; int cause; uvc_error_t result; } rows[] = {
+    {"start_cause_no_device", LIBUSB_ERROR_NO_DEVICE, UVC_ERROR_NO_DEVICE},
+    {"start_cause_no_mem", LIBUSB_ERROR_NO_MEM, UVC_ERROR_NO_MEM},
+    {"start_cause_busy", LIBUSB_ERROR_BUSY, UVC_ERROR_BUSY},
+    {"start_cause_access", LIBUSB_ERROR_ACCESS, UVC_ERROR_ACCESS},
+    {"start_cause_io", LIBUSB_ERROR_IO, UVC_ERROR_IO},
+    {"start_cause_other", LIBUSB_ERROR_OTHER, UVC_ERROR_OTHER},
+    {"start_cause_other", LIBUSB_ERROR_NOT_SUPPORTED, UVC_ERROR_OTHER},
+    {"start_cause_other", -1000, UVC_ERROR_OTHER}
+  };
+  int ran = 0;
+  for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i)
+    for (int run = 0; !strcmp(name, rows[i].name) && run < 4; ++run, ++ran)
+      refused_start(rows[i].cause, rows[i].result, run % 2, run / 2);
+  return ran;
+}
+
+static uvc_device_handle_t *open_whole(int n) {
+  uvc_device_handle_t *h = NULL;
+  struct whole_camera *c = &whole[n];
+  c->dev.ctx = &context;
+  c->dev.usb_dev = (libusb_device *)c;
+  c->dev.ref += !c->dev.ref; /* the caller's, so it is never freed */
+  CHECK(uvc_open(&c->dev, &h) == UVC_SUCCESS && h && c->dev.ref == 2);
+  CHECK(threads == 1 && c->opened && c->claimed && c->submitted == control.bNumEndpoints);
+  return h;
+}
+
+static void whole_closed(int n) {
+  struct whole_camera *c = &whole[n];
+  CHECK(!c->opened && !c->detached && !c->claimed && !c->submitted && c->dev.ref == 1);
+}
+
+static void close_whole(uvc_device_handle_t *h, int n) {
+  uvc_close(h);
+  whole_closed(n);
+}
+
+/* An open that fails leaves everything as it was. */
+static void refused_open(int n, uvc_error_t result) {
+  uvc_device_handle_t *h = NULL, *open = context.open_devices;
+  int had_buffers = buffers, had_transfers = transfers, had_threads = threads;
+  whole[n].dev = (uvc_device_t){&context, 1, (libusb_device *)&whole[n]};
+  CHECK(uvc_open(&whole[n].dev, &h) == result && !h);
+  CHECK(!fail_thread && !fail_submit && !fail_transfer && context.open_devices == open);
+  CHECK(buffers == had_buffers && transfers == had_transfers && threads == had_threads);
+  whole_closed(n);
+}
+
+static int whole_opens(const char *name) {
+  uvc_device_handle_t *first, *second;
+  if (!strcmp(name, "thread_failure_first_open") || !strcmp(name, "thread_failure_reopen")) {
+    for (control.bNumEndpoints = 0; control.bNumEndpoints < 2; ++control.bNumEndpoints) {
+      if (!strcmp(name, "thread_failure_reopen"))
+        close_whole(open_whole(0), 0);
+      fail_thread = 1;
+      refused_open(0, UVC_ERROR_NO_MEM);
+      close_whole(open_whole(0), 0);
+    }
+  } else if (!strcmp(name, "thread_failure_second_device")) {
+    /* The first camera's thread serves both, until the last one closes. */
+    control.bNumEndpoints = 1;
+    for (int order = 0; order < 2; ++order) {
+      first = open_whole(0);
+      fail_thread = 1;
+      second = open_whole(1);
+      CHECK(fail_thread == 1);
+      close_whole(order ? first : second, !order);
+      CHECK(threads == 1);
+      close_whole(order ? second : first, order);
+      CHECK(!threads);
+      refused_open(1, UVC_ERROR_NO_MEM);
+    }
+  } else if (!strcmp(name, "open_status_refused") || !strcmp(name, "open_transfer_refused")) {
+    /* Only a thread that this open started ends with it. */
+    int submit = !strcmp(name, "open_status_refused");
+    int *refusal = submit ? &fail_submit : &fail_transfer;
+    uvc_error_t result = submit ? UVC_ERROR_NO_DEVICE : UVC_ERROR_NO_MEM;
+    control.bNumEndpoints = 1;
+    submit_refusal = LIBUSB_ERROR_NO_DEVICE;
+    *refusal = 1;
+    refused_open(0, result);
+    first = open_whole(0);
+    *refusal = 1;
+    refused_open(1, result);
+    second = open_whole(1);
+    close_whole(first, 0);
+    close_whole(second, 1);
+  } else {
+    return 0;
+  }
+  CHECK(!threads && !buffers && !transfers && !context.open_devices);
+  CHECK(!context.has_quarantined_device);
+  return 1;
+}
+
+/* Without memory for the context libusb must not be started either: nothing
+ * would be left to end it. With the caller's libusb context and with an own one. */
+static void init_no_mem(void) {
+  for (int own = 0; own < 2; ++own) {
+    libusb_context *usb_ctx = own ? NULL : (libusb_context *)&usb_contexts;
+    uvc_context_t *ctx = NULL;
+    fail_calloc = 1;
+    CHECK(uvc_init(&ctx, usb_ctx) == UVC_ERROR_NO_MEM);
+    CHECK(!fail_calloc && !ctx && !buffers && !usb_contexts);
+    CHECK(uvc_init(&ctx, usb_ctx) == UVC_SUCCESS && ctx && usb_contexts == own);
+    uvc_exit(ctx);
+    CHECK(!buffers && !usb_contexts);
+  }
 }
 
 /* Only the maximum size ends this camera's raw pictures. A bulk camera waits
@@ -5346,7 +5682,8 @@ int main(int argc, char **argv) {
       unknown_maximum();
       bulk_endpoints();
     }
-  } else if (lookup_rows(name) || claim_rows(name) || gone_named(name)) {
+  } else if (lookup_rows(name) || claim_rows(name) || gone_named(name) ||
+             start_causes(name) || whole_opens(name)) {
     ; /* ran */
   } else if (!strcmp(name, "resize_in_copy")) {
     late_control(IN_COPY, 0);
@@ -5361,6 +5698,10 @@ int main(int argc, char **argv) {
     late_control(AT_LOCK, 1);
   } else if (!strcmp(name, "current_ctrl")) {
     current_ctrl();
+  } else if (!strcmp(name, "companion_no_mem")) {
+    companion_no_mem();
+  } else if (!strcmp(name, "init_no_mem")) {
+    init_no_mem();
   } else if (!strcmp(name, "stream_interface")) {
     stream_interface();
   } else if (!strcmp(name, "frame_source")) {

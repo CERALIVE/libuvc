@@ -275,7 +275,13 @@ if(BUILD_TESTING)
       pthread_mutex_init pthread_cond_init libusb_control_transfer
       libusb_alloc_transfer libusb_free_transfer libusb_submit_transfer
       libusb_detach_kernel_driver libusb_claim_interface
-      libusb_release_interface libusb_attach_kernel_driver libusb_set_interface_alt_setting)
+      libusb_release_interface libusb_attach_kernel_driver libusb_set_interface_alt_setting
+      libusb_init libusb_exit libusb_open libusb_close libusb_ref_device libusb_unref_device
+      libusb_get_config_descriptor libusb_free_config_descriptor
+      libusb_get_device_descriptor libusb_get_string_descriptor_ascii
+      libusb_get_bus_number libusb_get_device_address
+      libusb_handle_events_timeout_completed libusb_interrupt_event_handler
+      libusb_get_ss_endpoint_companion_descriptor uvc_reattach_guard_destroy)
     set_property(TARGET uvc_frame_assertions APPEND_STRING
       PROPERTY LINK_FLAGS " -Wl,--wrap=${seam}")
   endforeach()
@@ -285,8 +291,14 @@ if(BUILD_TESTING)
   # bounded drain to really sleep so the event thread really interleaves with it.
   set_property(TARGET uvc_status_race_assertions APPEND_STRING
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_submit_transfer -Wl,--wrap=libusb_cancel_transfer -Wl,--wrap=libusb_release_interface -Wl,--wrap=libusb_attach_kernel_driver -Wl,--wrap=libusb_set_interface_alt_setting -Wl,--wrap=libusb_close -Wl,--wrap=libusb_unref_device")
-  set_property(TARGET uvc_event_thread_assertions APPEND_STRING
-    PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_handle_events_completed -Wl,--wrap=libusb_close -Wl,--wrap=libusb_unref_device")
+  foreach(seam libusb_handle_events_timeout_completed libusb_interrupt_event_handler
+      libusb_open libusb_close libusb_ref_device libusb_unref_device
+      libusb_get_config_descriptor libusb_free_config_descriptor libusb_get_device_descriptor
+      libusb_detach_kernel_driver libusb_claim_interface libusb_set_interface_alt_setting
+      libusb_release_interface libusb_attach_kernel_driver libusb_submit_transfer)
+    set_property(TARGET uvc_event_thread_assertions APPEND_STRING
+      PROPERTY LINK_FLAGS " -Wl,--wrap=${seam}")
+  endforeach()
   set_property(TARGET uvc_control_assertions APPEND_STRING
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_control_transfer")
 
@@ -350,7 +362,11 @@ if(BUILD_TESTING)
       live_model cost_bulk cost_iso stream_interface endpoint_budget
       interface_lookup claim_numbers transfers_gone_bulk transfers_gone_iso
       frame_source empty_frame refused_growth duplicate_metadata duplicate_refused
-      odd_size_start resize_poll mode_poll current_ctrl)
+      odd_size_start resize_poll mode_poll current_ctrl
+      start_cause_no_device start_cause_no_mem start_cause_busy start_cause_access
+      start_cause_io start_cause_other thread_failure_first_open thread_failure_reopen
+      thread_failure_second_device open_status_refused
+      open_transfer_refused companion_no_mem init_no_mem)
     add_test(NAME libuvc.frame.${case_name}
       COMMAND uvc_frame_assertions --case ${case_name})
     set_tests_properties(libuvc.frame.${case_name} PROPERTIES TIMEOUT 5)
@@ -428,10 +444,11 @@ if(BUILD_TESTING)
   set_tests_properties(libuvc.race.close_races_status_callback
     PROPERTIES TIMEOUT 180)
 
-  add_test(NAME libuvc.event_thread.reopen_services_events
-    COMMAND uvc_event_thread_assertions --case reopen_services_events)
-  set_tests_properties(libuvc.event_thread.reopen_services_events
-    PROPERTIES TIMEOUT 30)
+  foreach(case_name reopen_services_events failed_open_stops_thread close_stops_thread)
+    add_test(NAME libuvc.event_thread.${case_name}
+      COMMAND uvc_event_thread_assertions --case ${case_name})
+    set_tests_properties(libuvc.event_thread.${case_name} PROPERTIES TIMEOUT 30)
+  endforeach()
 
   if(LIBUVC_SANITIZE MATCHES "address")
     # A clean run proves nothing if leaks go unreported. leak_control leaks on

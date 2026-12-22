@@ -229,6 +229,36 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
   libuvc still linked it. The installed CMake package now finds the thread library that
   the static library needs.
 
+- **A stream that cannot start says why.** When libusb refused the first
+  request, `uvc_stream_start()` cleaned up but always returned `UVC_ERROR_IO`. It
+  now returns the cause: `UVC_ERROR_NO_DEVICE`, `UVC_ERROR_NO_MEM`,
+  `UVC_ERROR_BUSY`, `UVC_ERROR_ACCESS` or `UVC_ERROR_IO`, and `UVC_ERROR_OTHER` for
+  anything else. Based on libuvc/libuvc#328 by Nicolas Boichat (@drinkcat).
+  @ChienliWang (libuvc/libuvc#299) and @Jobians (libuvc/libuvc#326) reported it.
+
+- **`uvc_open()` fails if its event thread cannot start.** The result of
+  `pthread_create()` was ignored, so the camera opened and never delivered a
+  frame, and closing it joined a thread that did not exist. The open now returns
+  `UVC_ERROR_NO_MEM` and leaves no handle, claim, transfer or armed reattach guard.
+  The thread starts before the status request is submitted, so nothing is in
+  flight when it fails.
+
+- **A SuperSpeed camera's packet size is not guessed when memory runs out.**
+  `uvc_stream_start()` ignored that answer when it read the endpoint's companion
+  descriptor, and took the smaller packet size of the endpoint itself. It now
+  returns `UVC_ERROR_NO_MEM` before it selects the streaming interface.
+
+- **Stopping the event thread no longer races with it.** Closing the last camera
+  set a plain integer that the thread, and libusb, read at the same time. The
+  flag is now atomic and private to libuvc, and an interrupt wakes the thread. It
+  waits for events for one second at most, in case another thread that handles
+  events takes that interrupt. This needs libusb 1.0.21 or newer; CMake and
+  `libuvc.pc` now refuse an older one.
+
+- **`uvc_init()` reports that it is out of memory.** It used its new context
+  without checking the allocation, so a failed one crashed the caller. It now
+  returns `UVC_ERROR_NO_MEM` without starting libusb.
+
 - **A negative whole rate is refused.** `uvc_get_stream_ctrl_format_size()`
   divided by the rate, so a negative one wrapped into an interval of about seven
   minutes, which a wide enough range accepted and sent to the camera. A
