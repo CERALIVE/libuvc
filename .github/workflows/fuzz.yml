@@ -84,15 +84,33 @@ jobs:
       - name: Build
         run: cmake --build build/clang --parallel --target "$TARGET"
 
+      # Each run goes on from the inputs that earlier runs found. A cache entry
+      # cannot be changed, so each run saves its own and reads the newest one.
+      - name: Restore the inputs of earlier runs
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/corpus-${{ matrix.target }}
+          key: corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: corpus-${{ matrix.target }}-
+
       # libFuzzer writes new inputs to the first directory and only reads the
       # second. -timeout is for one input: a parser that never returns must fail
       # here and leave its input behind, not run into the time limit of the job.
       - name: Fuzz for five minutes
+        id: fuzz
         run: |
           mkdir -p "$RUNNER_TEMP/corpus-$TARGET" "$RUNNER_TEMP/crashes"
           "build/clang/test/$TARGET" -max_total_time=300 -max_len="$MAX_LEN" -timeout=25 \
             -artifact_prefix="$RUNNER_TEMP/crashes/" \
             "$RUNNER_TEMP/corpus-$TARGET" "test/corpus/$TARGET"
+
+      # Also after a crash, whose input is not among these.
+      - name: Keep the inputs for the next run
+        if: ${{ !cancelled() && steps.fuzz.outcome != 'skipped' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/corpus-${{ matrix.target }}
+          key: corpus-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload crashes
         if: ${{ failure() }}

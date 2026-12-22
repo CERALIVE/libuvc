@@ -95,7 +95,9 @@ Replay a single input:
 
 CI fuzzes each target for five minutes every night, see
 `.github/workflows/fuzz.yml`. A run that finds something fails and keeps the
-input as an artifact.
+input as an artifact. Inputs that only reach new code are kept in a cache, and
+the next night goes on from them. GitHub deletes a cache that nothing has read
+for a week.
 
 ## Input format
 
@@ -135,8 +137,9 @@ without anyone having to fuzz:
 - `seed-*` give the fuzzer structure to mutate rather than making it rediscover
   the formats byte by byte. For the descriptors: a VC header with and without a
   streaming interface, a VS input header, a camera input terminal, one that is
-  cut off after 3 of its 17 bytes, an encoding unit, interface numbers with gaps
-  and descriptors after the endpoint. For the payloads: compressed pictures that
+  cut off after 3 of its 17 bytes, a streaming format cut off after 3 of its 27,
+  an encoding unit, interface numbers with gaps and descriptors after the
+  endpoint. For the payloads: compressed pictures that
   exceed the limit in one payload, in two, or after filling it exactly, one that
   only a new frame ID ends, one with more metadata than its buffer holds, and a
   raw picture over the limit, which is cut instead of dropped.

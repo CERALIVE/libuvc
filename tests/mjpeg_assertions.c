@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <jpeglib.h>
+#include <jerror.h>
 
 #define CHECK(expression) do { \
   if (!(expression)) { \
@@ -23,6 +24,7 @@
 #define SIDE 16 /* the frames are SIDE x SIDE */
 #define TOLERANCE 3 /* YCbCr rounding and the approximate transform, on flat blocks */
 #define FILL 0xa5
+#define WARNING(code) (1ul << ((code) - JWRN_ADOBE_XFORM))
 
 enum step { NOWHERE, CREATE, HEADER, SIZE, START, ROW, FINISH };
 
@@ -31,6 +33,8 @@ static enum step fail_at; /* where libjpeg reports a fatal error */
 static int no_memory; /* realloc() fails */
 static int narrow; /* uvc_ensure_frame_size() gets the low 32 bits of the size */
 static int components; /* in libjpeg's answer about the output, or 0 for its own */
+static unsigned long warnings; /* WARNING() of each kind that libjpeg gave */
+static JHUFF_TBL tables[4]; /* two for DC and two for AC, as decoding starts */
 
 static void reach(j_decompress_ptr jpeg, enum step step) {
   if (step == fail_at)
@@ -41,10 +45,16 @@ static void quiet(j_common_ptr jpeg) {
   (void) jpeg;
 }
 
+static void note_warning(j_common_ptr jpeg, int level) {
+  if (level < 0)
+    warnings |= WARNING(jpeg->err->msg_code);
+}
+
 struct jpeg_error_mgr *__real_jpeg_std_error(struct jpeg_error_mgr *err);
 struct jpeg_error_mgr *__wrap_jpeg_std_error(struct jpeg_error_mgr *err) {
   __real_jpeg_std_error(err);
   err->output_message = quiet;
+  err->emit_message = note_warning;
   return err;
 }
 
@@ -77,6 +87,14 @@ void __wrap_jpeg_calc_output_dimensions(j_decompress_ptr jpeg) {
 
 boolean __real_jpeg_start_decompress(j_decompress_ptr jpeg);
 boolean __wrap_jpeg_start_decompress(j_decompress_ptr jpeg) {
+  static const JHUFF_TBL none;
+  int i;
+
+  for (i = 0; i < 4; ++i) {
+    const JHUFF_TBL *table = i < 2 ? jpeg->dc_huff_tbl_ptrs[i] : jpeg->ac_huff_tbl_ptrs[i - 2];
+
+    tables[i] = table ? *table : none;
+  }
   ++started;
   reach(jpeg, START);
   return __real_jpeg_start_decompress(jpeg);
@@ -144,11 +162,15 @@ typedef unsigned char palette[4][3];
 static const palette red = {{255, 0, 0}, {255, 0, 0}, {255, 0, 0}, {255, 0, 0}};
 static const palette blocks = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {200, 100, 50}};
 
+enum coding {
+  ONE_SCAN, PROGRESSIVE, PROGRESSIVE_COLOR_LAST, RESTART_MARKERS, COMPONENT_SCANS, ARITHMETIC
+};
+
 struct picture {
   int width, height, components;
   int sampling; /* 2 halves the color resolution both ways, as 4:2:0 */
-  int progressive;
-  const palette *colors;
+  enum coding coding; /* 0 is one scan */
+  const palette *colors; /* NULL for a texture */
 };
 
 struct jpeg {
@@ -157,7 +179,15 @@ struct jpeg {
 };
 
 static const unsigned char *color_at(const palette *colors, int x, int y) {
-  return (*colors)[y / 8 % 2 * 2 + x / 8 % 2];
+  static unsigned char texture[3];
+  uint32_t mixed = (y * SIDE + x + 1) * 2654435761u;
+
+  if (colors)
+    return (*colors)[y / 8 % 2 * 2 + x / 8 % 2];
+  texture[0] = mixed >> 24;
+  texture[1] = mixed >> 16;
+  texture[2] = mixed >> 8;
+  return texture;
 }
 
 static int luma(const unsigned char *rgb) {
@@ -167,6 +197,13 @@ static int luma(const unsigned char *rgb) {
 static struct jpeg make_jpeg(const struct picture *picture) {
   static const J_COLOR_SPACE spaces[] = {
     JCS_UNKNOWN, JCS_GRAYSCALE, JCS_UNKNOWN, JCS_RGB, JCS_CMYK
+  };
+  static const jpeg_scan_info one_each[] = {
+    {1, {0}, 0, 63, 0, 0}, {1, {1}, 0, 63, 0, 0}, {1, {2}, 0, 63, 0, 0}
+  };
+  static const jpeg_scan_info color_last[] = {
+    {3, {0, 1, 2}, 0, 0, 0, 0},
+    {1, {0}, 1, 63, 0, 0}, {1, {1}, 1, 63, 0, 0}, {1, {2}, 1, 63, 0, 0}
   };
   struct jpeg_compress_struct encoder;
   struct jpeg_error_mgr err;
@@ -184,8 +221,18 @@ static struct jpeg make_jpeg(const struct picture *picture) {
   jpeg_set_defaults(&encoder);
   jpeg_set_quality(&encoder, 100, TRUE);
   encoder.comp_info[0].h_samp_factor = encoder.comp_info[0].v_samp_factor = picture->sampling;
-  if (picture->progressive)
+  if (picture->coding == PROGRESSIVE)
     jpeg_simple_progression(&encoder);
+  if (picture->coding == COMPONENT_SCANS) {
+    encoder.scan_info = one_each;
+    encoder.num_scans = 3;
+  }
+  if (picture->coding == PROGRESSIVE_COLOR_LAST) {
+    encoder.scan_info = color_last;
+    encoder.num_scans = 4;
+  }
+  encoder.restart_interval = picture->coding == RESTART_MARKERS;
+  encoder.arith_code = picture->coding == ARITHMETIC;
   jpeg_start_compress(&encoder, TRUE);
   while (encoder.next_scanline < encoder.image_height) {
     int x, i;
@@ -265,7 +312,53 @@ static uvc_error_t decode(convert_fn *convert, struct jpeg jpeg, uint32_t width,
 
   memset(memory, FILL, sizeof(memory));
   created = destroyed = started = rows_read = 0;
+  warnings = 0;
   return convert(&in, &out);
+}
+
+static int same_table(const JHUFF_TBL *a, const JHUFF_TBL *b) {
+  int length, codes = 0;
+
+  for (length = 1; length <= 16; ++length)
+    codes += a->bits[length];
+  return codes > 0 && !memcmp(a->bits, b->bits, sizeof(a->bits)) &&
+         !memcmp(a->huffval, b->huffval, codes);
+}
+
+/* The decoder's own Huffman tables are those that libjpeg writes. A flat block uses few
+ * of their codes, a texture many. Newer versions of libjpeg fill in a table that is
+ * missing, which the pixels do not show: the tables are compared as well. */
+static int check_standard_tables(void) {
+  static const struct picture picture = {SIDE, SIDE, 3, 1, 0, NULL};
+  static unsigned char pixels[sizeof(memory)];
+  struct jpeg jpeg = make_jpeg(&picture), bare = make_jpeg(&picture);
+  size_t i, table;
+  int failed = 0;
+
+  drop_huffman_tables(&bare);
+  CHECK(bare.size < jpeg.size);
+  for (i = 0; i < OUTPUTS; ++i) {
+    const size_t size = SIDE * SIDE * outputs[i].bytes;
+    JHUFF_TBL written[4];
+    uvc_error_t result;
+    int same;
+
+    CHECK(decode(outputs[i].direct, jpeg, SIDE, SIDE, size) == UVC_SUCCESS);
+    memcpy(pixels, memory, sizeof(pixels));
+    memcpy(written, tables, sizeof(written));
+    result = decode(outputs[i].direct, bare, SIDE, SIDE, size);
+    same = !memcmp(memory, pixels, sizeof(pixels));
+    printf("texture without tables to %s: result=%d same=%d\n", outputs[i].name, result, same);
+    failed |= result != UVC_SUCCESS || !same;
+    for (table = 0; table < 4; ++table)
+      if (!same_table(&written[table], &tables[table])) {
+        printf("%s table %zu is not the standard one\n", table < 2 ? "DC" : "AC", table % 2);
+        failed = 1;
+      }
+  }
+  free(jpeg.data);
+  free(bare.data);
+  return failed;
 }
 
 /* The colors, their order and the fields of the frame. uvc_any2rgb() and
@@ -275,7 +368,7 @@ static int check_pixels(void) {
   static const struct { const char *name; struct picture picture; } rows[] = {
     {"red", {SIDE, SIDE, 3, 2, 0, &red}},
     {"blocks", {SIDE, SIDE, 3, 1, 0, &blocks}},
-    {"progressive", {SIDE, SIDE, 3, 1, 1, &blocks}},
+    {"progressive", {SIDE, SIDE, 3, 1, PROGRESSIVE, &blocks}},
     {"one component", {SIDE, SIDE, 1, 1, 0, &blocks}}
   };
   size_t row, i;
@@ -285,7 +378,7 @@ static int check_pixels(void) {
     struct jpeg jpeg = make_jpeg(picture);
     struct jpeg bare = make_jpeg(picture), endless = jpeg, padded = {0};
 
-    if (!picture->progressive) {
+    if (picture->coding != PROGRESSIVE) {
       drop_huffman_tables(&bare);
       CHECK(bare.size < jpeg.size);
     }
@@ -342,6 +435,7 @@ static int check_pixels(void) {
     free(bare.data);
     free(padded.data);
   }
+  CHECK(!check_standard_tables());
   return EXIT_SUCCESS;
 }
 
@@ -358,7 +452,8 @@ static int check_geometry(void) {
     {"half the size", {SIDE / 2, SIDE / 2, 3, 1, 0, &blocks}, 0, UVC_ERROR_OTHER},
     {"half the width", {SIDE / 2, SIDE, 3, 1, 0, &blocks}, 0, UVC_ERROR_OTHER},
     {"half the height", {SIDE, SIDE / 2, 3, 1, 0, &blocks}, 0, UVC_ERROR_OTHER},
-    {"twice the size, progressive", {2 * SIDE, 2 * SIDE, 3, 1, 1, &blocks}, 0, UVC_ERROR_OTHER},
+    {"twice the size, progressive", {2 * SIDE, 2 * SIDE, 3, 1, PROGRESSIVE, &blocks}, 0,
+     UVC_ERROR_OTHER},
     {"twice the size, 1 component", {2 * SIDE, 2 * SIDE, 1, 1, 0, &blocks}, 0, UVC_ERROR_OTHER},
     {"1 component", {SIDE, SIDE, 1, 1, 0, &blocks}, 1, UVC_SUCCESS},
     {"2 components", {SIDE, SIDE, 2, 1, 0, &blocks}, 1, UVC_ERROR_OTHER},
@@ -410,8 +505,8 @@ static int check_geometry(void) {
 }
 
 /* Nothing, no picture, every shorter part of one, and one with any byte replaced.
- * The decoder is freed and stays inside the buffer. A picture that is cut in its
- * data is not refused: libjpeg only warns, and makes up the rest. */
+ * The decoder is freed and stays inside the buffer. Only a shorter part that lacks
+ * nothing but the end marker is a picture. */
 static int check_broken_input(void) {
   static const struct picture picture = {SIDE, SIDE, 3, 1, 0, &blocks};
   static unsigned char garbage[4096];
@@ -431,7 +526,7 @@ static int check_broken_input(void) {
 
   for (i = 0; i < OUTPUTS; ++i) {
     const size_t size = SIDE * SIDE * outputs[i].bytes;
-    int accepted[2] = {0};
+    int accepted = 0;
 
     for (at = 0; at < sizeof(nothing) / sizeof(nothing[0]); ++at) {
       CHECK(decode(outputs[i].direct, nothing[at], SIDE, SIDE, size) == UVC_ERROR_OTHER);
@@ -442,10 +537,9 @@ static int check_broken_input(void) {
       struct jpeg cut = {jpeg.data, at};
       uvc_error_t result = decode(outputs[i].direct, cut, SIDE, SIDE, size);
 
-      CHECK(result == UVC_ERROR_OTHER || (result == UVC_SUCCESS && at >= header));
+      CHECK(result == (at < jpeg.size - 2 ? UVC_ERROR_OTHER : UVC_SUCCESS));
       CHECK(!touched(size) && created == 1 && destroyed == 1);
       CHECK(at >= header || !touched(0));
-      accepted[0] += result == UVC_SUCCESS;
     }
 
     for (at = 0; at < 2 * jpeg.size; ++at) {
@@ -457,14 +551,198 @@ static int check_broken_input(void) {
       *byte = was;
       CHECK(result == UVC_ERROR_OTHER || result == UVC_SUCCESS);
       CHECK(!touched(size) && created == 1 && destroyed == 1);
-      accepted[1] += result == UVC_SUCCESS;
+      accepted += result == UVC_SUCCESS;
     }
-    printf("%s: %lu bytes, %zu of them the header; decoded %d of %lu cut ones and %d of %lu "
-           "with a byte replaced\n", outputs[i].name, jpeg.size, header, accepted[0], jpeg.size,
-           accepted[1], 2 * jpeg.size);
+    printf("%s: %lu bytes, %zu of them the header; decoded %d of %lu with a byte replaced\n",
+           outputs[i].name, jpeg.size, header, accepted, 2 * jpeg.size);
     CHECK(decode(outputs[i].direct, jpeg, SIDE, SIDE, size) == UVC_SUCCESS);
   }
   free(jpeg.data);
+  return EXIT_SUCCESS;
+}
+
+/* libjpeg only warns about a picture whose data ends early, and makes up the rest.
+ * It is refused wherever it is cut, also when an end marker follows the cut. Without
+ * its own end marker, the last 2 bytes, it is complete. Arithmetic coding may leave
+ * out the end of its data, so there only the marker shows that nothing is missing. */
+static int check_cut_off(void) {
+  static const struct { const char *name; struct picture picture; } rows[] = {
+    {"one scan", {SIDE, SIDE, 3, 1, 0, &blocks}},
+    {"half the colors", {SIDE, SIDE, 3, 2, 0, &blocks}},
+    {"one component", {SIDE, SIDE, 1, 1, 0, &blocks}},
+    {"restart markers", {SIDE, SIDE, 3, 1, RESTART_MARKERS, &blocks}},
+    {"progressive", {SIDE, SIDE, 3, 1, PROGRESSIVE, &blocks}},
+    {"progressive, a color last", {SIDE, SIDE, 3, 1, PROGRESSIVE_COLOR_LAST, &blocks}},
+    {"a scan per component", {SIDE, SIDE, 3, 1, COMPONENT_SCANS, &blocks}},
+#ifdef C_ARITH_CODING_SUPPORTED
+    {"arithmetic", {SIDE, SIDE, 3, 1, ARITHMETIC, &blocks}}
+#endif
+  };
+  static unsigned char whole[sizeof(memory)];
+  size_t row, i, at;
+  int failed = 0;
+
+  for (row = 0; row < sizeof(rows) / sizeof(rows[0]); ++row) {
+    const struct picture *picture = &rows[row].picture;
+    struct jpeg jpeg = make_jpeg(picture);
+    unsigned char *closed = malloc(jpeg.size);
+
+    CHECK(closed != NULL);
+    for (i = 0; i < 2 * OUTPUTS; ++i) {
+      convert_fn *convert = i % 2 ? outputs[i / 2].any : outputs[i / 2].direct;
+      const size_t size = SIDE * SIDE * outputs[i / 2].bytes;
+      int short_scan = 0, only_ended = 0, converted = 0;
+
+      if (!convert)
+        continue;
+      CHECK(decode(convert, jpeg, SIDE, SIDE, size) == UVC_SUCCESS && warnings == 0);
+      memcpy(whole, memory, sizeof(whole));
+
+      for (at = 0; at < jpeg.size; ++at) {
+        const int complete = at >= jpeg.size - 2 && picture->coding != ARITHMETIC;
+        const int progressive = picture->coding == PROGRESSIVE ||
+                                picture->coding == PROGRESSIVE_COLOR_LAST;
+        struct jpeg cut = {jpeg.data, at};
+        uvc_error_t result = decode(convert, cut, SIDE, SIDE, size);
+
+        CHECK(created == 1 && destroyed == 1 && !touched(size));
+        if (complete) {
+          failed |= result != UVC_SUCCESS || memcmp(memory, whole, sizeof(whole));
+          continue;
+        }
+        short_scan += (warnings & WARNING(JWRN_HIT_MARKER)) != 0;
+        only_ended += warnings == WARNING(JWRN_JPEG_EOF);
+        converted += result != UVC_ERROR_OTHER;
+
+        /* The standard lets a progressive picture end between two scans. */
+        if (at < 2 || progressive || picture->coding == ARITHMETIC)
+          continue;
+        memcpy(closed, jpeg.data, at);
+        closed[at] = 0xff;
+        closed[at + 1] = 0xd9;
+        cut.data = closed;
+        cut.size = at + 2;
+        converted += decode(convert, cut, SIDE, SIDE, size) != UVC_ERROR_OTHER;
+        CHECK(created == 1 && destroyed == 1 && !touched(size));
+      }
+      printf("%s to %s%s: %lu bytes; a scan was short in %d, only the end was missed in %d; "
+             "%d cut ones converted\n", rows[row].name, i % 2 ? "any " : "", outputs[i / 2].name,
+             jpeg.size, short_scan, only_ended, converted);
+      failed |= converted;
+    }
+    free(jpeg.data);
+    free(closed);
+  }
+  CHECK(!failed);
+  return EXIT_SUCCESS;
+}
+
+static void drop_end(struct jpeg *jpeg) {
+  jpeg->size -= 2;
+}
+
+static void add_bytes_before_end(struct jpeg *jpeg) {
+  jpeg->data = realloc(jpeg->data, jpeg->size + 64);
+  memmove(jpeg->data + jpeg->size + 62, jpeg->data + jpeg->size - 2, 2);
+  memset(jpeg->data + jpeg->size - 2, 0, 64);
+  jpeg->size += 64;
+}
+
+static void change_jfif_version(struct jpeg *jpeg) {
+  segment(jpeg, 0xe0)[9] = 9;
+}
+
+static void change_jfif_to_adobe(struct jpeg *jpeg) {
+  unsigned char *at = segment(jpeg, 0xe0);
+
+  at[1] = 0xee;
+  memcpy(at + 4, "Adobe", 5);
+  at[15] = 9; /* the color transform */
+}
+
+static void change_scan_range(struct jpeg *jpeg) {
+  unsigned char *scan = segment(jpeg, 0xda);
+
+  scan[2 + (scan[2] << 8 | scan[3]) - 2] = 0; /* the last coefficient, 63 */
+}
+
+static void change_restart_number(struct jpeg *jpeg) {
+  unsigned char *at = segment(jpeg, 0xda);
+
+  while (at[0] != 0xff || at[1] != 0xd0)
+    ++at;
+  at[1] = 0xd4;
+}
+
+/* The marker of the last Huffman table, which belongs to the last scan. */
+static void drop_last_scan(struct jpeg *jpeg) {
+  unsigned char *at = jpeg->data + jpeg->size - 2;
+
+  while (at[0] != 0xff || at[1] != 0xc4)
+    --at;
+  at[1] = 0xd9;
+  jpeg->size = at + 2 - jpeg->data;
+}
+
+/* libjpeg also warns about pictures that lack nothing. They convert to the same pixels
+ * as without the oddity. A progressive picture may end before its last scans. That is
+ * not an oddity, and the pixels are less exact. */
+static int check_odd_pictures(void) {
+  static const struct {
+    const char *name;
+    struct picture picture;
+    void (*change)(struct jpeg *jpeg);
+    unsigned long warnings;
+    int exact;
+  } rows[] = {
+    {"no end marker", {SIDE, SIDE, 3, 1, 0, &blocks}, drop_end, WARNING(JWRN_JPEG_EOF), 1},
+    {"no end marker, progressive", {SIDE, SIDE, 3, 1, PROGRESSIVE, &blocks}, drop_end,
+     WARNING(JWRN_JPEG_EOF), 1},
+    {"no end marker, a scan per component", {SIDE, SIDE, 3, 1, COMPONENT_SCANS, &blocks}, drop_end,
+     WARNING(JWRN_JPEG_EOF), 1},
+    {"bytes before the end marker", {SIDE, SIDE, 3, 1, 0, &blocks}, add_bytes_before_end,
+     WARNING(JWRN_EXTRANEOUS_DATA), 1},
+    {"JFIF version 9", {SIDE, SIDE, 3, 1, 0, &blocks}, change_jfif_version,
+     WARNING(JWRN_JFIF_MAJOR), 1},
+    {"Adobe transform 9", {SIDE, SIDE, 3, 1, 0, &blocks}, change_jfif_to_adobe,
+     WARNING(JWRN_ADOBE_XFORM), 1},
+    {"scan of coefficients 0 to 0", {SIDE, SIDE, 3, 1, 0, &blocks}, change_scan_range,
+     WARNING(JWRN_NOT_SEQUENTIAL), 1},
+    {"restart marker 0 numbered 4", {SIDE, SIDE, 3, 1, RESTART_MARKERS, &blocks},
+     change_restart_number, WARNING(JWRN_MUST_RESYNC), 1},
+    {"progressive, last scan left out", {SIDE, SIDE, 3, 1, PROGRESSIVE, &blocks}, drop_last_scan,
+     0, 0}
+  };
+  static unsigned char whole[sizeof(memory)];
+  size_t row, i;
+  int failed = 0;
+
+  for (row = 0; row < sizeof(rows) / sizeof(rows[0]); ++row) {
+    struct jpeg jpeg = make_jpeg(&rows[row].picture), odd = make_jpeg(&rows[row].picture);
+
+    rows[row].change(&odd);
+    for (i = 0; i < 2 * OUTPUTS; ++i) {
+      convert_fn *convert = i % 2 ? outputs[i / 2].any : outputs[i / 2].direct;
+      const size_t size = SIDE * SIDE * outputs[i / 2].bytes;
+      uvc_error_t result;
+      int same;
+
+      if (!convert)
+        continue;
+      CHECK(decode(convert, jpeg, SIDE, SIDE, size) == UVC_SUCCESS && warnings == 0);
+      memcpy(whole, memory, sizeof(whole));
+      result = decode(convert, odd, SIDE, SIDE, size);
+      same = !memcmp(memory, whole, sizeof(whole));
+      printf("%s to %s%s: result=%d warnings=%#lx same=%d\n", rows[row].name,
+             i % 2 ? "any " : "", outputs[i / 2].name, result, warnings, same);
+      failed |= result != UVC_SUCCESS || warnings != rows[row].warnings;
+      failed |= rows[row].exact && !same;
+      CHECK(created == 1 && destroyed == 1 && !touched(size));
+    }
+    free(jpeg.data);
+    free(odd.data);
+  }
+  CHECK(!failed);
   return EXIT_SUCCESS;
 }
 
@@ -512,8 +790,9 @@ static int check_output_size(void) {
     }
 
     /* A buffer that is too small and still gets as far as the decoder is refused
-     * there. The largest JPEG with one byte per pixel does not wrap in 32 bits. */
-    if (outputs[i].bytes == 3) {
+     * there. The largest JPEG with one byte per pixel does not wrap in 32 bits. Where
+     * size_t has 32 bits, the size has been refused before. */
+    if (sizeof(size_t) > 4 && outputs[i].bytes == 3) {
       uvc_error_t result;
 
       narrow = 1;
@@ -604,6 +883,10 @@ int main(int argc, char **argv) {
     return check_geometry();
   if (strcmp(argv[2], "broken_input") == 0)
     return check_broken_input();
+  if (strcmp(argv[2], "cut_off") == 0)
+    return check_cut_off();
+  if (strcmp(argv[2], "odd_pictures") == 0)
+    return check_odd_pictures();
   if (strcmp(argv[2], "output_size") == 0)
     return check_output_size();
   if (strcmp(argv[2], "decoder_errors") == 0)

@@ -86,6 +86,9 @@ What stays different from upstream 0.0.10:
 - **An MJPEG frame whose output size does not fit in `size_t` is refused** with
   `UVC_ERROR_NO_MEM`. Upstream's size wraps to a small one. On a system with 32-bit
   sizes, the decoder then wrote past the end of the buffer.
+- **An MJPEG picture whose data ends early is refused** with `UVC_ERROR_OTHER`.
+  Upstream converts it and makes up the missing part. A picture that lacks only its
+  end marker, or has another oddity that loses nothing, still converts.
 - Upstream's tests are built with `LIBUVC_BUILD_GTEST`, not `BUILD_TESTING`, and
   sanitizers with `LIBUVC_SANITIZE`, not `ENABLE_SANITIZERS`. The number of transfers
   is set at run time, not by CMake. The Android example is left out.
@@ -178,7 +181,8 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
 
 - **CI runs saved inputs through the descriptor and payload parsers.** The clang
   job builds upstream's two fuzz targets and replays `test/corpus/`, and a nightly
-  job fuzzes each target for five minutes. The targets now also cover interface
+  job fuzzes each target for five minutes, starting from the inputs that earlier
+  nights found. The targets now also cover interface
   numbers with gaps, descriptors after the endpoint, compressed pictures over the
   camera's limit, pictures that only a new frame ID ends and more metadata than
   its buffer holds. They fail if a published picture is longer than its limit, or
