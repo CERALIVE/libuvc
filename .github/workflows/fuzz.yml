@@ -1,0 +1,107 @@
+name: Nightly Fuzz
+
+on:
+  schedule:
+    # 03:17 UTC. GitHub's queue of scheduled jobs is longest on the hour.
+    - cron: "17 3 * * *"
+  # A schedule only runs from main, so a pull request that changes this file
+  # fuzzes on every push. No other pull request does: the clang job in build.yml
+  # replays the saved inputs instead.
+  pull_request:
+    branches: ["main"]
+    paths: [".github/workflows/fuzz.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The descriptors of real cameras come close to 4096 bytes, libFuzzer's
+          # own limit, see test/fuzz/README.md.
+          - target: fuzz_descriptor
+            max_len: 16384
+          - target: fuzz_payload
+            max_len: 4096
+    env:
+      TARGET: ${{ matrix.target }}
+      MAX_LEN: ${{ matrix.max_len }}
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 200M
+      CCACHE_COMPILERCHECK: content
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # clang only recommends the libFuzzer and sanitizer runtimes. 18 is what clang
+      # is on 24.04.
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang libclang-rt-18-dev libgtest-dev libusb-1.0-0-dev libjpeg-dev ccache
+          cmake --version
+          clang --version
+
+      - name: Record compiler identity
+        id: compiler
+        run: |
+          fingerprint="$(clang --version | sha256sum | cut -d' ' -f1)"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+
+      - name: Cache ccache
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.fingerprint }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'include/**', 'src/**', 'test/**', '.github/workflows/fuzz.yml') }}
+          restore-keys: |
+            ccache-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.fingerprint }}-
+
+      - name: Configure with clang and both sanitizers
+        run: |
+          ccache --zero-stats
+          cmake -S . -B build/clang \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TARGET=Static \
+            -DBUILD_EXAMPLE=OFF \
+            -DBUILD_TESTING=OFF \
+            -DLIBUVC_BUILD_GTEST=ON \
+            -DBUILD_FUZZERS=ON \
+            -DLIBUVC_SANITIZE=address,undefined \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache
+
+      - name: Build
+        run: cmake --build build/clang --parallel --target "$TARGET"
+
+      # libFuzzer writes new inputs to the first directory and only reads the
+      # second. -timeout is for one input: a parser that never returns must fail
+      # here and leave its input behind, not run into the time limit of the job.
+      - name: Fuzz for five minutes
+        run: |
+          mkdir -p "$RUNNER_TEMP/corpus-$TARGET" "$RUNNER_TEMP/crashes"
+          "build/clang/test/$TARGET" -max_total_time=300 -max_len="$MAX_LEN" -timeout=25 \
+            -artifact_prefix="$RUNNER_TEMP/crashes/" \
+            "$RUNNER_TEMP/corpus-$TARGET" "test/corpus/$TARGET"
+
+      - name: Upload crashes
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: crashes-${{ matrix.target }}
+          path: ${{ runner.temp }}/crashes/
+          if-no-files-found: ignore
+
+      - name: Show ccache statistics
+        if: ${{ always() }}
+        run: ccache --show-stats

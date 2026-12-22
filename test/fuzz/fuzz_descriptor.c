@@ -46,10 +46,16 @@
 #define UVC_FUZZ_MAX_INPUT 16384
 #define UVC_FUZZ_MAX_INTERFACES 8
 
+/* CeraLive: the top two bits of byte 0 change the layout. They do not affect
+ * the interface count, and the inputs saved before them keep their meaning. */
+#define UVC_FUZZ_SPARSE_NUMBERS 0x40 /* number the interfaces 0, 2, 4, ... */
+#define UVC_FUZZ_AFTER_ENDPOINT 0x80 /* streaming bytes follow the endpoint */
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   uvc_test_config_t tc;
   uvc_device_info_t info;
-  int num_interfaces, target;
+  struct libusb_endpoint_descriptor endpoint;
+  int num_interfaces, target, layout, i;
 
   if (size < 3 || size > UVC_FUZZ_MAX_INPUT)
     return 0;
@@ -60,6 +66,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
      the configuration does not actually have. */
   num_interfaces = (data[0] % UVC_FUZZ_MAX_INTERFACES) + 1;
   target = data[1] % (UVC_FUZZ_MAX_INTERFACES + 1);
+  layout = data[0];
   data += 2;
   size -= 2;
 
@@ -70,8 +77,25 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   uvc_test_config_init(&tc, num_interfaces);
   tc.altsettings[0].bInterfaceSubClass = UVC_SC_VIDEOCONTROL;
   uvc_test_config_set_extra(&tc, 0, data, (int)size);
-  if (target < num_interfaces && target != 0)
-    uvc_test_config_set_extra(&tc, target, data, (int)size);
+  memset(&endpoint, 0, sizeof(endpoint));
+  for (i = 1; i < num_interfaces; ++i) {
+    struct libusb_interface_descriptor *streaming = &tc.altsettings[i];
+
+    if (layout & UVC_FUZZ_SPARSE_NUMBERS)
+      streaming->bInterfaceNumber = (uint8_t)(2 * i);
+    if (streaming->bInterfaceNumber != target)
+      continue;
+    uvc_test_config_set_extra(&tc, i, data, (int)size);
+    if (layout & UVC_FUZZ_AFTER_ENDPOINT) {
+      /* As libusb does. The bytes still belong to tc, which frees them. */
+      endpoint.extra = streaming->extra;
+      endpoint.extra_length = streaming->extra_length;
+      streaming->extra = NULL;
+      streaming->extra_length = 0;
+      streaming->endpoint = &endpoint;
+      streaming->bNumEndpoints = 1;
+    }
+  }
   uvc_test_info_init(&info, &tc);
 
   uvc_scan_control(NULL, &info);
