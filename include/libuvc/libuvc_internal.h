@@ -374,6 +374,10 @@ struct uvc_device_handle {
   /** Whether the camera is an iSight that sends one header per frame */
   uint8_t is_isight;
   uint32_t claimed;
+  /** Interfaces, by number, whose kernel driver this process still has to hand
+   * back: it detached the driver, or a release could not reattach it. Not read
+   * from the reattach guard, which can be compiled out or fail to start. */
+  uint32_t driver_owed;
   /** Requested number of USB transfer buffers for the NEXT stream start.
    * 0 = use the library default (LIBUVC_NUM_TRANSFER_BUFS). A non-zero value is
    * clamped to [2, 100] by uvc_set_transfer_buffers() and latched at

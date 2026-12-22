@@ -1,9 +1,12 @@
+#include <libusb.h> /* first: libuvc.h needs its version to declare uvc_wrap() */
+
 #include "libuvc/libuvc.h"
 #include "libuvc/libuvc_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 uvc_error_t uvc_parse_vs_frame_format(uvc_streaming_interface_t *,
@@ -27,28 +30,57 @@ uvc_error_t __wrap_uvc_get_device_descriptor(uvc_device_t *device,
   return *desc ? UVC_SUCCESS : UVC_ERROR_NO_MEM;
 }
 
+/* A bus with up to three devices. Unless plug_in() makes them cameras, their
+ * configuration can be read but their device descriptor cannot. */
+static libusb_device *bus[4];
+static const struct libusb_device_descriptor *bus_descriptor;
+static struct libusb_config_descriptor *bus_config;
+static char usb_devices[3]; /* only their addresses are used */
+
+/* Taken and not yet given back. */
+static int live_blocks, live_configs, live_lists, live_refs, live_handles, live_claims;
+static int live_transfers;
+static int live_drivers; /* kernel drivers that are detached */
+
+/* Memory runs out in our own allocations or, as LIBUSB_ERROR_NO_MEM, in libusb. */
+enum owner { OURS, LIBUSBS };
+static enum owner refused;
+static int requests, fail_at; /* the request to refuse, from 1; 0 for none */
+
+static int refuse(enum owner owner) {
+  return owner == refused && ++requests == fail_at;
+}
+
+/* An open device's descriptor is in memory already, so only a search is refused. */
 int __wrap_libusb_get_device_descriptor(
     libusb_device *device, struct libusb_device_descriptor *descriptor) {
   (void) device;
-  (void) descriptor;
-  return LIBUSB_ERROR_NO_DEVICE;
+  if (!bus_descriptor)
+    return LIBUSB_ERROR_NO_DEVICE;
+  if (!live_handles && refuse(LIBUSBS))
+    return LIBUSB_ERROR_NO_MEM;
+  *descriptor = *bus_descriptor;
+  return 0;
 }
-
-/* A bus with at most one device, whose configuration can be read but whose
- * device descriptor, as above, cannot. */
-static libusb_device *bus[2];
-static int live_blocks, live_configs; /* taken and not yet given back */
 
 ssize_t __wrap_libusb_get_device_list(libusb_context *context,
                                       libusb_device ***list) {
+  ssize_t count = 0;
   (void) context;
+  if (refuse(LIBUSBS))
+    return LIBUSB_ERROR_NO_MEM;
+  while (bus[count])
+    ++count;
   *list = bus;
-  return bus[0] != NULL;
+  ++live_lists;
+  live_refs += (int) count;
+  return count;
 }
 
 void __wrap_libusb_free_device_list(libusb_device **list, int unref_devices) {
-  (void) list;
-  (void) unref_devices;
+  --live_lists;
+  while (unref_devices && *list++)
+    --live_refs;
 }
 
 int __wrap_libusb_get_config_descriptor(libusb_device *device, uint8_t index,
@@ -56,7 +88,9 @@ int __wrap_libusb_get_config_descriptor(libusb_device *device, uint8_t index,
   static struct libusb_config_descriptor empty;
   (void) device;
   (void) index;
-  *config = &empty;
+  if (refuse(LIBUSBS))
+    return LIBUSB_ERROR_NO_MEM;
+  *config = bus_config ? bus_config : &empty;
   ++live_configs;
   return 0;
 }
@@ -66,20 +100,172 @@ void __wrap_libusb_free_config_descriptor(struct libusb_config_descriptor *confi
   --live_configs;
 }
 
+libusb_device *__wrap_libusb_ref_device(libusb_device *device) {
+  ++live_refs;
+  return device;
+}
+
+void __wrap_libusb_unref_device(libusb_device *device) {
+  (void) device;
+  --live_refs;
+}
+
+/* A handle is the address of its device. */
+int __wrap_libusb_open(libusb_device *device, libusb_device_handle **handle) {
+  if (refuse(LIBUSBS))
+    return LIBUSB_ERROR_NO_MEM;
+  *handle = (libusb_device_handle *) device;
+  ++live_handles;
+  return 0;
+}
+
+int __wrap_libusb_wrap_sys_device(libusb_context *context, intptr_t sys_dev,
+                                  libusb_device_handle **handle) {
+  (void) context;
+  (void) sys_dev;
+  return __wrap_libusb_open(bus[0], handle);
+}
+
+libusb_device *__wrap_libusb_get_device(libusb_device_handle *handle) {
+  return (libusb_device *) handle;
+}
+
+void __wrap_libusb_close(libusb_device_handle *handle) {
+  (void) handle;
+  --live_handles;
+}
+
+/* No USB bus or device has the number 0, so the reattach guard's helper could
+ * not find one even if a failed case left it something to do. */
+uint8_t __wrap_libusb_get_bus_number(libusb_device *device) {
+  (void) device;
+  return 0;
+}
+
+uint8_t __wrap_libusb_get_device_address(libusb_device *device) {
+  (void) device;
+  return 0;
+}
+
+int __wrap_libusb_get_string_descriptor_ascii(libusb_device_handle *handle,
+    uint8_t index, unsigned char *data, int length) {
+  if (refuse(LIBUSBS))
+    return LIBUSB_ERROR_NO_MEM;
+  return snprintf((char *) data, (size_t) length, "string %d of %d", index,
+                  (int) ((char *) handle - usb_devices));
+}
+
+int __wrap_libusb_set_auto_detach_kernel_driver(libusb_device_handle *handle, int enable) {
+  (void) handle;
+  (void) enable;
+  return 0;
+}
+
+int __wrap_libusb_detach_kernel_driver(libusb_device_handle *handle, int number) {
+  (void) handle;
+  (void) number;
+  ++live_drivers;
+  return 0;
+}
+
+int __wrap_libusb_attach_kernel_driver(libusb_device_handle *handle, int number) {
+  (void) handle;
+  (void) number;
+  --live_drivers;
+  return 0;
+}
+
+int __wrap_libusb_claim_interface(libusb_device_handle *handle, int number) {
+  (void) handle;
+  (void) number;
+  ++live_claims;
+  return 0;
+}
+
+int __wrap_libusb_release_interface(libusb_device_handle *handle, int number) {
+  (void) handle;
+  (void) number;
+  --live_claims;
+  return 0;
+}
+
+int __wrap_libusb_set_interface_alt_setting(libusb_device_handle *handle, int number,
+                                            int alternate_setting) {
+  (void) handle;
+  (void) number;
+  (void) alternate_setting;
+  return 0;
+}
+
+struct libusb_transfer *__real_libusb_alloc_transfer(int);
+void __real_libusb_free_transfer(struct libusb_transfer *);
+
+struct libusb_transfer *__wrap_libusb_alloc_transfer(int packets) {
+  struct libusb_transfer *transfer =
+      refuse(LIBUSBS) ? NULL : __real_libusb_alloc_transfer(packets);
+  live_transfers += transfer != NULL;
+  return transfer;
+}
+
+void __wrap_libusb_free_transfer(struct libusb_transfer *transfer) {
+  live_transfers -= transfer != NULL;
+  __real_libusb_free_transfer(transfer);
+}
+
+static struct libusb_transfer *in_flight;
+
+int __wrap_libusb_submit_transfer(struct libusb_transfer *transfer) {
+  if (refuse(LIBUSBS))
+    return LIBUSB_ERROR_NO_MEM;
+  in_flight = transfer;
+  return 0;
+}
+
+int __wrap_libusb_cancel_transfer(struct libusb_transfer *transfer) {
+  (void) transfer;
+  return 0;
+}
+
+/* Where uvc_close() waits for the cancelled status transfer to come back. */
+int __wrap_nanosleep(const struct timespec *wanted, struct timespec *left) {
+  struct libusb_transfer *transfer = in_flight;
+  (void) wanted;
+  (void) left;
+  in_flight = NULL;
+  if (transfer) {
+    transfer->status = LIBUSB_TRANSFER_CANCELLED;
+    transfer->callback(transfer);
+  }
+  return 0;
+}
+
 void *__real_malloc(size_t);
+void *__real_calloc(size_t, size_t);
 void *__real_realloc(void *, size_t);
 void __real_free(void *);
 
 void *__wrap_malloc(size_t size) {
-  void *block = __real_malloc(size);
+  void *block = refuse(OURS) ? NULL : __real_malloc(size);
+  live_blocks += block != NULL;
+  return block;
+}
+
+void *__wrap_calloc(size_t count, size_t size) {
+  void *block = refuse(OURS) ? NULL : __real_calloc(count, size);
   live_blocks += block != NULL;
   return block;
 }
 
 void *__wrap_realloc(void *old, size_t size) {
-  void *block = __real_realloc(old, size);
+  void *block = refuse(OURS) ? NULL : __real_realloc(old, size);
   live_blocks += !old && block;
   return block;
+}
+
+char *__wrap_strdup(const char *text) {
+  size_t size = strlen(text) + 1;
+  char *copy = __wrap_malloc(size);
+  return copy ? memcpy(copy, text, size) : NULL;
 }
 
 void __wrap_free(void *block) {
@@ -859,6 +1045,206 @@ static int check_format_fields(void) {
   return EXIT_SUCCESS;
 }
 
+/* libusb before 1.0.30 can report an endpoint without an array for it, if the
+ * descriptors are cut short. The camera then has no status endpoint to use. */
+static int check_null_endpoint_control(void) {
+  static const unsigned char control[] = {12, 0x24, UVC_VC_HEADER, 0x10, 0x01, 12, 0,
+                                          0, 0, 0, 0, 0};
+  const struct libusb_endpoint_descriptor endpoint = {.bEndpointAddress = 0x83};
+  int listed;
+
+  for (listed = 0; listed < 2; ++listed) {
+    struct libusb_interface_descriptor altsetting = {.bInterfaceClass = 14,
+      .bInterfaceSubClass = 1, .bNumEndpoints = 1, .endpoint = listed ? &endpoint : NULL,
+      .extra = control, .extra_length = sizeof(control)};
+    struct libusb_interface interface = {.altsetting = &altsetting, .num_altsetting = 1};
+    struct libusb_config_descriptor config = {.bNumInterfaces = 1, .interface = &interface};
+    uvc_device_info_t info = {.config = &config};
+    uvc_device_t device = {0};
+    uvc_device_handle_t handle = {.dev = &device};
+
+    CHECK(uvc_scan_control(&handle, &info) == UVC_SUCCESS);
+    printf("listed=%d: endpoint=%02x\n", listed, info.ctrl_if.bEndpointAddress);
+    CHECK(info.ctrl_if.bEndpointAddress == (listed ? 0x83 : 0));
+  }
+  return EXIT_SUCCESS;
+}
+
+/* A camera whose descriptors reach every parser that allocates. The frame-based
+ * format and its frame are added by plug_in(). */
+static const unsigned char camera_control[] = {
+  13, 0x24, UVC_VC_HEADER, 0x10, 0x01, 70, 0, 0, 0, 0, 0, 1, 1,
+  17, 0x24, UVC_VC_INPUT_TERMINAL, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0,
+  4, 0x24, UVC_VC_SELECTOR_UNIT, 4,
+  10, 0x24, UVC_VC_PROCESSING_UNIT, 2, 1, 0, 0, 2, 0, 0,
+  26, 0x24, UVC_VC_EXTENSION_UNIT, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 2, 2, 0, 0
+};
+static unsigned char camera_streaming[138 + 28 + 30] = {
+  13, 0x24, UVC_VS_INPUT_HEADER, 3, 0, 0, 0x81, 0, 3, 2, 0, 1, 0,
+  27, 0x24, UVC_VS_FORMAT_UNCOMPRESSED, 1, 1, 'Y', 'U', 'Y', '2', 0, 0, 0x10, 0,
+    0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71, 16, 1, 0, 0, 0, 0,
+  34, 0x24, UVC_VS_FRAME_UNCOMPRESSED, 1, 0, 0x80, 0x02, 0xe0, 0x01, 0, 0, 0, 0,
+    0, 0, 0, 0, 0x00, 0x60, 0x09, 0x00, 0x15, 0x16, 0x05, 0x00, 2,
+    0x15, 0x16, 0x05, 0x00, 0x2a, 0x2c, 0x0a, 0x00,
+  15, 0x24, UVC_VS_STILL_IMAGE_FRAME, 0, 2, 0x80, 0x02, 0xe0, 0x01, 0x40, 0x01, 0xf0, 0x00,
+    1, 5,
+  11, 0x24, UVC_VS_FORMAT_MJPEG, 2, 1, 0, 1, 0, 0, 0, 0,
+  38, 0x24, UVC_VS_FRAME_MJPEG, 1, 0, 0x80, 0x02, 0xe0, 0x01, 0, 0, 0, 0,
+    0, 0, 0, 0, 0x00, 0x60, 0x09, 0x00, 0x15, 0x16, 0x05, 0x00, 0,
+    0x15, 0x16, 0x05, 0x00, 0x2a, 0x2c, 0x0a, 0x00, 1, 0, 0, 0
+};
+
+static void plug_in(int cameras) {
+  static const struct libusb_endpoint_descriptor status = {.bEndpointAddress = 0x83};
+  static const struct libusb_interface_descriptor altsettings[2] = {
+    {.bInterfaceClass = 14, .bInterfaceSubClass = 1, .bNumEndpoints = 1, .endpoint = &status,
+     .extra = camera_control, .extra_length = sizeof(camera_control)},
+    {.bInterfaceNumber = 1, .bInterfaceClass = 14, .bInterfaceSubClass = 2,
+     .extra = camera_streaming, .extra_length = sizeof(camera_streaming)}
+  };
+  static const struct libusb_interface interfaces[2] = {
+    {.altsetting = &altsettings[0], .num_altsetting = 1},
+    {.altsetting = &altsettings[1], .num_altsetting = 1}
+  };
+  static struct libusb_config_descriptor config = {.bNumInterfaces = 2,
+    .interface = interfaces};
+  static const struct libusb_device_descriptor descriptor = {.idVendor = 0x1234,
+    .idProduct = 0x5678, .iManufacturer = 1, .iProduct = 2, .iSerialNumber = 3};
+  int i;
+
+  make_format(camera_streaming + 138, h264_guid);
+  make_frame(camera_streaming + 138 + 28, 0, 333333);
+  bus_descriptor = &descriptor;
+  bus_config = &config;
+  for (i = 0; i < cameras; ++i)
+    bus[i] = (libusb_device *) &usb_devices[i];
+}
+
+static int check_whole_camera(const uvc_device_info_t *info) {
+  const uvc_streaming_interface_t *stream_if = info->stream_ifs;
+  const uvc_format_desc_t *format;
+  const uvc_still_frame_desc_t *still;
+  int frames = 0;
+
+  CHECK(info->ctrl_if.input_term_descs && info->ctrl_if.selector_unit_descs);
+  CHECK(info->ctrl_if.processing_unit_descs && info->ctrl_if.extension_unit_descs);
+  CHECK(info->ctrl_if.bEndpointAddress == 0x83);
+  CHECK(stream_if && !stream_if->next && stream_if->bEndpointAddress == 0x81);
+  DL_FOREACH(stream_if->format_descs, format) {
+    CHECK(format->frame_descs && !format->frame_descs->next);
+    CHECK(format->frame_descs->dwDefaultFrameInterval == 333333);
+    ++frames;
+  }
+  CHECK(frames == 3);
+  CHECK(stream_if->format_descs->frame_descs->intervals[1] == 666666);
+  still = stream_if->format_descs->still_frame_desc;
+  CHECK(still && still->imageSizePatterns && still->imageSizePatterns->next);
+  CHECK(still->imageSizePatterns->next->wWidth == 320 && still->bCompression[0] == 5);
+  return EXIT_SUCCESS;
+}
+
+static int check_nothing_left(int blocks) {
+  if (live_blocks != blocks || live_configs || live_lists || live_refs || live_handles
+      || live_claims || live_drivers || live_transfers)
+    fprintf(stderr, "request %d refused: blocks=%d configs=%d lists=%d refs=%d "
+            "handles=%d claims=%d drivers=%d transfers=%d left\n", fail_at,
+            live_blocks - blocks, live_configs, live_lists, live_refs, live_handles,
+            live_claims, live_drivers, live_transfers);
+  CHECK(live_blocks == blocks && !live_configs && !live_lists && !live_refs);
+  CHECK(!live_handles && !live_claims && !live_drivers && !live_transfers);
+  return EXIT_SUCCESS;
+}
+
+/* Opens and closes the camera, then once more for each request for memory the open
+ * made, with that one refused. Each time the open reports it and keeps nothing. Only
+ * the reattach guard, our last allocation, may be missing from an open camera. */
+static int check_sweep_open(enum owner owner, int wrapped) {
+  uvc_context_t context = {0};
+  uvc_device_t device = {.ctx = &context, .ref = 1, .usb_dev = (libusb_device *) usb_devices};
+  int before = live_blocks, count = 0, guarded = 0;
+
+  plug_in(1);
+  refused = owner;
+  for (fail_at = 0; fail_at <= count; ++fail_at) {
+    uvc_device_handle_t *handle = NULL;
+    uvc_error_t result;
+
+    requests = 0;
+    result = wrapped ? uvc_wrap(0, &context, &handle) : uvc_open(&device, &handle);
+    if (fail_at && !(guarded && fail_at == count)) {
+      if (result != UVC_ERROR_NO_MEM)
+        fprintf(stderr, "request %d of %d refused: result=%d\n", fail_at, count, result);
+      CHECK(result == UVC_ERROR_NO_MEM && handle == NULL);
+    } else {
+      CHECK(result == UVC_SUCCESS && handle != NULL);
+      CHECK(check_whole_camera(handle->info) == EXIT_SUCCESS && live_transfers == 1);
+      if (!fail_at) {
+        count = requests;
+        guarded = owner == OURS && handle->reattach_guard != NULL;
+      } else {
+        CHECK(handle->reattach_guard == NULL);
+      }
+      uvc_close(handle);
+    }
+    CHECK(context.open_devices == NULL && device.ref == 1);
+    CHECK(check_nothing_left(before) == EXIT_SUCCESS);
+  }
+  printf("wrapped=%d libusb=%d: refused %d requests, guard=%d\n", wrapped, owner, count, guarded);
+  /* Ours: the handle, the device's strings, and one or more for each descriptor.
+   * libusb's: its handle, the configuration, the strings, the status transfer and
+   * its submission. */
+  CHECK(count - guarded >= (owner == LIBUSBS ? 7 : wrapped ? 24 : 23));
+  return EXIT_SUCCESS;
+}
+
+enum lookup { LIST_ALL, FIND_ALL, FIND_ONE };
+
+/* The same for listing three cameras, finding all three, or finding the last one
+ * by its serial number. A list that lacks a camera must not pass for a whole one. */
+static int check_sweep_list(enum owner owner, enum lookup lookup) {
+  uvc_context_t context = {0};
+  int before = live_blocks, count = 0;
+
+  plug_in(3);
+  refused = owner;
+  for (fail_at = 0; fail_at <= count; ++fail_at) {
+    uvc_device_t **list = NULL, *one = NULL;
+    uvc_error_t result;
+    int i;
+
+    requests = 0;
+    if (lookup == LIST_ALL)
+      result = uvc_get_device_list(&context, &list);
+    else if (lookup == FIND_ALL)
+      result = uvc_find_devices(&context, &list, 0x1234, 0, NULL);
+    else
+      result = uvc_find_device(&context, &one, 0, 0, "string 3 of 2");
+    if (fail_at) {
+      if (result != UVC_ERROR_NO_MEM)
+        fprintf(stderr, "request %d of %d refused: result=%d\n", fail_at, count, result);
+      CHECK(result == UVC_ERROR_NO_MEM && list == NULL && one == NULL);
+    } else {
+      count = requests;
+      CHECK(result == UVC_SUCCESS);
+      if (lookup == FIND_ONE) {
+        CHECK(one != NULL && one->usb_dev == bus[2]);
+        uvc_unref_device(one);
+      } else {
+        for (i = 0; i < 3; ++i)
+          CHECK(list[i] != NULL && list[i]->usb_dev == bus[i]);
+        CHECK(list[3] == NULL);
+        uvc_free_device_list(list, 1);
+      }
+    }
+    CHECK(check_nothing_left(before) == EXIT_SUCCESS);
+  }
+  printf("lookup=%d libusb=%d: refused %d requests\n", lookup, owner, count);
+  /* The list and two for each camera, then what the search adds. */
+  CHECK(count >= (lookup == LIST_ALL ? 7 : owner == LIBUSBS ? 22 : lookup == FIND_ALL ? 23 : 19));
+  return EXIT_SUCCESS;
+}
+
 int main(int argc, char **argv) {
   int rows;
 
@@ -909,6 +1295,25 @@ int main(int argc, char **argv) {
     return check_parser_short_block();
   if (strcmp(argv[2], "format_fields") == 0)
     return check_format_fields();
+  if (strcmp(argv[2], "null_endpoint_control") == 0)
+    return check_null_endpoint_control();
+  if (strcmp(argv[2], "alloc_sweep_open") == 0)
+    return check_sweep_open(OURS, 0);
+  if (strcmp(argv[2], "alloc_sweep_wrap") == 0)
+    return check_sweep_open(OURS, 1);
+  if (strcmp(argv[2], "alloc_sweep_list") == 0)
+    return check_sweep_list(OURS, LIST_ALL);
+  if (strcmp(argv[2], "alloc_sweep_find") == 0)
+    return check_sweep_list(OURS, FIND_ALL) == EXIT_SUCCESS
+        && check_sweep_list(OURS, FIND_ONE) == EXIT_SUCCESS ? EXIT_SUCCESS : EXIT_FAILURE;
+  if (strcmp(argv[2], "libusb_no_mem_open") == 0)
+    return check_sweep_open(LIBUSBS, 0) == EXIT_SUCCESS
+        && check_sweep_open(LIBUSBS, 1) == EXIT_SUCCESS ? EXIT_SUCCESS : EXIT_FAILURE;
+  if (strcmp(argv[2], "libusb_no_mem_list") == 0)
+    return check_sweep_list(LIBUSBS, LIST_ALL);
+  if (strcmp(argv[2], "libusb_no_mem_find") == 0)
+    return check_sweep_list(LIBUSBS, FIND_ALL) == EXIT_SUCCESS
+        && check_sweep_list(LIBUSBS, FIND_ONE) == EXIT_SUCCESS ? EXIT_SUCCESS : EXIT_FAILURE;
   if ((rows = check_rows(argv[2])) != 0)
     return rows > 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   fprintf(stderr, "unknown case: %s\n", argv[2]);

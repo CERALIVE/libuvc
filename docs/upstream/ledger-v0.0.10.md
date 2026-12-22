@@ -286,6 +286,9 @@ Git does not offer a dropped change again. Check every row here at the next sync
 | Out of memory in `uvc_init()`, or while a start reads a SuperSpeed companion descriptor | `UVC_ERROR_NO_MEM`. | `uvc_init()` writes through a null pointer. The start uses the packet size of the endpoint alone. | none |
 | Transfer count | Fixed storage, count set at run time (`src/stream.c:1551-1571`). | CMake variable. | `eb48fdbf` |
 | Unreadable status endpoint | Message on standard error (`src/device.c:409-412`). | Debug builds only. | `5ae4bb8b`, `a6e73373` |
+| Out of memory while listing, finding or opening a camera | `UVC_ERROR_NO_MEM`, and nothing is kept. A search passes over no camera and returns no partial list. | Most allocations are used unchecked. A lack of memory in libusb is ignored or becomes `UVC_ERROR_IO`. | none |
+| Endpoint count without an endpoint array | Treated as no endpoints everywhere. | Checked only in the search for VideoStreaming descriptors. Open and stream start read the missing array. | `71ec3388` |
+| Failed claim | `uvc_claim_if()` hands the kernel driver back if this process still owes it, and otherwise attaches nothing. | The driver stays detached. | none |
 | Test and sanitizer options | `BUILD_TESTING` is our C suite, `LIBUVC_BUILD_GTEST` is upstream's, `LIBUVC_SANITIZE` selects the sanitizer. | `BUILD_TESTING` and `ENABLE_SANITIZERS`. | `aa0c7891` |
 | Upstream tests we change | Parser calls pass a device. The stream fixture sets `frame.library_owns_data`, because ours does not grow a buffer it does not own (`src/stream.c:1966-1967`), and checks that `_uvc_populate_frame()` succeeds (`src/stream.c:1915`). A new case in `test/test_stream.cc` checks the clamp when data of a raw picture crosses the frame size. | As in `test/`. | `59550983`, `b0e9bc78`, `051eeb64` |
 | Platforms and workflows | Linux only, our own workflows. | Also Android and macOS. | `61786a7c`, `47b19e7c`, `d56f2366`, `53982ebb` |

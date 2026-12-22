@@ -1815,8 +1815,9 @@ uvc_error_t uvc_stream_start(
       endpoint_bytes_per_packet = 0;
 
       /* Only the endpoint with the number specified in the VS header may size
-       * the packets: others have companions and packet sizes of their own. */
-      for (ep_idx = 0; ep_idx < altsetting->bNumEndpoints; ep_idx++) {
+       * the packets: others have companions and packet sizes of their own. The
+       * array can be NULL, see uvc_scan_streaming(). */
+      for (ep_idx = 0; altsetting->endpoint && ep_idx < altsetting->bNumEndpoints; ep_idx++) {
         endpoint = altsetting->endpoint + ep_idx;
         if (endpoint->bEndpointAddress != format_desc->parent->bEndpointAddress)
           continue;
@@ -1889,14 +1890,14 @@ uvc_error_t uvc_stream_start(
   } else {
     const struct libusb_interface_descriptor *bulk = interface->altsetting;
     uint8_t address = strmh->stream_if->bEndpointAddress;
-    int i;
-    for (i = 0; i < bulk->bNumEndpoints; ++i) {
+    int i, num_endpoints = bulk->endpoint ? bulk->bNumEndpoints : 0;
+    for (i = 0; i < num_endpoints; ++i) {
       const struct libusb_endpoint_descriptor *ep = &bulk->endpoint[i];
       if (ep->bEndpointAddress == address && (address & LIBUSB_ENDPOINT_IN) &&
           (ep->bmAttributes & LIBUSB_TRANSFER_TYPE_MASK) == LIBUSB_TRANSFER_TYPE_BULK)
         break;
     }
-    if (i == bulk->bNumEndpoints) {
+    if (i == num_endpoints) {
       ret = UVC_ERROR_INVALID_MODE;
       goto fail;
     }

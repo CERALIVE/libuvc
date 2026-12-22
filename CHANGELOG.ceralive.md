@@ -203,7 +203,7 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
 
       cmake .. -DLIBUVC_REATTACH_GUARD=OFF
 
-  Ten regression cases cover it, four of which really do `SIGKILL` a forked
+  Thirteen regression cases cover it, four of which really do `SIGKILL` a forked
   victim, since a test that calls a cleanup function proves nothing here. CI
   builds and tests the `OFF` variant too.
 
@@ -258,6 +258,28 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
 - **`uvc_init()` reports that it is out of memory.** It used its new context
   without checking the allocation, so a failed one crashed the caller. It now
   returns `UVC_ERROR_NO_MEM` without starting libusb.
+
+- **Running out of memory while finding or opening a camera is an error, not a
+  crash.** `uvc_get_device_list()`, `uvc_find_device()`, `uvc_find_devices()`,
+  `uvc_get_device_descriptor()`, `uvc_open()` and `uvc_wrap()` used the result of
+  most allocations unchecked. They now return `UVC_ERROR_NO_MEM`, leave the output
+  unset and give back everything they had taken. That includes a lack of memory that
+  libusb reports, which was ignored or became `UVC_ERROR_IO`. A search never passes
+  over a camera that it had no memory to read, and never returns a partial list.
+
+- **An endpoint count without endpoints no longer crashes.** libusb before 1.0.30
+  can report a number of endpoints with no array, when a camera's descriptors are
+  cut short. `uvc_open()` and `uvc_stream_start()` read the array anyway. Such a
+  camera now opens without a status endpoint, and an altsetting without the array
+  is passed over. If no other fits, the start returns `UVC_ERROR_INVALID_MODE`.
+
+- **A failed claim hands back only a driver that libuvc took.** When an interface
+  had no kernel driver, for example because another process held it through usbfs,
+  a failed `uvc_claim_if()` still tried to attach one. The kernel refused, and the
+  reattach guard stayed armed for an interface this process never had. Now nothing
+  is attached and the guard is disarmed. A driver that an earlier claim or release
+  could not return is still owed: the next failed claim tries again, with or without
+  the guard, and the guard stays armed until the driver is back.
 
 - **A negative whole rate is refused.** `uvc_get_stream_ctrl_format_size()`
   divided by the rate, so a negative one wrapped into an interval of about seven

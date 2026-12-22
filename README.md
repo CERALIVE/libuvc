@@ -101,10 +101,10 @@ Linux CTest suite. Configure, build, inspect, and run its static build with:
       -DBUILD_TESTING=ON
     cmake --build build/regression --parallel
     ctest --test-dir build/regression --show-only=json-v1 \
-      | jq -e '.tests | length == 163'
+      | jq -e '.tests | length == 178'
     ctest --test-dir build/regression --output-on-failure --no-tests=error
 
-The 163 cases are grouped as descriptor (28: `h264`, `h265`,
+The 178 cases are grouped as descriptor (36: `h264`, `h265`,
 `truncated_format`, `truncated_frame`, `degenerate_h26x`,
 `scanner_vc_header_short`, `scanner_vc_oversized`, `scanner_vc_zero`,
 `scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`,
@@ -112,7 +112,9 @@ The 163 cases are grouped as descriptor (28: `h264`, `h265`,
 `missing_format`, `foreign_descriptor`, `high_values`, `diag_intervals`,
 `format_intervals`, `no_match`, `unreadable_device`, `no_camera_terminal`,
 `encoding_unit`, `after_endpoint`, `parser_short_block`, `format_fields`,
-`diag_depth`, `format_depth`),
+`diag_depth`, `format_depth`, `null_endpoint_control`, `alloc_sweep_open`,
+`alloc_sweep_wrap`, `alloc_sweep_list`, `alloc_sweep_find`,
+`libusb_no_mem_open`, `libusb_no_mem_list`, `libusb_no_mem_find`),
 negotiation (24: `h264`, `h265`, `near_match`, `probe_set_error`,
 `probe_size_lengths`, `probe_size_answers`, `probe_size_short`, `probe_size_max`,
 `payload_commit_explicit_empty`, `payload_commit_sizes`, `payload_commit_start`,
@@ -120,7 +122,7 @@ negotiation (24: `h264`, `h265`, `near_match`, `probe_set_error`,
 `probe_get_error`, `interface_fallback`, `exact_interval`, `exact_refusal`,
 `exact_competing`, `exact_readback`, `exact_set_error`, `exact_get_error`,
 `integer_rates`, `integer_refusal`, `null_format_id`, `format_ids`),
-transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (80:
+transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (82:
 `raw`, `compressed`, `metadata`, `image`,
 `wait_image`, `meta_failure`, `callback`, `open_buffers`, `sync`, `transfer`,
 `buffer`, `thread`, `submission`, `bounds`, `boundaries`, `wire_bounds`,
@@ -142,7 +144,8 @@ transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (80:
 `start_cause_access`, `start_cause_io`, `start_cause_other`,
 `thread_failure_first_open`, `thread_failure_reopen`,
 `thread_failure_second_device`, `open_status_refused`,
-`open_transfer_refused`, `companion_no_mem`, `init_no_mem`),
+`open_transfer_refused`, `companion_no_mem`, `init_no_mem`,
+`null_endpoint_bulk`, `null_endpoint_iso`),
 control (2: `power_mode`, `short_transfer`), status (2: `short_error_packet`,
 `reserved_attribute`), teardown (11:
 `status_xfer_stops_before_control_release`,
@@ -152,26 +155,31 @@ control (2: `power_mode`, `short_transfer`), status (2: `short_error_packet`,
 `undeliverable_status_xfer_quarantines`, `linked_stream_released_after_status`,
 `quarantined_handle_stays_armed`, `quarantined_status_keeps_linked_stream`,
 `quarantined_stream_keeps_other_stream`),
-reattach (9: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
+claim (2: `driver_owed_after_detach_error`, `driver_owed_after_missing_driver`),
+reattach (12: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 `busy_interface_is_retried`, `rebinds_despite_a_foreign_atfork_handler`,
 `connect_ioctl_is_what_libusb_would_issue`,
 `claiming_an_interface_arms_the_guard`, `claim_failure_after_detach_reattaches`,
+`claim_failure_without_detach_not_found`,
+`claim_failure_without_detach_not_supported`,
+`claim_failure_without_detach_after_failed_reattach`,
 `failed_reattach_after_failed_claim_stays_armed`,
 `detach_failure_leaves_nothing_armed`), race
 (1: `close_races_status_callback`), and event_thread
 (3: `reopen_services_events`, `failed_open_stops_thread`,
 `close_stops_thread`).
 
-The twelve guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
-`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 151 guard-independent cases, and CI
+The fifteen guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
+`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 163 guard-independent cases, and CI
 runs that configuration too so a rollback stays a real rollback. Four of the
 reattach cases really do `SIGKILL` a forked victim process — that is the point,
 since the defect is defined by cleanup code never running. One of those four
 also registers a `pthread_atfork()` handler in the victim and holds its mutex
 hostage on a second thread, which is what a host linking libsrt does to the
-guard's own fork. The three claim-path cases need no kill at all: they cover a
+guard's own fork. The six claim-path cases need no kill at all: they cover a
 claim that fails in a process that stays alive, which is a different defect with
-the same symptom.
+the same symptom. What such a process still owes the kernel does not depend on the
+guard, so the two `claim` cases run in both configurations.
 
 CI runs this suite without camera hardware on Ubuntu 22.04
 and Ubuntu 24.04. It also builds the two projects in `tests/package/`: one links the

@@ -677,6 +677,200 @@ static int check_claim_failure_after_detach_reattaches(void) {
   return EXIT_SUCCESS;
 }
 
+/* A detach that found no driver took nothing away, so a claim that then fails has
+ * nothing to hand back. Another process may be the reason for both: libusb also
+ * answers NOT_FOUND while someone holds the interface through usbfs. Attaching
+ * would probe an interface this process never had, and the refusal, BUSY, would
+ * leave the helper armed to try again later. */
+static int check_claim_failure_without_detach(int detach_result) {
+  static uvc_context_t ctx;
+  static uvc_device_t dev;
+  uvc_device_handle_t *devh;
+
+  CHECK(install_recorder(0));
+  uvc_reattach_guard_set_backend(&inert_backend);
+
+  devh = make_devh(&ctx, &dev);
+  CHECK(devh != NULL);
+  forced_detach_result = detach_result;
+  forced_claim_result = LIBUSB_ERROR_BUSY;
+  forced_attach_result = LIBUSB_ERROR_BUSY;
+
+  CHECK(uvc_claim_if(devh, 3) == UVC_ERROR_BUSY);
+  CHECK(detach_calls == 1);
+  CHECK(claim_calls == 1);
+  CHECK((devh->claimed & (1u << 3)) == 0);
+  CHECK(attach_calls == 0);
+  /* Armed for the detach all the same, and disarmed after it. */
+  CHECK(armed_mask_at_detach[0] == (1u << 3));
+  CHECK(uvc_reattach_guard_armed_mask(devh->reattach_guard) == 0);
+  return EXIT_SUCCESS;
+}
+
+/* The exception: an earlier attempt took the driver and could not hand it back.
+ * This process is then still the reason that the next detach finds none, so the
+ * driver is still owed, and the interface stays armed until it is back. */
+static int check_claim_failure_without_detach_after_failed_reattach(void) {
+  static uvc_context_t ctx;
+  static uvc_device_t dev;
+  uvc_device_handle_t *devh;
+
+  CHECK(install_recorder(0));
+  uvc_reattach_guard_set_backend(&inert_backend);
+
+  devh = make_devh(&ctx, &dev);
+  CHECK(devh != NULL);
+  forced_claim_result = LIBUSB_ERROR_BUSY;
+  forced_attach_result = LIBUSB_ERROR_BUSY;
+  CHECK(uvc_claim_if(devh, 2) == UVC_ERROR_BUSY);
+  CHECK(attach_calls == 1);
+  CHECK(uvc_reattach_guard_armed_mask(devh->reattach_guard) == (1u << 2));
+
+  forced_detach_result = LIBUSB_ERROR_NOT_FOUND;
+  CHECK(uvc_claim_if(devh, 2) == UVC_ERROR_BUSY);
+  CHECK(attach_calls == 2);
+  CHECK(uvc_reattach_guard_armed_mask(devh->reattach_guard) == (1u << 2));
+
+  /* Another interface owes nothing, whatever this one does. */
+  CHECK(uvc_claim_if(devh, 5) == UVC_ERROR_BUSY);
+  CHECK(attach_calls == 2);
+  CHECK(uvc_reattach_guard_armed_mask(devh->reattach_guard) == (1u << 2));
+
+  forced_attach_result = LIBUSB_SUCCESS;
+  CHECK(uvc_claim_if(devh, 2) == UVC_ERROR_BUSY);
+  CHECK(attach_calls == 3);
+  CHECK(last_attached_interface == 2);
+  CHECK(uvc_reattach_guard_armed_mask(devh->reattach_guard) == 0);
+  return EXIT_SUCCESS;
+}
+
+static int helper_fails; /* to start */
+
+int __real_pipe2(int fds[2], int flags);
+
+int __wrap_pipe2(int fds[2], int flags) {
+  if (helper_fails) {
+    errno = EMFILE;
+    return -1;
+  }
+  return __real_pipe2(fds, flags);
+}
+
+/* Whether the helper would rebind exactly these interfaces, if there is one. */
+static int helper_covers(const uvc_device_handle_t *devh, uint32_t interfaces) {
+  int expected = LIBUVC_REATTACH_GUARD && !helper_fails;
+
+  return (devh->reattach_guard != NULL) == expected
+      && uvc_reattach_guard_armed_mask(devh->reattach_guard) == (expected ? interfaces : 0);
+}
+
+/* Takes the driver of an interface and can neither claim it nor hand it back. */
+static int fail_to_hand_back(uvc_device_handle_t *devh, int idx) {
+  forced_detach_result = LIBUSB_SUCCESS;
+  forced_claim_result = LIBUSB_ERROR_BUSY;
+  forced_attach_result = LIBUSB_ERROR_BUSY;
+  attach_calls = 0;
+  CHECK(uvc_claim_if(devh, idx) == UVC_ERROR_BUSY);
+  CHECK(attach_calls == 1 && last_attached_interface == idx);
+  CHECK(helper_covers(devh, 1u << idx));
+  return EXIT_SUCCESS;
+}
+
+/* The next claim that fails without a driver to detach hands it back, once. */
+static int check_handed_back(uvc_device_handle_t *devh, int idx) {
+  forced_detach_result = LIBUSB_ERROR_NOT_FOUND;
+  forced_claim_result = LIBUSB_ERROR_BUSY;
+  forced_attach_result = LIBUSB_SUCCESS;
+  attach_calls = 0;
+  CHECK(uvc_claim_if(devh, idx) == UVC_ERROR_BUSY);
+  CHECK(attach_calls == 1 && last_attached_interface == idx);
+  CHECK(helper_covers(devh, 0));
+  CHECK(uvc_claim_if(devh, idx) == UVC_ERROR_BUSY);
+  CHECK(attach_calls == 1 && helper_covers(devh, 0));
+  return EXIT_SUCCESS;
+}
+
+/* A detach that fails changes nothing, so it cannot settle what an earlier attempt
+ * still owes. Without that the camera had no driver even after the process ended. */
+static int check_owed_after_detach_error(uvc_device_handle_t *devh) {
+  static const int errors[] = {LIBUSB_ERROR_OTHER, LIBUSB_ERROR_NO_DEVICE,
+                               LIBUSB_ERROR_INVALID_PARAM, LIBUSB_ERROR_NO_MEM};
+  size_t i;
+
+  CHECK(fail_to_hand_back(devh, 2) == EXIT_SUCCESS);
+  claim_calls = 0;
+  for (i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
+    forced_detach_result = errors[i];
+    CHECK(uvc_claim_if(devh, 2) == errors[i]);
+    CHECK(helper_covers(devh, 1u << 2));
+    /* Nothing was ever taken from this one. */
+    CHECK(uvc_claim_if(devh, 5) == errors[i]);
+    CHECK(helper_covers(devh, 1u << 2));
+  }
+  CHECK(claim_calls == 0 && attach_calls == 1);
+  return check_handed_back(devh, 2);
+}
+
+/* An attempt that finds no driver does not settle it either, whether the driver was
+ * left behind by a claim that failed or by a release. */
+static int check_owed_after_missing_driver(uvc_device_handle_t *devh) {
+  static const int detach_results[] = {LIBUSB_SUCCESS, LIBUSB_ERROR_NOT_FOUND};
+  size_t i;
+
+  CHECK(fail_to_hand_back(devh, 2) == EXIT_SUCCESS);
+  forced_detach_result = LIBUSB_ERROR_NOT_FOUND;
+  CHECK(uvc_claim_if(devh, 2) == UVC_ERROR_BUSY);
+  CHECK(attach_calls == 2 && last_attached_interface == 2);
+  CHECK(helper_covers(devh, 1u << 2));
+  CHECK(uvc_claim_if(devh, 5) == UVC_ERROR_BUSY);
+  CHECK(attach_calls == 2 && helper_covers(devh, 1u << 2));
+  CHECK(check_handed_back(devh, 2) == EXIT_SUCCESS);
+
+  /* A release always reattaches, so it owes the driver whatever the claim found. */
+  for (i = 0; i < sizeof(detach_results) / sizeof(detach_results[0]); ++i) {
+    forced_detach_result = detach_results[i];
+    forced_claim_result = LIBUSB_SUCCESS;
+    forced_attach_result = LIBUSB_ERROR_BUSY;
+    CHECK(uvc_claim_if(devh, 4) == UVC_SUCCESS);
+    CHECK(uvc_release_if(devh, 4) == UVC_ERROR_BUSY && devh->claimed == 0);
+    CHECK(helper_covers(devh, 1u << 4));
+    CHECK(check_handed_back(devh, 4) == EXIT_SUCCESS);
+  }
+
+  /* A release that hands the driver back settles it. */
+  forced_detach_result = forced_claim_result = LIBUSB_SUCCESS;
+  CHECK(uvc_claim_if(devh, 4) == UVC_SUCCESS && uvc_release_if(devh, 4) == UVC_SUCCESS);
+  forced_detach_result = LIBUSB_ERROR_NOT_FOUND;
+  forced_claim_result = LIBUSB_ERROR_BUSY;
+  attach_calls = 0;
+  CHECK(uvc_claim_if(devh, 4) == UVC_ERROR_BUSY);
+  CHECK(attach_calls == 0 && helper_covers(devh, 0));
+  return EXIT_SUCCESS;
+}
+
+/* The helper can be compiled out or fail to start, and what is owed does not depend
+ * on it. So these cases exist in both builds and run without it as well. */
+static int check_with_and_without_helper(int (*check)(uvc_device_handle_t *devh)) {
+  static uvc_context_t ctx;
+  static uvc_device_t dev;
+
+  uvc_reattach_guard_set_backend(&inert_backend);
+  for (helper_fails = 0; helper_fails < 2; ++helper_fails) {
+    uvc_device_handle_t *devh = make_devh(&ctx, &dev);
+
+    CHECK(devh != NULL);
+    if (check(devh) != EXIT_SUCCESS) {
+      fprintf(stderr, "  guard compiled in: %d, helper fails to start: %d\n",
+              LIBUVC_REATTACH_GUARD, helper_fails);
+      return EXIT_FAILURE;
+    }
+    uvc_reattach_guard_destroy(devh->reattach_guard);
+    free(devh);
+  }
+  observed_devh = NULL;
+  return EXIT_SUCCESS;
+}
+
 /* The backstop half of the same failure. If handing the driver back fails too,
  * the interface really is still driverless and this process cannot fix it --
  * so it must stay armed and let the helper repair it once the usbfs handle is
@@ -748,6 +942,16 @@ int main(int argc, char **argv) {
     return check_claiming_an_interface_arms_the_guard();
   if (strcmp(argv[2], "claim_failure_after_detach_reattaches") == 0)
     return check_claim_failure_after_detach_reattaches();
+  if (strcmp(argv[2], "claim_failure_without_detach_not_found") == 0)
+    return check_claim_failure_without_detach(LIBUSB_ERROR_NOT_FOUND);
+  if (strcmp(argv[2], "claim_failure_without_detach_not_supported") == 0)
+    return check_claim_failure_without_detach(LIBUSB_ERROR_NOT_SUPPORTED);
+  if (strcmp(argv[2], "claim_failure_without_detach_after_failed_reattach") == 0)
+    return check_claim_failure_without_detach_after_failed_reattach();
+  if (strcmp(argv[2], "driver_owed_after_detach_error") == 0)
+    return check_with_and_without_helper(check_owed_after_detach_error);
+  if (strcmp(argv[2], "driver_owed_after_missing_driver") == 0)
+    return check_with_and_without_helper(check_owed_after_missing_driver);
   if (strcmp(argv[2], "failed_reattach_after_failed_claim_stays_armed") == 0)
     return check_failed_reattach_after_failed_claim_stays_armed();
   if (strcmp(argv[2], "detach_failure_leaves_nothing_armed") == 0)
