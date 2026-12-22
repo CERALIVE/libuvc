@@ -101,10 +101,10 @@ Linux CTest suite. Configure, build, inspect, and run its static build with:
       -DBUILD_TESTING=ON
     cmake --build build/regression --parallel
     ctest --test-dir build/regression --show-only=json-v1 \
-      | jq -e '.tests | length == 133'
+      | jq -e '.tests | length == 137'
     ctest --test-dir build/regression --output-on-failure --no-tests=error
 
-The 133 cases are grouped as descriptor (28: `h264`, `h265`,
+The 137 cases are grouped as descriptor (28: `h264`, `h265`,
 `truncated_format`, `truncated_frame`, `degenerate_h26x`,
 `scanner_vc_header_short`, `scanner_vc_oversized`, `scanner_vc_zero`,
 `scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`,
@@ -113,7 +113,8 @@ The 133 cases are grouped as descriptor (28: `h264`, `h265`,
 `format_intervals`, `no_match`, `unreadable_device`, `no_camera_terminal`,
 `encoding_unit`, `after_endpoint`, `parser_short_block`, `format_fields`,
 `diag_depth`, `format_depth`),
-negotiation (20: `h264`, `h265`, `near_match`, `probe_set_error`,
+negotiation (24: `h264`, `h265`, `near_match`, `probe_set_error`,
+`probe_size_lengths`, `probe_size_answers`, `probe_size_short`, `probe_size_max`,
 `payload_commit_explicit_empty`, `payload_commit_sizes`, `payload_commit_start`,
 `payload_commit_unknown_max`,
 `probe_get_error`, `interface_fallback`, `exact_interval`, `exact_refusal`,
@@ -152,7 +153,7 @@ reattach (9: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 (1: `reopen_services_events`).
 
 The twelve guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
-`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 121 guard-independent cases, and CI
+`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 125 guard-independent cases, and CI
 runs that configuration too so a rollback stays a real rollback. Four of the
 reattach cases really do `SIGKILL` a forked victim process — that is the point,
 since the defect is defined by cleanup code never running. One of those four
@@ -250,6 +251,13 @@ frame. Otherwise it fails the frame in progress, or the next frame with
 content or the next EOF when none is open. It also fails the frame that a
 change of frame ID starts before any header shows the open frame continued,
 because the lost payload may have been that frame's first one.
+
+Probe and commit requests use 26 bytes before UVC 1.1, 34 bytes from 1.1
+and 48 bytes from 1.5. The last 14 bytes of a 1.5 request are zero.
+An empty reply leaves the query block untouched. A `GET_CUR` reply of
+1 to 25 bytes returns `UVC_ERROR_IO` without changing the block. The
+library reads the UVC 1.1 fields only if at least 34 bytes arrive and
+takes the clock from the VideoControl header.
 
 A bulk stream starts only if the first altsetting of its interface lists a
 bulk IN endpoint at the stream's exact address, direction bit included;

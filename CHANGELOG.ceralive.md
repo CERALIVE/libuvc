@@ -84,6 +84,11 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
 
 ### Changed
 
+- UVC 1.5 cameras now receive 48-byte probe and commit requests instead
+  of 34 bytes. A nonempty `GET_CUR` reply shorter than 26 bytes now
+  returns `UVC_ERROR_IO`. Based on libuvc/libuvc#187 by Johannes Schlatow
+  (@jschlatow).
+
 - Automatic negotiation accepts larger payloads without relaxing explicit
   limits or start-time bandwidth checks. Based on libuvc/libuvc#292 by
   soonwon jang (@soonwonjang); reported in #282 by @fbzhong.

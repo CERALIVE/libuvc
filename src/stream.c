@@ -239,13 +239,13 @@ uvc_error_t uvc_query_stream_ctrl(
     uvc_stream_ctrl_t *ctrl,
     uint8_t probe,
     enum uvc_req_code req) {
-  uint8_t buf[34];
+  uint8_t buf[48] = {0};
   size_t len;
-  uvc_error_t err;
+  int transferred;
 
-  memset(buf, 0, sizeof(buf));
-
-  if (devh->info->ctrl_if.bcdUVC >= 0x0110)
+  if (devh->info->ctrl_if.bcdUVC >= 0x0150)
+    len = 48;
+  else if (devh->info->ctrl_if.bcdUVC >= 0x0110)
     len = 34;
   else
     len = 26;
@@ -264,18 +264,18 @@ uvc_error_t uvc_query_stream_ctrl(
     INT_TO_DW(ctrl->dwMaxVideoFrameSize, buf + 18);
     INT_TO_DW(ctrl->dwMaxPayloadTransferSize, buf + 22);
 
-    if (len == 34) {
+    if (len >= 34) {
       INT_TO_DW(ctrl->dwClockFrequency, buf + 26);
       buf[30] = ctrl->bmFramingInfo;
       buf[31] = ctrl->bPreferredVersion;
       buf[32] = ctrl->bMinVersion;
       buf[33] = ctrl->bMaxVersion;
-      /** @todo support UVC 1.1 */
+      /* The UVC 1.5 extension stays zero. */
     }
   }
 
   /* do the transfer */
-  err = libusb_control_transfer(
+  transferred = libusb_control_transfer(
       devh->usb_devh,
       req == UVC_SET_CUR ? 0x21 : 0xA1,
       req,
@@ -284,13 +284,14 @@ uvc_error_t uvc_query_stream_ctrl(
       buf, len, 0
   );
 
-  if (err <= 0) {
-    return err;
-  }
+  if (transferred <= 0)
+    return transferred;
 
   /* now decode following a GET transfer */
   if (req != UVC_SET_CUR) {
-    if (req == UVC_GET_MAX && err < 26)
+    /* An empty answer leaves the proposal intact. A partial base block
+     * must not overwrite even the fields that did arrive. */
+    if (transferred < 26)
       return UVC_ERROR_IO;
     ctrl->bmHint = SW_TO_SHORT(buf);
     ctrl->bFormatIndex = buf[2];
@@ -304,12 +305,11 @@ uvc_error_t uvc_query_stream_ctrl(
     ctrl->dwMaxVideoFrameSize = DW_TO_UINT32(buf + 18);
     ctrl->dwMaxPayloadTransferSize = DW_TO_UINT32(buf + 22);
 
-    if (len == 34) {
+    if (transferred >= 34) {
       ctrl->bmFramingInfo = buf[30];
       ctrl->bPreferredVersion = buf[31];
       ctrl->bMinVersion = buf[32];
       ctrl->bMaxVersion = buf[33];
-      /** @todo support UVC 1.1 */
     }
 
     /* Always use the VC-header dwClockFrequency, not the buf+26 probe response:
