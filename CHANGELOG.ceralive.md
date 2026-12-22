@@ -1,19 +1,86 @@
 # CeraLive/libuvc changelog
 
-This file records changes made by CeraLive on top of the upstream base. For
-the upstream history, see `changelog.txt`.
+This file records changes made by CeraLive on top of upstream, and where a merged
+upstream change behaves differently here. For the upstream history, see
+`changelog.txt`.
 
 ## Fork base
 
 - **Upstream:** `libuvc/libuvc`
 - **Base SHA:** `68d07a00e11d1944e27b7295ee69673239c00b4b` (v0.0.7, 2023-03-31)
-- **Sync policy:** Hard divergence. CeraLive owns all future fixes. This fork is
-  NOT tracked against, pulled from, or rebased onto upstream main. The base SHA
-  is recorded for provenance only.
+- **Last merged upstream release:** v0.0.10
+  (`0cdcd62f93e4f37bdce5ebd729cd7fcabc402f24`)
+- **Sync policy:** Upstream release tags are merged with a merge commit, never
+  squashed and never rebased onto. Upstream's `main` is not followed between
+  releases. `docs/upstream/ledger-v0.0.10.md` records what happened to every
+  upstream commit and how to merge the next tag.
 - **License:** BSD-3-Clause, preserved verbatim (`LICENSE.txt`). CeraLive
   additions are also BSD-3-Clause.
 
 ## Unreleased
+
+### Merged upstream v0.0.10
+
+The version is now 0.0.10. The library is still `libuvc.so.0`, and every value of
+`uvc_frame_format` that existed keeps its number. `docs/upstream/ledger-v0.0.10.md`
+names the author of every commit. The changes that a program or a camera notices:
+
+- **More cameras open.** A UVC 1.5 camera with an encoding unit was refused; the
+  unit is now passed over (upstream #358 by @drinkcat). Streaming descriptors that
+  a camera lists after the endpoint are found (upstream #371 by @wrouesnel).
+- **A control that the camera does not have returns `UVC_ERROR_NOT_SUPPORTED`.**
+  The typed controls, such as `uvc_get_pantilt_abs()`, crashed when the camera had
+  no camera terminal or processing unit. A short answer is now `UVC_ERROR_IO`; it
+  was a positive byte count, or 0, which callers took for success. That includes
+  `uvc_get_ctrl_len()` and the power mode functions (upstream #368 by @drinkcat,
+  first reported in #85 by @avilleret).
+- **Three leaks are closed:** `uvc_find_devices()` without a match (upstream #339,
+  reported in #165 by @hunterkiller11), `uvc_get_device_list()` with a device whose
+  descriptor cannot be read (upstream #345), and `uvc_free_frame()` for a frame of
+  size 0 (upstream #366), all by @drinkcat.
+- **Frames name their camera.** `uvc_frame_t.source` was always NULL (upstream #352
+  by @drinkcat, reported in #268 by @platinum78).
+- **MJPEG can be decoded to BGR** with `uvc_mjpeg2bgr()` or `uvc_any2bgr()`
+  (upstream #318 by @damijans, #351 by @drinkcat). A JPEG whose size is not the
+  frame's size is refused; before, a larger one was written past the end of the
+  output (upstream #323 by @drinkcat).
+- **New formats and lookups:** I420 (20) and NV21 (21), `uvc_frame_format_for_guid()`
+  and `uvc_get_spec_version()` (upstream #314 and #319 by @damijans and @drinkcat),
+  `uvc_stream_get_current_ctrl()` (upstream #202 by @jksiezni), and the id `Y8  ` for
+  GRAY8 (upstream #353 by @drinkcat). An id of all zeros no longer matches a group of
+  formats (upstream #354 by @drinkcat).
+- **Whole-rate requests use the first match.** If a camera lists I420 before YUY2
+  at the requested size and frame rate, `uvc_get_stream_ctrl_format_size()` with
+  `UVC_FRAME_FORMAT_UNCOMPRESSED` can now select I420 instead of YUY2.
+  `uvc_any2bgr()` cannot convert I420. Ask for `UVC_FRAME_FORMAT_YUYV` to get YUY2.
+- **An exact-interval request can match two streams where it matched one.**
+  `uvc_get_stream_ctrl_format_size_interval()` then returns `UVC_ERROR_INVALID_MODE`.
+  This happens for `UVC_FRAME_FORMAT_UNCOMPRESSED` on a camera that offers the size and
+  interval in YUY2 and also in I420 or NV21, and for GRAY8 on one that offers them as
+  both `Y800` and `Y8  `. In the first case, ask for the format itself.
+- **The printed listings show an MJPEG format's flags as `flags`.** They are kept now,
+  and share a byte with the bits per pixel of the other formats.
+- **Status reports:** the attributes 3 and 4 of UVC 1.5 have names, and a reserved
+  value is reported as `UVC_STATUS_ATTRIBUTE_UNKNOWN` (upstream #346 by @drinkcat).
+- **Build:** CMake 3.21 or newer is required. New options are `DISABLE_JPEG`,
+  `ENABLE_WARNINGS`, `WARNINGS_AS_ERRORS`, `LIBUVC_INSTALL` and
+  `LIBUVC_PACKETS_PER_TRANSFER_MAX`, which refuses values outside 1 to 32.
+
+What stays different from upstream 0.0.10:
+
+- **Power mode constants keep 0x0b and 0x1b,** because built programs contain them.
+  Upstream renumbered them to 0 and 1. `uvc_set_power_mode()` now sends the camera
+  the 0 or 1 of the specification for either spelling and refuses anything else with
+  `UVC_ERROR_INVALID_PARAM`; before, it sent the value as it was, which names no mode.
+  `uvc_get_power_mode()` still returns the whole byte. The new
+  `uvc_get_power_mode_bitmap()` returns the same byte under its own type.
+- **`uvc_device_descriptor_t.bcdUVC` keeps its name.** It has never been filled. Use
+  `uvc_get_spec_version()`.
+- Upstream's tests are built with `LIBUVC_BUILD_GTEST`, not `BUILD_TESTING`, and
+  sanitizers with `LIBUVC_SANITIZE`, not `ENABLE_SANITIZERS`. The number of transfers
+  is set at run time, not by CMake. The Android example is left out.
+
+Thanks to @drinkcat, who revived upstream and did most of this work.
 
 ### Changed
 
@@ -123,6 +190,26 @@ the upstream history, see `changelog.txt`.
   builds and tests the `OFF` variant too.
 
 ### Fixed
+
+- **`uvc_close()` no longer gives a stream's interface back too early.** With a stream
+  still open, it released that interface and handed its driver back before it had
+  stopped the status transfer, and did so even when the transfer never ended and the
+  handle had to be kept. The status transfer now stops first. If the handle is kept,
+  because of that transfer or of any stream's, no interface is released and all stay
+  armed for the reattach helper. `uvc_stream_close()` is unchanged.
+- **NV12, NV21, I420 and P010 with an odd width or height are refused at start.**
+  `uvc_stream_start()` returned success and no frame was ever delivered. It now returns
+  `UVC_ERROR_INVALID_MODE`.
+- **Running out of memory leaves an output frame as it was.** The converters lost its
+  old image block, and `uvc_duplicate_frame()` crashed when the metadata did not fit.
+  Both return `UVC_ERROR_NO_MEM` and the frame can be used again.
+- **`uvc_duplicate_frame()` leaks no metadata.** For an output that does not own its
+  data, it allocated a block that nobody freed. It now copies the metadata only into a
+  buffer of the caller that is large enough, and otherwise sets `metadata_bytes` to 0.
+  A picture without metadata no longer keeps that of the one copied before.
+- **`DISABLE_JPEG` also works in a project that uses libjpeg itself.** An embedded
+  libuvc still linked it. The installed CMake package now finds the thread library that
+  the static library needs.
 
 - **A negative whole rate is refused.** `uvc_get_stream_ctrl_format_size()`
   divided by the rate, so a negative one wrapped into an interval of about seven
@@ -685,7 +772,8 @@ blocking regression gate in `.github/workflows/build.yml`.
 ### Added
 
 - **Runtime-configurable USB transfer-buffer count** (A2 — fork `001e8d3`;
-  upstream PR #291 `7620d2f`, `a100ee7`). New public API
+  upstream PR #291 by Pierre Bodilis (@pbodilis) `7620d2f`, with `a100ee7` by
+  lguarda). New public API
   `uvc_set_transfer_buffers(uvc_device_handle_t *devh, uint8_t count)`
   (`include/libuvc/libuvc.h`, implemented in `src/stream.c`). The count is stored
   on the device handle and latched by the next `uvc_start_streaming()` /
@@ -702,18 +790,19 @@ blocking regression gate in `.github/workflows/build.yml`.
 ### Fixed
 
 - **Retry USB alt-setting once on transient failure** (A1 — fork `3195bbc`;
-  upstream PR #293 `212b85d`). `uvc_stream_start()` now retries
+  upstream PR #293 by Artyom Beilis (@artyom-beilis) `212b85d`).
+  `uvc_stream_start()` now retries
   `libusb_set_interface_alt_setting()` (bounded loop, UVC_DEBUG-logged) before
   failing, so a stream start that loses a single alt-setting negotiation to a
   transient USB error recovers instead of aborting. A persistently failing call
   still propagates the original libusb error via the pre-existing `goto fail`.
 
 - **Free frame-metadata buffer in `uvc_stream_close()`** (A3 — fork `3195bbc`;
-  upstream PR #295 `ca65b0b`). The per-frame metadata buffer
+  upstream PR #275 by yangsiyu (@yangyagami), and its later duplicate PR #295
+  `ca65b0b`, which was the one picked). The per-frame metadata buffer
   (`strmh->frame.metadata` / `meta_outbuf`) was never freed on stream teardown,
   leaking on every open→start→stop→close cycle. It is now freed alongside
-  `frame.data` in a guarded-free block. (Upstream PR #275 is the identical
-  duplicate; PR #295 was picked per the audit.)
+  `frame.data` in a guarded-free block.
 
 - **Fail loudly on zero submitted transfers** (A2 — fork `001e8d3`; upstream
   PR #291). `uvc_stream_start()` previously treated `transfer_id >= 0` as success
@@ -740,15 +829,16 @@ blocking regression gate in `.github/workflows/build.yml`.
   are not freed (the d3318ae invariant is preserved); the fast-cancel path is
   unchanged.
 
-- **Zero `GET_MAX` payload fallback** (A7 — fork `69c7da8`; upstream PR #277,
-  issue #276). When a device's `GET_MAX` returns
+- **Zero `GET_MAX` payload fallback** (A7 — fork `69c7da8`; upstream PR #277
+  and issue #276 by Noah Dorfman (@NoahDorfman00)). When a device's `GET_MAX` returns
   `dwMaxPayloadTransferSize == 0` during stream negotiation, the negotiated
   control now falls back to the `GET_CUR`/descriptor value instead of propagating
   a zero payload size. Composes with the existing `f4af02a` smaller-max-payload
   handling with no double-handling.
 
 - **Corrupt / oversized payload guards** (A9, subsumes A8 — fork `69c7da8`;
-  upstream PR #184 + PR #212 + saki4510t `9e95b8a`). One coherent superset patch
+  upstream PR #184 + PR #212 by r00t (@r00t-) + saki4510t `9e95b8a`). One coherent
+  superset patch
   in the payload/frame path: (1) bounds-check PTS/SCR reads in
   `_uvc_process_payload` before dereferencing (`variable_offset + 4 <= header_len`,
   else zero); (2) grow/realloc guard in `_uvc_populate_frame` to
@@ -783,10 +873,12 @@ re-verified against the branch HEAD.
 - **A10 — `get_device_descriptor` robustness** (upstream `e001f04`): already
   present as commit `eae7f49` (its message records "+ backport e001f04"); the
   `uvc_scan_control` TIS-detection guard is byte-for-byte equivalent.
-- **A11 — Detach only an active kernel driver** (upstream PR #224): covered by
-  fork commit `2f32812`, which sets `libusb_set_auto_detach_kernel_driver(…, 1)`
-  (libusb detaches only when a driver is actually active) and by
-  `uvc_claim_if()` already tolerating the no-active-driver error codes.
+- **A11 — Detach only an active kernel driver** (upstream PR #224 by Damijan
+  Skvarc, @damijans): covered by `uvc_claim_if()`, which tries to detach the driver
+  and accepts the error codes that say none was active. This is what serves a camera
+  opened with `uvc_open()`. The auto-detach set by fork commit `2f32812` applies only
+  to a handle passed to `uvc_wrap()`. (Corrected with the v0.0.10 merge: this entry
+  used to credit the auto-detach for both.)
 - **A13 — `libusb_device` refcount leak** (saki4510t `2596242`): the
   libuvc-portion hunk is comment-only for `uvc_ref_device`/`uvc_unref_device`
   (already correct in the fork) and otherwise touches only the Android-JNI

@@ -258,6 +258,27 @@ static uvc_device_handle_t *make_handle(uint32_t claimed, uint8_t ctrl_endpoint)
   return make_handle_on(claimed, ctrl_endpoint, 0);
 }
 
+/* An open stream that is not running, on a claimed interface. uvc_close() ends it. */
+static uvc_stream_handle_t *link_stream(uvc_device_handle_t *devh, uint8_t iface) {
+  uvc_streaming_interface_t *stream_if = calloc(1, sizeof(*stream_if));
+  uvc_stream_handle_t *strmh = calloc(1, sizeof(*strmh));
+
+  if (stream_if == NULL || strmh == NULL) {
+    free(stream_if);
+    free(strmh);
+    return NULL;
+  }
+  stream_if->bInterfaceNumber = iface;
+  DL_APPEND(devh->info->stream_ifs, stream_if);
+  strmh->devh = devh;
+  strmh->stream_if = stream_if;
+  strmh->frame.library_owns_data = 1;
+  pthread_mutex_init(&strmh->cb_mutex, NULL);
+  pthread_cond_init(&strmh->cb_cond, NULL);
+  DL_APPEND(devh->streams, strmh);
+  return strmh;
+}
+
 /* A camera whose VideoControl interface carries a status interrupt endpoint. The
  * URB must stop before the interface it rides on is released: a submission that
  * lands after libusb_attach_kernel_driver() makes usbfs re-claim the interface,
@@ -401,11 +422,35 @@ static int check_cancel_not_found_still_drains(void) {
   return EXIT_SUCCESS;
 }
 
+/* The same order when the close also has to end a stream: that stream's interface
+ * goes back with the others, not before the status transfer is done. */
+static int check_linked_stream_released_after_status(void) {
+  uvc_device_handle_t *devh = make_handle_on((1u << 3) | (1u << 5), 0x83, 3);
+  int callback;
+
+  CHECK(devh != NULL && link_stream(devh, 5) != NULL);
+  uvc_close(devh);
+
+  callback = index_of_last(OP_CALLBACK);
+  CHECK(callback >= 0);
+  CHECK(callback < index_of_first_any(OP_SETALT));
+  CHECK(callback < index_of_first_any(OP_RELEASE));
+  CHECK(count_of(OP_SUBMIT) == 0);
+  CHECK(count_of(OP_RELEASE) == 2);
+  CHECK(index_of_first(OP_ATTACH, 5) > index_of_first(OP_RELEASE, 5));
+  CHECK(index_of_first(OP_RELEASE, 3) > index_of_first(OP_ATTACH, 5));
+  CHECK(index_of_first(OP_ATTACH, 3) > index_of_first(OP_RELEASE, 3));
+  CHECK(index_of_last(OP_CLOSE) == op_count - 1);
+  return EXIT_SUCCESS;
+}
+
 /* Only process exit frees a quarantined handle. Once a case has checked the
  * quarantine, let the callback arrive and hand the handle back to the normal
  * close, so that the leak check sees it freed. If the library had freed it
  * already, this is a use-after-free that AddressSanitizer reports. */
 static int close_quarantined_handle(uvc_device_handle_t *devh) {
+  int held = __builtin_popcount(devh->claimed);
+
   devh->has_quarantined_status_xfer = 0;
   ctx.has_quarantined_device = 0;
   deliver_callbacks = 1;
@@ -415,7 +460,7 @@ static int close_quarantined_handle(uvc_device_handle_t *devh) {
   /* This pointer would hide a transfer that the close failed to free. */
   status_xfer = NULL;
 
-  CHECK(count_of(OP_RELEASE) == 1);
+  CHECK(count_of(OP_RELEASE) == held);
   CHECK(count_of(OP_CLOSE) == 1);
   return EXIT_SUCCESS;
 }
@@ -469,15 +514,23 @@ static const uvc_reattach_backend_t inert_backend = {
  * out-of-process backstop covers. So a quarantining close must leave the guard
  * ARMED, and a future "tidy-up" that disarms or destroys it here would silently
  * turn a process-lifetime leak back into a permanently wedged camera. */
-static int check_quarantined_handle_stays_armed(void) {
-  uvc_device_handle_t *devh = make_handle(1u << 0, 0x81);
-
-  CHECK(devh != NULL);
+static int arm_claimed_interfaces(uvc_device_handle_t *devh) {
+  int idx;
 
   uvc_reattach_guard_set_backend(&inert_backend);
   devh->reattach_guard = uvc_reattach_guard_create(1, 2, 0x1234, 0x5678, 0x0100);
   CHECK(devh->reattach_guard != NULL);
-  uvc_reattach_guard_arm(devh->reattach_guard, 0);
+  for (idx = 0; idx < 32; idx++)
+    if (devh->claimed & (1u << idx))
+      uvc_reattach_guard_arm(devh->reattach_guard, idx);
+  return EXIT_SUCCESS;
+}
+
+static int check_quarantined_handle_stays_armed(void) {
+  uvc_device_handle_t *devh = make_handle(1u << 0, 0x81);
+
+  CHECK(devh != NULL);
+  CHECK(arm_claimed_interfaces(devh) == EXIT_SUCCESS);
 
   deliver_callbacks = 0;
   uvc_close(devh);
@@ -486,6 +539,59 @@ static int check_quarantined_handle_stays_armed(void) {
   CHECK(count_of(OP_RELEASE) == 0);
   CHECK(count_of(OP_ATTACH) == 0);
   CHECK(uvc_reattach_guard_armed_mask(devh->reattach_guard) == (1u << 0));
+  return close_quarantined_handle(devh);
+}
+
+/* A quarantining close releases nothing, not even the interface of a stream that
+ * it has just ended without trouble. */
+static int check_nothing_given_back(uvc_device_handle_t *devh, uint32_t claimed) {
+  CHECK(count_of(OP_SETALT) == 0);
+  CHECK(count_of(OP_RELEASE) == 0);
+  CHECK(count_of(OP_ATTACH) == 0);
+  CHECK(count_of(OP_CLOSE) == 0);
+  CHECK(devh->claimed == claimed);
+  CHECK(uvc_reattach_guard_armed_mask(devh->reattach_guard) == claimed);
+  CHECK(devh->streams == NULL && ctx.has_quarantined_device == 1);
+  return EXIT_SUCCESS;
+}
+
+static int check_quarantined_status_keeps_linked_stream(void) {
+  const uint32_t claimed = (1u << 3) | (1u << 5);
+  uvc_device_handle_t *devh = make_handle_on(claimed, 0x83, 3);
+
+  CHECK(devh != NULL && link_stream(devh, 5) != NULL);
+  CHECK(arm_claimed_interfaces(devh) == EXIT_SUCCESS);
+  deliver_callbacks = 0;
+  uvc_close(devh);
+
+  CHECK(devh->has_quarantined_status_xfer == 1);
+  CHECK(check_nothing_given_back(devh, claimed) == EXIT_SUCCESS);
+  return close_quarantined_handle(devh);
+}
+
+/* One of two streams still has a transfer that libusb owns. The other ends first
+ * and could be released, but the function is probed as a whole. */
+static int check_quarantined_stream_keeps_other_stream(void) {
+  const uint32_t claimed = (1u << 3) | (1u << 5) | (1u << 7);
+  uvc_device_handle_t *devh = make_handle_on(claimed, 0, 3);
+  uvc_stream_handle_t *stuck;
+
+  CHECK(devh != NULL && link_stream(devh, 5) != NULL);
+  stuck = link_stream(devh, 7);
+  CHECK(stuck != NULL);
+  stuck->transfers[0] = libusb_alloc_transfer(0);
+  CHECK(stuck->transfers[0] != NULL);
+  CHECK(arm_claimed_interfaces(devh) == EXIT_SUCCESS);
+  uvc_close(devh);
+
+  CHECK(devh->has_quarantined_stream == 1 && stuck->quarantined == 1);
+  CHECK(check_nothing_given_back(devh, claimed) == EXIT_SUCCESS);
+
+  /* The transfer comes back after all. */
+  libusb_free_transfer(stuck->transfers[0]);
+  stuck->transfers[0] = NULL;
+  devh->has_quarantined_stream = 0;
+  DL_APPEND(devh->streams, stuck);
   return close_quarantined_handle(devh);
 }
 
@@ -507,6 +613,12 @@ int main(int argc, char **argv) {
     return check_undeliverable_status_xfer_quarantines_the_handle();
   if (strcmp(argv[2], "quarantined_handle_stays_armed") == 0)
     return check_quarantined_handle_stays_armed();
+  if (strcmp(argv[2], "linked_stream_released_after_status") == 0)
+    return check_linked_stream_released_after_status();
+  if (strcmp(argv[2], "quarantined_status_keeps_linked_stream") == 0)
+    return check_quarantined_status_keeps_linked_stream();
+  if (strcmp(argv[2], "quarantined_stream_keeps_other_stream") == 0)
+    return check_quarantined_stream_keeps_other_stream();
   fprintf(stderr, "unknown case: %s\n", argv[2]);
   return EXIT_FAILURE;
 }

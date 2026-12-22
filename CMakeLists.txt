@@ -1,6 +1,6 @@
-cmake_minimum_required(VERSION 3.1)
+cmake_minimum_required(VERSION 3.21)
 project(libuvc
-  VERSION 0.0.7
+  VERSION 0.0.10
   LANGUAGES C
 )
 
@@ -32,9 +32,31 @@ option(LIBUVC_AUTO_DETACH_KERNEL_DRIVER
 option(LIBUVC_REATTACH_GUARD
   "Fork a helper that reattaches the kernel driver if this process dies without closing (Linux only, CeraLive)"
   ON)
+option(DISABLE_JPEG "Disable JPEG support" OFF)
+option(ENABLE_WARNINGS "Build with a common set of compiler warnings enabled" ON)
+option(WARNINGS_AS_ERRORS "Turn compiler warnings into errors (used by CI)" OFF)
+option(LIBUVC_BUILD_GTEST
+  "Build upstream's GoogleTest suite in test/, separate from BUILD_TESTING (CeraLive)" OFF)
+option(BUILD_FUZZERS "Build the libFuzzer targets (requires clang and LIBUVC_BUILD_GTEST)" OFF)
+option(LIBUVC_INSTALL "Generate the install rules" ON)
+set(LIBUVC_PACKETS_PER_TRANSFER_MAX "" CACHE STRING
+  "Maximum isochronous packets per transfer, 1 to 32 (empty: 32); lower it if streaming fails with ENOMEM, e.g. on Android")
 set(LIBUVC_SANITIZE "" CACHE STRING
-  "Sanitizer to build library and tests with: thread, address, undefined, or empty (CeraLive)")
-set_property(CACHE LIBUVC_SANITIZE PROPERTY STRINGS "" thread address undefined)
+  "Sanitizer to build library and tests with: thread, address, undefined, address,undefined or empty (CeraLive)")
+set_property(CACHE LIBUVC_SANITIZE PROPERTY STRINGS "" thread address undefined address,undefined)
+
+# Applied to every target defined below, including the example and test
+# programs. Kept off for MSVC, which does not understand these flags.
+if(ENABLE_WARNINGS AND NOT MSVC)
+  add_compile_options(-Wall)
+endif()
+if(WARNINGS_AS_ERRORS)
+  if(MSVC)
+    add_compile_options(/WX)
+  else()
+    add_compile_options(-Werror)
+  endif()
+endif()
 
 if(LIBUVC_SANITIZE)
   if(NOT CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
@@ -45,12 +67,7 @@ if(LIBUVC_SANITIZE)
   # An undefined-behavior report only prints by default; make it fail the test.
   add_compile_options(-fsanitize=${LIBUVC_SANITIZE} -fno-sanitize-recover=undefined
     -fno-omit-frame-pointer -g)
-  # Not add_link_options(): that needs CMake 3.13 and this project declares 3.1.
-  foreach(linker_flags
-      CMAKE_EXE_LINKER_FLAGS
-      CMAKE_SHARED_LINKER_FLAGS)
-    set(${linker_flags} "${${linker_flags}} -fsanitize=${LIBUVC_SANITIZE}")
-  endforeach()
+  add_link_options(-fsanitize=${LIBUVC_SANITIZE})
   message(STATUS "Building with -fsanitize=${LIBUVC_SANITIZE}")
 endif()
 
@@ -71,14 +88,20 @@ set(SOURCES
 
 find_package(LibUSB)
 
-# JpegPkg name to differ from shipped with CMake
-find_package(JpegPkg QUIET)
-if(JPEG_FOUND)
-  message(STATUS "Building libuvc with JPEG support.")
-  set(LIBUVC_HAS_JPEG TRUE)
-  list(APPEND SOURCES src/frame-mjpeg.c)
+# Not JPEG_FOUND: a parent project that uses JPEG itself has set that already.
+set(LIBUVC_HAS_JPEG FALSE)
+if(DISABLE_JPEG)
+  message(STATUS "libuvc will not support JPEG decoding.")
 else()
-  message(WARNING "JPEG not found. libuvc will not support JPEG decoding.")
+  # JpegPkg name to differ from shipped with CMake
+  find_package(JpegPkg QUIET)
+  if(JPEG_FOUND)
+    message(STATUS "Building libuvc with JPEG support.")
+    set(LIBUVC_HAS_JPEG TRUE)
+    list(APPEND SOURCES src/frame-mjpeg.c)
+  else()
+    message(WARNING "JPEG not found. libuvc will not support JPEG decoding.")
+  endif()
 endif()
 
 if(UNIX AND NOT APPLE)
@@ -148,7 +171,7 @@ foreach(target_name IN LISTS UVC_TARGETS)
     # libusb-1.0 used internally so we link to it privately.
     PRIVATE LibUSB::LibUSB ${threads}
   )
-  if(JPEG_FOUND)
+  if(LIBUVC_HAS_JPEG)
     target_link_libraries(${target_name}
       PRIVATE JPEG::JPEG
     )
@@ -156,20 +179,31 @@ foreach(target_name IN LISTS UVC_TARGETS)
   set_target_properties(${target_name} PROPERTIES
       PUBLIC_HEADER "include/libuvc/libuvc.h;${CMAKE_CURRENT_BINARY_DIR}/include/libuvc/libuvc_config.h"
   )
+  if(NOT "${LIBUVC_PACKETS_PER_TRANSFER_MAX}" STREQUAL "")
+    target_compile_definitions(${target_name}
+      PRIVATE
+        LIBUVC_PACKETS_PER_TRANSFER_MAX=${LIBUVC_PACKETS_PER_TRANSFER_MAX}
+    )
+  endif()
   if(ENABLE_UVC_DEBUGGING)
     target_compile_definitions(${target_name}
       PRIVATE
         UVC_DEBUGGING
     )
-    find_library(
-            log-lib
-            log
-    )
-    target_link_libraries(
-            ${target_name}
-            PRIVATE
-            ${log-lib}
-    )
+    # UVC_DEBUG goes to logcat on Android and to stderr elsewhere, so only
+    # Android needs liblog. Looking it up unconditionally left non-Android
+    # builds linking against log-lib-NOTFOUND.
+    if(ANDROID)
+      find_library(
+              log-lib
+              log
+      )
+      target_link_libraries(
+              ${target_name}
+              PRIVATE
+              ${log-lib}
+      )
+    endif()
   endif()
 endforeach()
 
@@ -190,6 +224,10 @@ if(BUILD_TESTING)
   add_executable(uvc_teardown_assertions tests/teardown_assertions.c)
   add_executable(uvc_status_race_assertions tests/status_race_assertions.c)
   add_executable(uvc_event_thread_assertions tests/event_thread_assertions.c)
+  add_executable(uvc_control_assertions tests/control_assertions.c)
+  # Its own copy of device.c, so that the debug messages are compiled too.
+  add_executable(uvc_status_assertions tests/status_assertions.c src/device.c)
+  target_compile_definitions(uvc_status_assertions PRIVATE UVC_DEBUGGING)
 
   set(UVC_TEST_TARGETS
     uvc_descriptor_assertions
@@ -198,7 +236,9 @@ if(BUILD_TESTING)
     uvc_frame_assertions
     uvc_teardown_assertions
     uvc_status_race_assertions
-    uvc_event_thread_assertions)
+    uvc_event_thread_assertions
+    uvc_control_assertions
+    uvc_status_assertions)
 
   # The backstop is Linux-only and can be configured out, so its cases only
   # exist when it does.
@@ -208,15 +248,20 @@ if(BUILD_TESTING)
   endif()
 
   foreach(test_target ${UVC_TEST_TARGETS})
+    # The cases count packets too, so they need the library's limit.
+    if(NOT "${LIBUVC_PACKETS_PER_TRANSFER_MAX}" STREQUAL "")
+      target_compile_definitions(${test_target}
+        PRIVATE LIBUVC_PACKETS_PER_TRANSFER_MAX=${LIBUVC_PACKETS_PER_TRANSFER_MAX})
+    endif()
     target_link_libraries(${test_target}
       PRIVATE uvc_static LibUSB::LibUSB ${threads})
-    if(JPEG_FOUND)
+    if(LIBUVC_HAS_JPEG)
       target_link_libraries(${test_target} PRIVATE JPEG::JPEG)
     endif()
   endforeach()
 
   set_property(TARGET uvc_descriptor_assertions APPEND_STRING
-    PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_get_device_descriptor -Wl,--wrap=uvc_get_device_descriptor")
+    PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_get_device_descriptor -Wl,--wrap=uvc_get_device_descriptor -Wl,--wrap=libusb_get_device_list -Wl,--wrap=libusb_free_device_list -Wl,--wrap=libusb_get_config_descriptor -Wl,--wrap=libusb_free_config_descriptor -Wl,--wrap=malloc -Wl,--wrap=realloc -Wl,--wrap=free")
 
   set_property(TARGET uvc_negotiation_assertions APPEND_STRING
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_control_transfer -Wl,--wrap=libusb_detach_kernel_driver -Wl,--wrap=libusb_claim_interface -Wl,--wrap=libusb_attach_kernel_driver -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/02-link.map")
@@ -240,6 +285,8 @@ if(BUILD_TESTING)
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_submit_transfer -Wl,--wrap=libusb_cancel_transfer -Wl,--wrap=libusb_release_interface -Wl,--wrap=libusb_attach_kernel_driver -Wl,--wrap=libusb_set_interface_alt_setting -Wl,--wrap=libusb_close -Wl,--wrap=libusb_unref_device")
   set_property(TARGET uvc_event_thread_assertions APPEND_STRING
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_handle_events_completed -Wl,--wrap=libusb_close -Wl,--wrap=libusb_unref_device")
+  set_property(TARGET uvc_control_assertions APPEND_STRING
+    PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_control_transfer")
 
   foreach(case_name
       h264
@@ -260,7 +307,16 @@ if(BUILD_TESTING)
       foreign_descriptor
       high_values
       diag_intervals
-      format_intervals)
+      format_intervals
+      diag_depth
+      format_depth
+      no_match
+      unreadable_device
+      no_camera_terminal
+      encoding_unit
+      after_endpoint
+      parser_short_block
+      format_fields)
     add_test(NAME libuvc.descriptor.${case_name}
       COMMAND uvc_descriptor_assertions --case ${case_name})
   endforeach()
@@ -270,7 +326,8 @@ if(BUILD_TESTING)
     PROPERTIES TIMEOUT 2)
   foreach(case_name h264 h265 near_match probe_set_error probe_get_error
       interface_fallback exact_interval exact_refusal exact_competing exact_readback
-      exact_set_error exact_get_error integer_rates integer_refusal)
+      exact_set_error exact_get_error integer_rates integer_refusal
+      null_format_id format_ids)
     add_test(NAME libuvc.negotiation.${case_name}
       COMMAND uvc_negotiation_assertions --case ${case_name})
   endforeach()
@@ -285,7 +342,9 @@ if(BUILD_TESTING)
       bulk_timeouts iso_timeouts restart late_completion bulk_rest spec_bulk spec_iso
       bulk_sync header_fields stream_lost restart_inside header_warning live_bulk live_iso
       live_model cost_bulk cost_iso stream_interface endpoint_budget
-      interface_lookup claim_numbers transfers_gone_bulk transfers_gone_iso)
+      interface_lookup claim_numbers transfers_gone_bulk transfers_gone_iso
+      frame_source empty_frame refused_growth duplicate_metadata duplicate_refused
+      odd_size_start)
     add_test(NAME libuvc.frame.${case_name}
       COMMAND uvc_frame_assertions --case ${case_name})
     set_tests_properties(libuvc.frame.${case_name} PROPERTIES TIMEOUT 5)
@@ -301,7 +360,8 @@ if(BUILD_TESTING)
       sparse_interfaces_control_released_last
       high_index_interfaces_released
       cancel_not_found_still_drains
-      undeliverable_status_xfer_quarantines)
+      undeliverable_status_xfer_quarantines
+      linked_stream_released_after_status)
     add_test(NAME libuvc.teardown.${case_name}
       COMMAND uvc_teardown_assertions --case ${case_name})
   endforeach()
@@ -310,12 +370,16 @@ if(BUILD_TESTING)
     PROPERTIES TIMEOUT 5)
 
   if(LIBUVC_REATTACH_GUARD)
-    # Asserts what a quarantining close leaves behind FOR the backstop, so it
-    # only means anything when the backstop is compiled in.
-    add_test(NAME libuvc.teardown.quarantined_handle_stays_armed
-      COMMAND uvc_teardown_assertions --case quarantined_handle_stays_armed)
-    set_tests_properties(libuvc.teardown.quarantined_handle_stays_armed
-      PROPERTIES TIMEOUT 5)
+    # These assert what a quarantining close leaves behind FOR the backstop, so
+    # they only mean anything when the backstop is compiled in.
+    foreach(case_name
+        quarantined_handle_stays_armed
+        quarantined_status_keeps_linked_stream
+        quarantined_stream_keeps_other_stream)
+      add_test(NAME libuvc.teardown.${case_name}
+        COMMAND uvc_teardown_assertions --case ${case_name})
+      set_tests_properties(libuvc.teardown.${case_name} PROPERTIES TIMEOUT 5)
+    endforeach()
 
     set_property(TARGET uvc_reattach_guard_assertions APPEND_STRING
       PROPERTY LINK_FLAGS " -Wl,--wrap=ioctl -Wl,--wrap=libusb_detach_kernel_driver -Wl,--wrap=libusb_claim_interface -Wl,--wrap=libusb_release_interface -Wl,--wrap=libusb_set_interface_alt_setting -Wl,--wrap=libusb_attach_kernel_driver -Wl,--wrap=libusb_get_device_descriptor -Wl,--wrap=libusb_get_bus_number -Wl,--wrap=libusb_get_device_address")
@@ -341,6 +405,15 @@ if(BUILD_TESTING)
       libuvc.reattach.rebinds_despite_a_foreign_atfork_handler
       PROPERTIES TIMEOUT 30)
   endif()
+
+  foreach(case_name power_mode short_transfer)
+    add_test(NAME libuvc.control.${case_name}
+      COMMAND uvc_control_assertions --case ${case_name})
+  endforeach()
+  foreach(case_name short_error_packet reserved_attribute)
+    add_test(NAME libuvc.status.${case_name}
+      COMMAND uvc_status_assertions --case ${case_name})
+  endforeach()
 
   add_test(NAME libuvc.race.close_races_status_callback
     COMMAND uvc_status_race_assertions --case close_races_status_callback)
@@ -386,6 +459,10 @@ if(BUILD_EXAMPLE)
 endif()
 
 if(BUILD_TEST)
+  # Only the test program is C++; the library itself is C, so do not
+  # require a C++ compiler unless the test is actually built.
+  enable_language(CXX)
+
   # OpenCV defines targets with transitive dependencies not with namespaces but using opencv_ prefix. 
   # This targets provide necessary include directories and linked flags.
   find_package(OpenCVPkg REQUIRED
@@ -394,7 +471,7 @@ if(BUILD_TEST)
       opencv_highgui
   )
 
-  add_executable(uvc_test src/test.c)
+  add_executable(uvc_test src/test.cxx)
   target_link_libraries(uvc_test
     PRIVATE
       LibUVC::UVC
@@ -403,59 +480,73 @@ if(BUILD_TEST)
   )
 endif()
 
-
-include(GNUInstallDirs)
-set(CMAKE_INSTALL_CMAKEDIR ${CMAKE_INSTALL_LIBDIR}/cmake/libuvc)
-
-install(
-  TARGETS ${UVC_TARGETS}
-  EXPORT libuvcTargets
-  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-  INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-  PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/libuvc
-)
-
-install(EXPORT libuvcTargets
-  FILE libuvcTargets.cmake
-  NAMESPACE LibUVC::
-  DESTINATION ${CMAKE_INSTALL_CMAKEDIR}
-)
-
-install(FILES 
-    cmake/FindLibUSB.cmake
-    cmake/FindJpegPkg.cmake
-  DESTINATION ${CMAKE_INSTALL_CMAKEDIR}
-)
-
-include(CMakePackageConfigHelpers)
-write_basic_package_version_file(libuvcConfigVersion.cmake
-  COMPATIBILITY AnyNewerVersion
-)
-
-install(FILES
-  ${CMAKE_CURRENT_BINARY_DIR}/libuvcConfigVersion.cmake
-  DESTINATION ${CMAKE_INSTALL_CMAKEDIR}
-)
-
-if(JPEG_FOUND)
-  # If we have used JPEG library we need to 
-  # add linker flag for it in config file for pkgconfig
-  set(PKGCONFIG_JPEG_LDFLAG "-ljpeg")
+if(LIBUVC_BUILD_GTEST)
+  # Upstream's suite. BUILD_TESTING is our C suite in tests/, whose exact list of
+  # cases CI checks, so the two are switched separately. enable_language(CXX)
+  # happens inside test/, so a build without it never requires a C++ compiler.
+  enable_testing()
+  add_subdirectory(test)
+elseif(BUILD_FUZZERS)
+  message(FATAL_ERROR "BUILD_FUZZERS requires LIBUVC_BUILD_GTEST=ON")
 endif()
 
-configure_file(libuvc.pc.in
-  ${PROJECT_BINARY_DIR}/libuvc.pc
-  @ONLY
-)
+# A parent project that uses libuvc with add_subdirectory() and builds libusb
+# itself, providing it as a target of its own, has to turn LIBUVC_INSTALL off:
+# the exported targets can only depend on IMPORTED targets, like the ones the
+# find modules create, and CMake refuses to generate the build otherwise.
+if(LIBUVC_INSTALL)
+  include(GNUInstallDirs)
+  set(CMAKE_INSTALL_CMAKEDIR ${CMAKE_INSTALL_LIBDIR}/cmake/libuvc)
 
-install(FILES
-  ${CMAKE_CURRENT_BINARY_DIR}/libuvc.pc
-  DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
-)
+  install(
+    TARGETS ${UVC_TARGETS}
+    EXPORT libuvcTargets
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    PUBLIC_HEADER DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/libuvc
+  )
 
-install(FILES libuvcConfig.cmake
-  DESTINATION ${CMAKE_INSTALL_CMAKEDIR}
-)
+  install(EXPORT libuvcTargets
+    FILE libuvcTargets.cmake
+    NAMESPACE LibUVC::
+    DESTINATION ${CMAKE_INSTALL_CMAKEDIR}
+  )
 
+  install(FILES 
+      cmake/FindLibUSB.cmake
+      cmake/FindJpegPkg.cmake
+    DESTINATION ${CMAKE_INSTALL_CMAKEDIR}
+  )
+
+  include(CMakePackageConfigHelpers)
+  write_basic_package_version_file(libuvcConfigVersion.cmake
+    COMPATIBILITY AnyNewerVersion
+  )
+
+  install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/libuvcConfigVersion.cmake
+    DESTINATION ${CMAKE_INSTALL_CMAKEDIR}
+  )
+
+  if(LIBUVC_HAS_JPEG)
+    # If we have used JPEG library we need to 
+    # add linker flag for it in config file for pkgconfig
+    set(PKGCONFIG_JPEG_LDFLAG "-ljpeg")
+  endif()
+
+  configure_file(libuvc.pc.in
+    ${PROJECT_BINARY_DIR}/libuvc.pc
+    @ONLY
+  )
+
+  install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/libuvc.pc
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
+  )
+
+  install(FILES libuvcConfig.cmake
+    DESTINATION ${CMAKE_INSTALL_CMAKEDIR}
+  )
+endif()

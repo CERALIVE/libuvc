@@ -42,8 +42,12 @@
 uvc_error_t uvc_ensure_frame_size(uvc_frame_t *frame, size_t need_bytes) {
   if (frame->library_owns_data) {
     if (!frame->data || frame->data_bytes != need_bytes) {
+      void *data = realloc(frame->data, need_bytes);
+      /* A refused block leaves the old one in place. Size 0 has freed it. */
+      if (!data && need_bytes)
+        return UVC_ERROR_NO_MEM;
+      frame->data = data;
       frame->data_bytes = need_bytes;
-      frame->data = realloc(frame->data, frame->data_bytes);
     }
     if (!frame->data)
       return UVC_ERROR_NO_MEM;
@@ -92,10 +96,8 @@ uvc_frame_t *uvc_allocate_frame(size_t data_bytes) {
 void uvc_free_frame(uvc_frame_t *frame) {
   if (frame->library_owns_data)
   {
-    if (frame->data_bytes > 0)
-      free(frame->data);
-    if (frame->metadata_bytes > 0)
-      free(frame->metadata);
+    free(frame->data);
+    free(frame->metadata);
   }
 
   free(frame);
@@ -108,10 +110,31 @@ static inline unsigned char sat(int i) {
 /** @brief Duplicate a frame, preserving color format
  * @ingroup frame
  *
+ * For caller-owned output (library_owns_data is 0), set metadata_bytes to the
+ * size of the metadata buffer before every call, or 0 if there is no buffer.
+ * On success, metadata_bytes is the number of bytes copied, or 0 if the input
+ * has no metadata or the buffer is too small.
+ *
  * @param in Original frame
  * @param out Duplicate frame
+ * @return UVC_ERROR_NO_MEM if the image does not fit or memory runs out.
+ *         A failed copy can change @p out. For example, a zero-byte image
+ *         can free the previous library-owned image and return UVC_ERROR_NO_MEM.
  */
 uvc_error_t uvc_duplicate_frame(uvc_frame_t *in, uvc_frame_t *out) {
+  size_t metadata_bytes = in->metadata ? in->metadata_bytes : 0;
+
+  if (out->metadata_bytes < metadata_bytes) {
+    if (out->library_owns_data) {
+      void *metadata = realloc(out->metadata, metadata_bytes);
+      if (!metadata)
+        return UVC_ERROR_NO_MEM;
+      out->metadata = metadata;
+    } else {
+      metadata_bytes = 0; /* Nobody would free a block allocated here. */
+    }
+  }
+
   if (uvc_ensure_frame_size(out, in->data_bytes) < 0)
     return UVC_ERROR_NO_MEM;
 
@@ -126,15 +149,9 @@ uvc_error_t uvc_duplicate_frame(uvc_frame_t *in, uvc_frame_t *out) {
 
   memcpy(out->data, in->data, in->data_bytes);
 
-  if (in->metadata && in->metadata_bytes > 0)
-  {
-      if (out->metadata_bytes < in->metadata_bytes)
-      {
-          out->metadata = realloc(out->metadata, in->metadata_bytes);
-      }
-      out->metadata_bytes = in->metadata_bytes;
-      memcpy(out->metadata, in->metadata, in->metadata_bytes);
-  }
+  if (metadata_bytes)
+    memcpy(out->metadata, in->metadata, metadata_bytes);
+  out->metadata_bytes = metadata_bytes;
 
   return UVC_SUCCESS;
 }
@@ -175,7 +192,10 @@ uvc_error_t uvc_yuyv2rgb(uvc_frame_t *in, uvc_frame_t *out) {
   if (in->frame_format != UVC_FRAME_FORMAT_YUYV)
     return UVC_ERROR_INVALID_PARAM;
 
-  if (uvc_ensure_frame_size(out, in->width * in->height * 3) < 0)
+  if (in->data_bytes < (size_t)in->width * in->height * 2)
+    return UVC_ERROR_INVALID_PARAM;
+
+  if (uvc_ensure_frame_size(out, (size_t)in->width * in->height * 3) < 0)
     return UVC_ERROR_NO_MEM;
 
   out->width = in->width;
@@ -189,7 +209,20 @@ uvc_error_t uvc_yuyv2rgb(uvc_frame_t *in, uvc_frame_t *out) {
 
   uint8_t *pyuv = in->data;
   uint8_t *prgb = out->data;
-  uint8_t *prgb_end = prgb + out->data_bytes;
+
+  /* The 8-pixel unrolled loop below drops any pixels past the last full
+     group, so flag the geometries where that silently loses a tail. */
+  if ((size_t)in->width * in->height % 8 != 0)
+    UVC_DEBUG("%ux%u is not a multiple of 8 pixels, %zu trailing pixel(s) "
+              "left unconverted", in->width, in->height,
+              (size_t)in->width * in->height % 8);
+
+  /* Derive the end from the geometry, which both buffers were checked
+     against above, rather than from out->data_bytes -- a caller supplied
+     buffer may be larger than the frame needs. Converts 8 pixels at a
+     time; a width that is not a multiple of 8 leaves the few trailing
+     pixels unconverted, as before. */
+  uint8_t *prgb_end = prgb + (size_t)in->width * in->height / 8 * (3 * 8);
 
   while (prgb < prgb_end) {
     IYUYV2RGB_8(pyuv, prgb);
@@ -226,7 +259,10 @@ uvc_error_t uvc_yuyv2bgr(uvc_frame_t *in, uvc_frame_t *out) {
   if (in->frame_format != UVC_FRAME_FORMAT_YUYV)
     return UVC_ERROR_INVALID_PARAM;
 
-  if (uvc_ensure_frame_size(out, in->width * in->height * 3) < 0)
+  if (in->data_bytes < (size_t)in->width * in->height * 2)
+    return UVC_ERROR_INVALID_PARAM;
+
+  if (uvc_ensure_frame_size(out, (size_t)in->width * in->height * 3) < 0)
     return UVC_ERROR_NO_MEM;
 
   out->width = in->width;
@@ -240,7 +276,15 @@ uvc_error_t uvc_yuyv2bgr(uvc_frame_t *in, uvc_frame_t *out) {
 
   uint8_t *pyuv = in->data;
   uint8_t *pbgr = out->data;
-  uint8_t *pbgr_end = pbgr + out->data_bytes;
+
+  /* See uvc_yuyv2rgb(): a trailing partial group of 8 is not converted. */
+  if ((size_t)in->width * in->height % 8 != 0)
+    UVC_DEBUG("%ux%u is not a multiple of 8 pixels, %zu trailing pixel(s) "
+              "left unconverted", in->width, in->height,
+              (size_t)in->width * in->height % 8);
+
+  /* See uvc_yuyv2rgb(): the end comes from the geometry, not data_bytes. */
+  uint8_t *pbgr_end = pbgr + (size_t)in->width * in->height / 8 * (3 * 8);
 
   while (pbgr < pbgr_end) {
     IYUYV2BGR_8(pyuv, pbgr);
@@ -266,7 +310,10 @@ uvc_error_t uvc_yuyv2y(uvc_frame_t *in, uvc_frame_t *out) {
   if (in->frame_format != UVC_FRAME_FORMAT_YUYV)
     return UVC_ERROR_INVALID_PARAM;
 
-  if (uvc_ensure_frame_size(out, in->width * in->height) < 0)
+  if (in->data_bytes < (size_t)in->width * in->height * 2)
+    return UVC_ERROR_INVALID_PARAM;
+
+  if (uvc_ensure_frame_size(out, (size_t)in->width * in->height) < 0)
     return UVC_ERROR_NO_MEM;
 
   out->width = in->width;
@@ -280,7 +327,9 @@ uvc_error_t uvc_yuyv2y(uvc_frame_t *in, uvc_frame_t *out) {
 
   uint8_t *pyuv = in->data;
   uint8_t *py = out->data;
-  uint8_t *py_end = py + out->data_bytes;
+
+  /* See uvc_yuyv2rgb(): the end comes from the geometry, not data_bytes. */
+  uint8_t *py_end = py + (size_t)in->width * in->height;
 
   while (py < py_end) {
     IYUYV2Y(pyuv, py);
@@ -306,7 +355,10 @@ uvc_error_t uvc_yuyv2uv(uvc_frame_t *in, uvc_frame_t *out) {
   if (in->frame_format != UVC_FRAME_FORMAT_YUYV)
     return UVC_ERROR_INVALID_PARAM;
 
-  if (uvc_ensure_frame_size(out, in->width * in->height) < 0)
+  if (in->data_bytes < (size_t)in->width * in->height * 2)
+    return UVC_ERROR_INVALID_PARAM;
+
+  if (uvc_ensure_frame_size(out, (size_t)in->width * in->height) < 0)
     return UVC_ERROR_NO_MEM;
 
   out->width = in->width;
@@ -320,7 +372,9 @@ uvc_error_t uvc_yuyv2uv(uvc_frame_t *in, uvc_frame_t *out) {
 
   uint8_t *pyuv = in->data;
   uint8_t *puv = out->data;
-  uint8_t *puv_end = puv + out->data_bytes;
+
+  /* See uvc_yuyv2rgb(): the end comes from the geometry, not data_bytes. */
+  uint8_t *puv_end = puv + (size_t)in->width * in->height;
 
   while (puv < puv_end) {
     IYUYV2UV(pyuv, puv);
@@ -356,7 +410,10 @@ uvc_error_t uvc_uyvy2rgb(uvc_frame_t *in, uvc_frame_t *out) {
   if (in->frame_format != UVC_FRAME_FORMAT_UYVY)
     return UVC_ERROR_INVALID_PARAM;
 
-  if (uvc_ensure_frame_size(out, in->width * in->height * 3) < 0)
+  if (in->data_bytes < (size_t)in->width * in->height * 2)
+    return UVC_ERROR_INVALID_PARAM;
+
+  if (uvc_ensure_frame_size(out, (size_t)in->width * in->height * 3) < 0)
     return UVC_ERROR_NO_MEM;
 
   out->width = in->width;
@@ -370,7 +427,15 @@ uvc_error_t uvc_uyvy2rgb(uvc_frame_t *in, uvc_frame_t *out) {
 
   uint8_t *pyuv = in->data;
   uint8_t *prgb = out->data;
-  uint8_t *prgb_end = prgb + out->data_bytes;
+
+  /* See uvc_yuyv2rgb(): a trailing partial group of 8 is not converted. */
+  if ((size_t)in->width * in->height % 8 != 0)
+    UVC_DEBUG("%ux%u is not a multiple of 8 pixels, %zu trailing pixel(s) "
+              "left unconverted", in->width, in->height,
+              (size_t)in->width * in->height % 8);
+
+  /* See uvc_yuyv2rgb(): the end comes from the geometry, not data_bytes. */
+  uint8_t *prgb_end = prgb + (size_t)in->width * in->height / 8 * (3 * 8);
 
   while (prgb < prgb_end) {
     IUYVY2RGB_8(pyuv, prgb);
@@ -406,7 +471,10 @@ uvc_error_t uvc_uyvy2bgr(uvc_frame_t *in, uvc_frame_t *out) {
   if (in->frame_format != UVC_FRAME_FORMAT_UYVY)
     return UVC_ERROR_INVALID_PARAM;
 
-  if (uvc_ensure_frame_size(out, in->width * in->height * 3) < 0)
+  if (in->data_bytes < (size_t)in->width * in->height * 2)
+    return UVC_ERROR_INVALID_PARAM;
+
+  if (uvc_ensure_frame_size(out, (size_t)in->width * in->height * 3) < 0)
     return UVC_ERROR_NO_MEM;
 
   out->width = in->width;
@@ -420,7 +488,15 @@ uvc_error_t uvc_uyvy2bgr(uvc_frame_t *in, uvc_frame_t *out) {
 
   uint8_t *pyuv = in->data;
   uint8_t *pbgr = out->data;
-  uint8_t *pbgr_end = pbgr + out->data_bytes;
+
+  /* See uvc_yuyv2rgb(): a trailing partial group of 8 is not converted. */
+  if ((size_t)in->width * in->height % 8 != 0)
+    UVC_DEBUG("%ux%u is not a multiple of 8 pixels, %zu trailing pixel(s) "
+              "left unconverted", in->width, in->height,
+              (size_t)in->width * in->height % 8);
+
+  /* See uvc_yuyv2rgb(): the end comes from the geometry, not data_bytes. */
+  uint8_t *pbgr_end = pbgr + (size_t)in->width * in->height / 8 * (3 * 8);
 
   while (pbgr < pbgr_end) {
     IUYVY2BGR_8(pyuv, pbgr);
@@ -463,6 +539,10 @@ uvc_error_t uvc_any2rgb(uvc_frame_t *in, uvc_frame_t *out) {
  */
 uvc_error_t uvc_any2bgr(uvc_frame_t *in, uvc_frame_t *out) {
   switch (in->frame_format) {
+#ifdef LIBUVC_HAS_JPEG
+    case UVC_FRAME_FORMAT_MJPEG:
+      return uvc_mjpeg2bgr(in, out);
+#endif
     case UVC_FRAME_FORMAT_YUYV:
       return uvc_yuyv2bgr(in, out);
     case UVC_FRAME_FORMAT_UYVY:
