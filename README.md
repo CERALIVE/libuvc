@@ -101,10 +101,10 @@ Linux CTest suite. Configure, build, inspect, and run its static build with:
       -DBUILD_TESTING=ON
     cmake --build build/regression --parallel
     ctest --test-dir build/regression --show-only=json-v1 \
-      | jq -e '.tests | length == 140'
+      | jq -e '.tests | length == 148'
     ctest --test-dir build/regression --output-on-failure --no-tests=error
 
-The 140 cases are grouped as descriptor (28: `h264`, `h265`,
+The 148 cases are grouped as descriptor (28: `h264`, `h265`,
 `truncated_format`, `truncated_frame`, `degenerate_h26x`,
 `scanner_vc_header_short`, `scanner_vc_oversized`, `scanner_vc_zero`,
 `scanner_vs_header_short`, `scanner_vs_oversized`, `scanner_vs_zero`,
@@ -120,10 +120,13 @@ negotiation (24: `h264`, `h265`, `near_match`, `probe_set_error`,
 `probe_get_error`, `interface_fallback`, `exact_interval`, `exact_refusal`,
 `exact_competing`, `exact_readback`, `exact_set_error`, `exact_get_error`,
 `integer_rates`, `integer_refusal`, `null_format_id`, `format_ids`),
-transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (59:
+transfer (3: `terminal_statuses`, `retry_success`, `retry_failure`), frame (67:
 `raw`, `compressed`, `metadata`, `image`,
 `wait_image`, `meta_failure`, `callback`, `open_buffers`, `sync`, `transfer`,
 `buffer`, `thread`, `submission`, `bounds`, `boundaries`, `wire_bounds`,
+`oversize_bulk`, `oversize_iso`, `oversize_split`, `oversize_markerless`,
+`oversize_loss`, `oversize_notify`, `oversize_loss_short`,
+`oversize_notify_short`,
 `error_eof`, `error_fid`, `iso_damage`, `iso_orders`, `bulk_orders`,
 `damage_callback`, `delayed_callback`,
 `damage_poll`, `damage_delayed`, `damage_stop`, `retry_regressions`,
@@ -154,7 +157,7 @@ reattach (9: `rebinds_after_sigkill`, `disarmed_interfaces_are_not_rebound`,
 (1: `reopen_services_events`).
 
 The twelve guard cases exist only when `LIBUVC_REATTACH_GUARD` is `ON`; with
-`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 128 guard-independent cases, and CI
+`-DLIBUVC_REATTACH_GUARD=OFF` the suite has 136 guard-independent cases, and CI
 runs that configuration too so a rollback stays a real rollback. Four of the
 reattach cases really do `SIGKILL` a forked victim process — that is the point,
 since the defect is defined by cleanup code never running. One of those four
@@ -234,6 +237,16 @@ complete and valid. A header-only EOF closes buffered image data once. A
 change of frame ID also closes the previous frame if the camera omitted EOF.
 A damaged frame is discarded without replacing the last good image, metadata
 or timestamp, and the next good frame is still delivered.
+
+A compressed frame (MJPEG, H.264 or H.265) with more bytes than
+`dwMaxVideoFrameSize`, the camera's own limit, is dropped whole. Nothing is
+published for it, one sequence number is consumed, and the next good frame is
+delivered. The first one is logged once per stream handle on stderr with the
+limit, because a camera that reports its limit too low loses every larger
+frame, usually the key frames. Only an EOF or a change of frame ID ends a
+compressed frame, so one that fills the limit exactly is published at that end.
+A raw frame ends at the maximum size, and what its last payload holds past that
+is cut off.
 
 A payload is lost when it carries the UVC error bit, when its header length is
 under two bytes, longer than the payload or too short for the PTS (4 bytes)
@@ -316,6 +329,13 @@ the report; a consumer that must react sooner needs its own timeout. A request
 that expires part-filled counts only the bytes it received, an overflow counts
 as a full request, and empty requests and header-only payloads count nothing.
 
+The eighth compressed frame seen to run past `dwMaxVideoFrameSize` since the
+stream started or last published a frame also reports the stream lost, whatever
+its payload size and headers. Each counts once, when its first byte past the
+limit arrives. Dropped frames that stay within the limit neither count nor start
+the count again. The byte limit still applies and can come first, for example
+when no frame ends, or after a restart, which keeps the count of bytes.
+
 A running stream is also lost, whatever it received, when its last transfer
 ends: each one failed, as after an unplug, or could not be submitted again. No
 frame can follow, so this loss lasts until the stream is stopped and started,
@@ -329,15 +349,15 @@ from a halted endpoint, whether or not they carried bytes. A request that
 completes, times out or overflows starts the count again; an empty request or a
 timeout is not a stall. The library keeps resubmitting and does not clear the halt.
 
-Only a loss that reaches the byte limit is also reported as a warning on
-stderr. Until the next frame is published, or the stream is restarted,
-`uvc_stream_get_frame()` returns `UVC_ERROR_IO` without waiting, so a loop
-that ignores the error spins. A frame published before the loss is still
-returned first, and a loss that a new frame ends before any poll saw it is
-returned once after that frame. A call that is already waiting wakes when the
-stream is lost and returns the error. While transfers end one by one, it can
-first wake with success and no frame although others can still deliver: poll
-again. Stop is not a loss. A call waiting at Stop returns success with no
+Only a loss that reaches the byte limit or the eighth oversized frame is also
+reported as a warning on stderr. Until the next frame is published, or the
+stream is restarted, `uvc_stream_get_frame()` returns `UVC_ERROR_IO` without
+waiting, so a loop that ignores the error spins. A frame published before the
+loss is still returned first, and a loss that a new frame ends before any poll
+saw it is returned once after that frame. A call that is already waiting wakes
+when the stream is lost and returns the error. While transfers end one by one,
+it can first wake with success and no frame although others can still deliver:
+poll again. Stop is not a loss. A call waiting at Stop returns success with no
 frame, and one made after Stop returns `UVC_ERROR_INVALID_PARAM`. If the waiting
 call runs only after a successful `uvc_stream_ctrl()`, a frame published before
 Stop is gone too: it belongs to the old settings. `resize_poll` and `mode_poll`
@@ -355,31 +375,33 @@ for no reports, and without a callback the flag changes nothing.
 To recover, close and reopen the stream; opening it commits the format again,
 which starts the camera's stream. From a callback, ask another thread to do
 it: the callback must not call libuvc. Stopping and starting the same handle
-also ends a reported loss and clears its count, while a count that has not
-reached a report is kept. An unknown payload start stays unknown either way.
+also ends a reported loss and clears its count, while a count of bytes or stalls
+that has not reached a report is kept. The count of oversized frames always
+starts again, because new settings can raise the limit. An unknown payload start
+stays unknown either way.
 
 An isochronous transfer that times out or fails also lost whatever the camera
-sent after its last reported packet, so it fails the frame in progress or,
-with none open, the next one: the library cannot tell whether the camera was
-idle. `spec_bulk` and `spec_iso` drive 10,000 seeded packet sequences each
-through an independent model of these payload rules, with bulk requests where
-the camera resends, shares or drops the rest of a cut payload at any byte, and
-check every parsed request and every published frame against the generated
-truth. `live_bulk` and `live_iso` check without that model that a camera which
-keeps sending good frames is seen again after any single loss, or reported
-lost in time, and `live_model` holds the payload model to the same rule on the
-same traces.
+sent after its last reported packet, so it fails the frame in progress or, with
+none open, the next one: the library cannot tell whether the camera was idle.
+`spec_bulk` and `spec_iso` each drive 10,000 seeded packet sequences, once as a
+compressed and once as a raw stream, through an independent model of these
+payload rules, with bulk requests where the camera resends, shares or drops the
+rest of a cut payload at any byte, and check every parsed request and every
+published frame against the generated truth. `live_bulk` and `live_iso` check
+without that model that a camera which keeps sending good frames is seen again
+after any single loss, or reported lost in time, and `live_model` holds the
+payload model to the same rule on the same traces.
 
 Header-only timing and metadata are dropped at a change of frame ID or an
-empty EOF; with the same ID they lead the next frame. An undamaged frame that
-reaches the negotiated maximum size is published at once, so a later error
+empty EOF; with the same ID they lead the next frame. An undamaged raw frame
+that reaches the negotiated maximum size is published at once, so a later error
 with the same ID counts as a new dropped attempt. A damaged one waits for an
 EOF or a change of frame ID instead: a loss longer than a frame can join two
 frames with the same ID, so its size does not show where a frame ends. UVC
-requires the ID to change. From a camera that sends neither, a damaged frame
-never ends: nothing more is published, even after a single loss, and the stream
-is reported lost as described above. Reopen it to get frames again. Sequence
-gaps count dropped attempts.
+requires the ID to change. From a camera that sends neither, a damaged raw frame
+never ends, and no compressed frame does: nothing more is published, even after
+a single loss, and the stream is reported lost as described above. Reopen it to
+get raw frames again. Sequence gaps count dropped attempts.
 
 A restart of the same stream handle counts from sequence 1 with nothing held,
 but stopping the host does not stop the camera. A bulk camera waits for
@@ -392,9 +414,9 @@ one, even with the same ID. An
 isochronous camera keeps sending during the pause, so the first frame after a
 restart is always dropped: it may have begun unseen. The same holds after a
 start that failed once it had selected the streaming interface. A camera that
-sends neither an EOF nor a changing frame ID delivers its next frame only after
-a bulk stop between two frames. After a stop inside a frame it may go on or
-begin again, and after any isochronous restart it may be anywhere, so nothing
+sends neither an EOF nor a changing frame ID delivers its next raw frame only
+after a bulk stop between two frames. After a stop inside a frame it may go on
+or begin again, and after any isochronous restart it may be anywhere, so nothing
 shows where its frames end: none are published, and the stream is reported
 lost. Reopen such a camera's stream instead of restarting it. Never reuse a
 closed handle, even if a late transfer completes.

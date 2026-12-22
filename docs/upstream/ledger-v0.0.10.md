@@ -13,8 +13,8 @@ is merged into this fork, and why. The next sync starts from it.
 
 | Verdict | Meaning | Commits |
 |---|---|---|
-| taken | Comes in as it is | 46 |
-| taken and adapted | Comes in with changes, or only in part. Some changes arrive in the later steps named in their rows. | 31 |
+| taken | Comes in as it is | 45 |
+| taken and adapted | Comes in with changes, or only in part. Some changes arrive in the later steps named in their rows. | 32 |
 | ours kept | Our code stays, for the reason given | 7 |
 | dropped | Does not come in | 15 |
 | already ours | We had the same fix before | 8 |
@@ -46,7 +46,7 @@ is merged into this fork, and why. The next sync starts from it.
 | cf5b46df | add basic UVC 1.50 support | Johannes Schlatow (@jschlatow) | #187 | taken and adapted | The 1.5 header was already accepted (`2f32812`). `uvc_query_stream_ctrl` now sends 48 bytes with a zeroed extension. Empty replies leave the block intact. Replies of 1 to 25 bytes fail `GET_CUR` but leave the optional `GET_MAX` ceiling unknown. Decode the 1.1 fields from 34 bytes and keep the VideoControl header clock. | 8 probe size |
 | 8ec3dc0c | Cleanup payload handling and fix an issue in populating frame data | Jakub Księżniak (@jksiezni) | #202 | ours kept | Our payload code is a rewrite (`src/stream.c:1056-1192`). Frames already use the stream's own descriptor lookup (`81371e5`, `src/stream.c:1917-1918`). Two hunks came in: `UVC_STREAM_PTS` and `UVC_STREAM_SCR` replace the same bit values with named constants (`src/stream.c:1190` and `src/stream.c:1201` at `5dc9eb51`). | 5 merge |
 | 9626c816 | Update utlist.h to version 2.0.2 | Jakub Księżniak (@jksiezni) | #202 | taken | The list macros we use keep their names and arguments. `DL_DELETE` now also asserts that the element has a previous link, which `DL_APPEND` always sets. | 5 merge |
-| ba936dc2 | Add function to get current control block from a stream | Jakub Księżniak (@jksiezni) | #202 | taken | New function only. It copies `cur_ctrl`, which ours changes only while the stream is stopped (`src/stream.c:418-450`). | 5 merge |
+| ba936dc2 | Add function to get current control block from a stream | Jakub Księżniak (@jksiezni) | #202 | taken and adapted | New function. Ours copies `cur_ctrl` under the polling lock, because another thread can read it while `uvc_stream_ctrl()` stores new settings. | 5 merge |
 | 94a188c8 | new cmake option DISABLE_JPEG | Reini Urban (@rurban) | #306 (from #287) | taken and adapted | The default (OFF) keeps JPEG support on. Linking uses `LIBUVC_HAS_JPEG`, not `JPEG_FOUND`, which a parent project may have set. | 5 merge |
 | 8370723a | fix test to use C++ | Reini Urban (@rurban) | #306 (from #287) | taken | Test program only, not built by default (`CMakeLists.txt:25`). Our `src/test.c` is unchanged from the base. | 5 merge |
 | da6a5b43 | cmake: Only require a C++ compiler when building the test | Nicolas Boichat (@drinkcat) | #306 | taken | Keeps the C++ compiler optional for a normal build. | 5 merge |
@@ -94,7 +94,7 @@ is merged into this fork, and why. The next sync starts from it.
 | 35cfc93e | fuzz: Share one configuration between the two entry points | Nicolas Boichat (@drinkcat) | #316 | taken | Fuzz target only. | 14 fuzzing |
 | 665ac2ad | device: Bounds-check the descriptor parsers | Nicolas Boichat (@drinkcat) | #316 | taken and adapted | Only the check for blocks shorter than 3 bytes in `uvc_parse_vc()` is new to us (`src/device.c:1466`). We add the same check to `uvc_parse_vs()` (`src/device.c:1965`), which upstream does not have. Our other length checks stay (`3d19246`, `ada082b`, `0179b3f`). "Intentionally different from upstream" lists where they differ. Upstream's moved allocation in `uvc_parse_vc_extension_unit()` merges without a conflict, with two checks we already have, and must be removed. Otherwise every extension unit is allocated twice and the first copy leaks (ours: `src/device.c:1429-1438`). | 5 merge |
 | 3808d360 | ci: Fuzz nightly | Nicolas Boichat (@drinkcat) | #316 | taken and adapted | Upstream's file is not taken. Step 14 adds our own nightly workflow. | 14 fuzzing |
-| 051eeb64 | stream: Bounds-check the payload header | Nicolas Boichat (@drinkcat) | #317 | taken and adapted | Takes the overflow-safe subtraction in both limits (`src/stream.c:1167-1168`, `src/stream.c:1177-1178`) and the fuzz target. A short header still fails the whole picture (`src/stream.c:1097-1116`). | 5 merge, 14 fuzzing |
+| 051eeb64 | stream: Bounds-check the payload header | Nicolas Boichat (@drinkcat) | #317 | taken and adapted | Takes the overflow-safe subtraction in the metadata limit (`src/stream.c:1167-1168`) and the fuzz target. The image limit (`src/stream.c:1177-1178`) compares with the space left instead, because a compressed picture that crosses it is dropped. A short header still fails the whole picture (`src/stream.c:1097-1116`). | 5 merge, 14 fuzzing |
 | 45aa563d | device: Free the selector unit descriptors | Nicolas Boichat (@drinkcat) | #317 | already ours | `12f7bf4`, `src/device.c:519-522`. Both copies merge without a conflict and do not compile: remove one. | 5 merge |
 | 97bbfb4e | ci: Make UndefinedBehaviorSanitizer actually fail the build | Nicolas Boichat (@drinkcat) | #317 | taken and adapted | Undefined behavior already fails our tests (`78b016e`, `CMakeLists.txt:46`). Step 3 enabled leak detection in our own job (`3a5ecc2`, `.github/workflows/build.yml:418`). | 3 CI gate |
 | 15be22ca | test: check converter output against reference images | Nicolas Boichat (@drinkcat) | #323 | taken | Test only. | 5 merge |
@@ -275,14 +275,16 @@ Git does not offer a dropped change again. Check every row here at the next sync
 | Clock after a probe | Always from the VideoControl header (`src/stream.c:277-279`). | From the camera's probe answer. | `cf5b46df` |
 | Larger committed payload | Automatic selection accepts it for the same format and frame. Direct probes and exact intervals reject increases above a nonzero proposal. Start still checks isochronous capacity before allocating transfers. | Always accepted. | `2dc815ec` |
 | Failed probe transfer | The error is returned (`src/stream.c:802-809`). | Ignored. | none |
+| Short probe reply | `uvc_query_stream_ctrl()` refuses 1 to 25 bytes with `UVC_ERROR_IO` and leaves the settings as they were. With 26 to 33 bytes the UVC 1.1 fields keep their values. | Decoded whatever its length. Bytes that did not arrive read as 0. | `cf5b46df` |
 | Stream settings after stop | On success, `uvc_stream_ctrl()` takes the polling lock before replacing buffers and storing the settings. It drops the pending frame even if the size stays the same. `uvc_stream_get_current_ctrl()` reads the settings under the same lock. | Stores and reads the settings without the polling lock. Does not replace buffers or drop the pending frame. | `ba936dc2` |
 | Payload header that is short or reports an error | The whole picture is dropped (`src/stream.c:1097-1116`, `src/stream.c:1133-1138`). | Only that payload is dropped. | `051eeb64`, `8ec3dc0c` |
+| Compressed picture larger than `dwMaxVideoFrameSize` | Dropped as a whole. The eighth since the start or the last published picture reports the stream lost. A picture that fills the limit ends at its EOF or the next frame ID. | Cut off at the limit and published there. The rest can follow as a second picture. | none |
 | Payload size of 0 at start | Refused (`src/stream.c:1610-1611`). | The first setting with bandwidth is used. | `38a143fb` |
 | Start and stop | Our own start cleanup (`src/stream.c:1818-1846`) and a time limit on stop (`src/stream.c:2137-2165`). | A failed start calls `uvc_stream_stop()`. Stopping a running stream waits without a limit. | `e7685680` |
 | Transfer count | Fixed storage, count set at run time (`src/stream.c:1551-1571`). | CMake variable. | `eb48fdbf` |
 | Unreadable status endpoint | Message on standard error (`src/device.c:409-412`). | Debug builds only. | `5ae4bb8b`, `a6e73373` |
 | Test and sanitizer options | `BUILD_TESTING` is our C suite, `LIBUVC_BUILD_GTEST` is upstream's, `LIBUVC_SANITIZE` selects the sanitizer. | `BUILD_TESTING` and `ENABLE_SANITIZERS`. | `aa0c7891` |
-| Upstream tests we change | Parser calls pass a device. The stream fixture sets `frame.library_owns_data`, because ours does not grow a buffer it does not own (`src/stream.c:1966-1967`), and checks that `_uvc_populate_frame()` succeeds (`src/stream.c:1915`). A new case in `test/test_stream.cc` checks the clamp when data crosses the frame size. | As in `test/`. | `59550983`, `b0e9bc78`, `051eeb64` |
+| Upstream tests we change | Parser calls pass a device. The stream fixture sets `frame.library_owns_data`, because ours does not grow a buffer it does not own (`src/stream.c:1966-1967`), and checks that `_uvc_populate_frame()` succeeds (`src/stream.c:1915`). A new case in `test/test_stream.cc` checks the clamp when data of a raw picture crosses the frame size. | As in `test/`. | `59550983`, `b0e9bc78`, `051eeb64` |
 | Platforms and workflows | Linux only, our own workflows. | Also Android and macOS. | `61786a7c`, `47b19e7c`, `d56f2366`, `53982ebb` |
 
 ## Next upstream tag

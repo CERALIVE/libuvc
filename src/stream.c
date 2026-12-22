@@ -504,8 +504,8 @@ uvc_error_t uvc_stream_ctrl(uvc_stream_handle_t *strmh, uvc_stream_ctrl_t *ctrl)
 /** @brief Gets current stream control block
  * @ingroup streaming
  *
- * This may be executed whether or not the stream is running, on any thread and
- * in a frame callback.
+ * This may be executed whether or not the stream is running, on any thread, but
+ * not from a frame callback: a callback must never call libuvc.
  *
  * @param[in] strmh Stream handle
  * @param[out] ctrl Current control block
@@ -931,6 +931,7 @@ static void reset_assembly(uvc_stream_handle_t *strmh) {
   strmh->frame_had_errors = 0;
   strmh->fid_valid = 0;
   strmh->image_seen = 0;
+  strmh->oversized = 0;
 }
 
 /* A damaged attempt consumes a sequence number, not the last good hold.
@@ -967,6 +968,7 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh) {
   strmh->meta_hold_bytes = strmh->meta_got_bytes;
 
   strmh->silent_bytes = strmh->lost = 0; /* Only a published picture ends a loss. */
+  strmh->oversized_pictures = 0;
   pthread_cond_broadcast(&strmh->cb_cond);
   pthread_mutex_unlock(&strmh->cb_mutex);
 
@@ -989,7 +991,8 @@ static void report_loss(uvc_stream_handle_t *strmh) {
  * in a full payload, which shows no start, so allow for eight of the maximum
  * size. Allow for the longest header too, 255 bytes, but at most half a
  * payload: the headers seen so far don't bound the next ones. That is a
- * budget, not proof: the stream may still recover. Pollers read both fields
+ * budget, not proof: the stream may still recover. Eight oversized pictures
+ * report too: with short headers they stay below it. Pollers read both fields
  * under cb_mutex. lost lasts until a picture is published, and loss_unpolled
  * until a poll has returned it, so a loss that ends first is not missed. */
 static void count_silence(uvc_stream_handle_t *strmh, size_t bytes) {
@@ -1000,8 +1003,8 @@ static void count_silence(uvc_stream_handle_t *strmh, size_t bytes) {
     header = 12; /* with PTS and SCR */
   image = payload > header ? payload - header : 1;
   strmh->silent_bytes += bytes;
-  if (strmh->lost || strmh->silent_bytes <
-      8 * payload * (1 + (strmh->cur_ctrl.dwMaxVideoFrameSize - 1) / image))
+  if (strmh->lost || (strmh->oversized_pictures < 8 && strmh->silent_bytes <
+      8 * payload * (1 + (strmh->cur_ctrl.dwMaxVideoFrameSize - 1) / image)))
     return;
   fprintf(stderr, "libuvc: stream lost: %llu bytes without a whole picture; "
           "close and reopen the stream\n", (unsigned long long)strmh->silent_bytes);
@@ -1079,6 +1082,32 @@ static void fail_payload(uvc_stream_handle_t *strmh, uint8_t header_info, int ha
   strmh->fid_valid = 1;
   if (header_info & UVC_STREAM_EOF)
     finish_assembly(strmh);
+}
+
+/* A compressed picture has no fixed size, so only an EOF or a changed FID
+ * ends it. An iSight's pictures are raw, whatever its format says. */
+static int is_compressed(const uvc_stream_handle_t *strmh) {
+  return !strmh->devh->is_isight &&
+      (strmh->frame_format == UVC_FRAME_FORMAT_MJPEG ||
+       strmh->frame_format == UVC_FRAME_FORMAT_H264 ||
+       strmh->frame_format == UVC_FRAME_FORMAT_H265);
+}
+
+/* A compressed picture ran past the camera's own limit: its tail has no room,
+ * and a part of it must not be published. It counts once. One that had failed
+ * before may be two pictures joined by a loss, so it doesn't show that the
+ * limit is wrong, but it held as many bytes without being published. */
+static void overrun_picture(uvc_stream_handle_t *strmh) {
+  if (!strmh->oversized && strmh->oversized_pictures < 8)
+    ++strmh->oversized_pictures;
+  strmh->oversized = 1;
+  if (!strmh->frame_had_errors && !strmh->oversize_logged) {
+    strmh->oversize_logged = 1;
+    fprintf(stderr, "libuvc: dropping compressed frames that run past the camera's limit: "
+            "dwMaxVideoFrameSize %u\n", strmh->cur_ctrl.dwMaxVideoFrameSize);
+  }
+  strmh->frame_had_errors = 1;
+  count_silence(strmh, 0);
 }
 
 /* Bytes of the optional PTS (4) and SCR (6, with the SOF counter) fields
@@ -1234,21 +1263,22 @@ static void receive_unit(uvc_stream_handle_t *strmh, uint8_t *payload,
   }
 
   if (data_len > 0) {
+    size_t room = strmh->cur_ctrl.dwMaxVideoFrameSize - strmh->got_bytes;
+
     open_picture(strmh);
     strmh->silent_bytes += payload_len;
-    /* Clamp to the space left in the frame buffer, guarding the subtraction
-       the same way as the metadata copy above. */
-    if (strmh->got_bytes >= strmh->cur_ctrl.dwMaxVideoFrameSize)
-      data_len = 0;
-    else if (data_len > strmh->cur_ctrl.dwMaxVideoFrameSize - strmh->got_bytes)
-      data_len = strmh->cur_ctrl.dwMaxVideoFrameSize - strmh->got_bytes;
+    if (data_len > room) {
+      if (is_compressed(strmh))
+        overrun_picture(strmh);
+      data_len = room; /* Avoid overflow. */
+    }
     memcpy(strmh->outbuf + strmh->got_bytes, payload + header_len, data_len);
     strmh->got_bytes += data_len;
   }
-  /* A picture of the maximum size is complete. A damaged one may be two with
-   * the same FID, joined by a loss longer than a picture: its size shows no
-   * end, so it waits for an EOF or a FID change. */
-  if ((header_info & UVC_STREAM_EOF) || (!strmh->frame_had_errors &&
+  /* A raw picture of the maximum size is complete. A damaged one may be two
+   * with the same FID, joined by a loss longer than a picture: its size shows
+   * no end, so it waits for an EOF or a FID change. */
+  if ((header_info & UVC_STREAM_EOF) || (!is_compressed(strmh) && !strmh->frame_had_errors &&
       strmh->got_bytes == strmh->cur_ctrl.dwMaxVideoFrameSize)) {
     finish_assembly(strmh);
     strmh->mid_picture = 0;
@@ -1696,6 +1726,8 @@ uvc_error_t uvc_stream_start(
   strmh->image_seen = image_seen;
   strmh->seq = 1;
   pthread_mutex_lock(&strmh->cb_mutex); /* Pollers read the held frame under it. */
+  /* New settings can raise the limit, so earlier pictures say nothing about it. */
+  strmh->oversized_pictures = 0;
   /* Restart clears a reported loss, not progress towards one. */
   if (strmh->lost) {
     strmh->silent_bytes = 0;

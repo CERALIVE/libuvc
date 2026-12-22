@@ -342,6 +342,8 @@ if(BUILD_TESTING)
   foreach(case_name raw compressed metadata image wait_image meta_failure callback
       open_buffers sync transfer buffer thread submission bounds
       boundaries wire_bounds error_eof error_fid iso_damage iso_orders bulk_orders damage_callback
+      oversize_bulk oversize_iso oversize_split oversize_markerless oversize_loss oversize_notify
+      oversize_loss_short oversize_notify_short
       delayed_callback damage_poll damage_delayed damage_stop retry_regressions
       bulk_timeouts iso_timeouts restart late_completion bulk_rest spec_bulk spec_iso
       bulk_sync header_fields stream_lost restart_inside header_warning live_bulk live_iso

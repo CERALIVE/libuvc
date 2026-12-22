@@ -318,6 +318,9 @@ struct uvc_stream_handle {
   uint8_t streamed; /* An isochronous start let the camera begin before. */
   uint8_t restarted; /* No readable header since the last start. */
   uint8_t short_header_logged;
+  uint8_t oversize_logged;
+  uint8_t oversized; /* This picture ran past the camera's limit. */
+  uint8_t oversized_pictures; /* Since the start or the last published one, at most eight. */
   uint8_t lost; /* Silence, consecutive stalls or no transfer left; read under cb_mutex. */
   uint8_t loss_unpolled; /* Pending poll or opt-in callback report under cb_mutex. */
   uint64_t silent_bytes; /* Received since the last published picture. */

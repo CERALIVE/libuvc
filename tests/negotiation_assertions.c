@@ -272,17 +272,20 @@ static int check_probe_lengths(void) {
 }
 
 static int check_probe_answers(void) {
-  const int lengths[] = {26, 33, 34, 48};
+  static const struct { uint16_t version, length; int answer; } rows[] = {
+    {0x0110, 34, 26}, {0x0110, 34, 33}, {0x0110, 34, 34},
+    {0x0150, 48, 26}, {0x0150, 48, 33}, {0x0150, 48, 34}, {0x0150, 48, 48}
+  };
   uvc_device_info_t info = {0};
   uvc_device_handle_t devh = {.info = &info};
-  info.ctrl_if.bcdUVC = 0x0150;
   info.ctrl_if.dwClockFrequency = 48000000;
-  for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+  for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
     uvc_stream_ctrl_t ctrl = {.bInterfaceNumber = 2, .bmFramingInfo = 5,
         .bPreferredVersion = 6, .bMinVersion = 7, .bMaxVersion = 8};
     reset_mock(MOCK_SUCCESS);
-    expected_length = 48;
-    cur_result = lengths[i];
+    info.ctrl_if.bcdUVC = rows[i].version;
+    expected_length = rows[i].length;
+    cur_result = rows[i].answer;
     cur_payload = 6144;
     CHECK(uvc_query_stream_ctrl(&devh, &ctrl, 1, UVC_GET_CUR) == UVC_SUCCESS);
     CHECK(ctrl.dwMaxPayloadTransferSize == 6144 && ctrl.dwClockFrequency == 48000000);
