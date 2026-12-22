@@ -1,0 +1,91 @@
+# USB recovery
+
+[Back to the README](../README.md)
+
+This page explains how the library gives a camera back to the system, and what happens after a
+crash.
+
+## Why this matters
+
+On Linux, the kernel driver `uvcvideo` normally owns a USB camera and provides it as
+`/dev/video0` or similar. libuvc needs the camera for itself, so it detaches that driver.
+
+The driver doesn't come back by itself. Somebody has to ask the kernel to attach it again.
+If nobody does, `/dev/video0` stays missing until the camera is plugged in again.
+
+## What the library does
+
+| What happened | What the library does |
+|---|---|
+| Your program calls `uvc_close()` | Stops everything, releases the camera and asks the kernel to attach the driver again |
+| The library detached the driver but then couldn't claim the camera | Asks the kernel to attach the driver again right away. Your program gets the original error |
+| Your program crashes or is killed | A helper process asks the kernel to attach the driver again (Linux only) |
+| The camera stops answering during a close | Leaves the driver detached for now. The helper tries later |
+
+## The helper process
+
+A program that is killed can't clean up after itself. So when the library first claims a part
+of a camera, it starts a small helper process, one for each open camera.
+
+The helper waits on a pipe whose other end your program holds open. It wakes when the last copy of
+that end is closed:
+
+- **When your program ends**, however it ended. The kernel closes the pipe.
+- **When your program replaces itself** with another one through `exec`.
+- **After a normal close.** The library closes the pipe when it frees the camera's handle.
+
+The helper then looks for parts of the camera that still have to go back. After a normal close there
+are usually none, and it exits. Otherwise it opens the camera, checks that it's still the same model at
+the same USB address, and asks the kernel to attach the driver again.
+
+You may notice a second process with your program's name. That is the helper. Your program doesn't have
+to wait for it. At its start, it closes the files that it inherited from your
+program, up to the limit for open files and at most the first 65,536 file descriptors. A file with a
+higher number stays open until the helper exits.
+
+### Limits
+
+The helper is a best effort. It can't return the camera if:
+
+- **it is killed too.** For example, a service manager may stop every process that belongs to
+  a service
+- **it may not open the camera.** It needs access to the device file under `/dev/bus/usb`,
+  even if your program received an open file and used `uvc_wrap()`
+- **the camera stays busy.** The helper tries each part of the camera for about two seconds,
+  then gives up on it
+- **the pipe stays open.** If your program created a child process with `fork()` that is still running
+  and hasn't called `exec`, the child holds a copy. The helper waits until the child ends too
+- **the camera was plugged in again.** It then has a new address, and the kernel sets it up
+  as a new device
+- **it couldn't be started.** The library then continues without it
+
+If the camera hasn't come back, unplug it and plug it in again.
+
+### Turn it off
+
+```sh
+cmake -S . -B build -DLIBUVC_REATTACH_GUARD=OFF
+```
+
+The library still tries to give the camera back after a normal close and after a failed claim.
+
+## When a camera stops answering
+
+`uvc_close()` waits for the USB transfers to end, but not without a limit. For each stream it gives up
+after [five one-second waits have run out](streaming.md#stop-and-close). For the camera's status
+messages it gives up after about half a second. It also waits for a callback that is still running, and
+that wait has no limit.
+
+If a transfer still hasn't ended, USB may write to its memory later. The library then:
+
+- keeps that memory until your program ends, instead of freeing it
+- keeps the camera claimed, so the driver isn't attached yet
+- leaves the rest to the helper
+
+If this happens often in a program that runs for a long time, restart the program now and then to free
+the memory.
+
+## For maintainers
+
+[Rules for closing a camera](maintainers/usb-teardown.md) lists what the code has to keep so that the
+steps above work.

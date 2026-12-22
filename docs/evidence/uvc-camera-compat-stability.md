@@ -8,8 +8,8 @@ test here, so no result qualifies a camera.
 
 CMake registers the suite from the C files in `tests/`. `.github/workflows/build.yml`
 compares the exact list of 189 names on Ubuntu 22.04 and 24.04 and requires every case to
-pass. [README](../../README.md#getting-and-building-libuvc) has the commands and names
-every case.
+pass. That file has the full list of names. [Testing](../testing.md#run-the-regression-tests)
+has the commands. After a build, `ctest --test-dir build/regression -N` lists every case.
 
 | Group | Cases | File in `tests/` | What it checks |
 |---|---|---|---|
