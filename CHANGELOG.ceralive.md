@@ -203,7 +203,7 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
 
       cmake .. -DLIBUVC_REATTACH_GUARD=OFF
 
-  Thirteen regression cases cover it, four of which really do `SIGKILL` a forked
+  Fifteen regression cases cover it, four of which really do `SIGKILL` a forked
   victim, since a test that calls a cleanup function proves nothing here. CI
   builds and tests the `OFF` variant too.
 
