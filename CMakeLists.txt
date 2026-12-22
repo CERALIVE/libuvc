@@ -474,7 +474,8 @@ if(BUILD_TESTING)
       set_property(TARGET uvc_mjpeg_assertions APPEND_STRING
         PROPERTY LINK_FLAGS " -Wl,--wrap=${seam}")
     endforeach()
-    foreach(case_name pixels geometry broken_input output_size decoder_errors no_memory)
+    foreach(case_name pixels geometry broken_input cut_off odd_pictures
+        output_size decoder_errors no_memory)
       add_test(NAME libuvc.mjpeg.${case_name}
         COMMAND uvc_mjpeg_assertions --case ${case_name})
       # A bound for a hang: each case takes milliseconds.

@@ -38,6 +38,7 @@
 #include "libuvc/libuvc.h"
 #include "libuvc/libuvc_internal.h"
 #include <jpeglib.h>
+#include <jerror.h>
 #include <setjmp.h>
 
 extern uvc_error_t uvc_ensure_frame_size(uvc_frame_t *frame, size_t need_bytes);
@@ -45,12 +46,29 @@ extern uvc_error_t uvc_ensure_frame_size(uvc_frame_t *frame, size_t need_bytes);
 struct error_mgr {
   struct jpeg_error_mgr super;
   jmp_buf jmp;
+  void (*emit_message)(j_common_ptr dinfo, int msg_level); /* libjpeg's own */
+  int no_end; /* the data ran out before an end marker */
 };
 
 static void _error_exit(j_common_ptr dinfo) {
   struct error_mgr *myerr = (struct error_mgr *)dinfo->err;
   (*dinfo->err->output_message)(dinfo);
   longjmp(myerr->jmp, 1);
+}
+
+/* libjpeg only warns when the data of a picture ends early, and makes up the rest.
+   JWRN_HIT_MARKER is that case: a scan ended while its blocks still needed bits.
+   JWRN_JPEG_EOF says that the data has no end marker. The picture can be complete, so
+   uvc_mjpeg_is_cut_off() decides. Other warnings are about oddities that lose nothing,
+   or about damage that leaves the length alone. */
+static void _emit_message(j_common_ptr dinfo, int msg_level) {
+  struct error_mgr *myerr = (struct error_mgr *)dinfo->err;
+
+  (*myerr->emit_message)(dinfo, msg_level);
+  if (myerr->super.msg_code == JWRN_HIT_MARKER)
+    longjmp(myerr->jmp, 1);
+  if (myerr->super.msg_code == JWRN_JPEG_EOF)
+    myerr->no_end = 1;
 }
 
 /* ISO/IEC 10918-1:1993(E) K.3.3. Default Huffman tables used by MJPEG UVC devices
@@ -120,6 +138,36 @@ static void insert_huff_tables(j_decompress_ptr dinfo) {
   COPY_HUFF_TABLE(dinfo, dc_huff_tbl_ptrs[1], dc_chromi);
   COPY_HUFF_TABLE(dinfo, ac_huff_tbl_ptrs[0], ac_lumi);
   COPY_HUFF_TABLE(dinfo, ac_huff_tbl_ptrs[1], ac_chromi);
+}
+
+/* Finds a picture that ended early without a scan running short, once it is decoded. */
+static int uvc_mjpeg_is_cut_off(j_decompress_ptr dinfo) {
+  const int no_end = ((struct error_mgr *)dinfo->err)->no_end;
+  int i, j;
+
+  /* Arithmetic coding may leave out the end of its data, so a decoder takes any missing
+     part for zeros. Only the end marker shows that there was no more. */
+  if (dinfo->arith_code && no_end)
+    return 1;
+
+  /* One scan has every component. The tables below would refuse a lossless picture,
+     which has none. */
+  if (!jpeg_has_multiple_scans(dinfo))
+    return 0;
+
+  for (i = 0; i < dinfo->num_components; ++i) {
+    /* The first scan of a component sets its table. */
+    if (dinfo->comp_info[i].quant_table == NULL)
+      return 1;
+
+    /* 0 for a coefficient that is exact. The standard lets a progressive picture end
+       before that, but it does so with an end marker. */
+    for (j = 0; no_end && dinfo->progressive_mode && j < DCTSIZE2; ++j)
+      if (dinfo->coef_bits[i][j] != 0)
+        return 1;
+  }
+
+  return 0;
 }
 
 /* Every libjpeg error jumps back to the setjmp() here. The decompressor belongs to
@@ -192,6 +240,9 @@ static uvc_error_t uvc_mjpeg_decode(j_decompress_ptr dinfo, uvc_frame_t *in, uvc
     lines_read += num_scanlines;
   }
 
+  if (uvc_mjpeg_is_cut_off(dinfo))
+    return UVC_ERROR_OTHER;
+
   jpeg_finish_decompress(dinfo);
   return UVC_SUCCESS;
 }
@@ -203,6 +254,9 @@ static uvc_error_t uvc_mjpeg_convert(uvc_frame_t *in, uvc_frame_t *out) {
 
   dinfo.err = jpeg_std_error(&jerr.super);
   jerr.super.error_exit = _error_exit;
+  jerr.emit_message = jerr.super.emit_message;
+  jerr.super.emit_message = _emit_message;
+  jerr.no_end = 0;
 
   ret = uvc_mjpeg_decode(&dinfo, in, out);
   jpeg_destroy_decompress(&dinfo);
@@ -221,6 +275,8 @@ static uvc_error_t uvc_mjpeg_ensure_size(uvc_frame_t *in, uvc_frame_t *out,
 
 /** @brief Convert an MJPEG frame to BGR
  * @ingroup frame
+ *
+ * A picture whose data ends early is refused with UVC_ERROR_OTHER.
  *
  * @param in MJPEG frame
  * @param out BGR frame
@@ -247,6 +303,8 @@ uvc_error_t uvc_mjpeg2bgr(uvc_frame_t *in, uvc_frame_t *out) {
 /** @brief Convert an MJPEG frame to RGB
  * @ingroup frame
  *
+ * A picture whose data ends early is refused with UVC_ERROR_OTHER.
+ *
  * @param in MJPEG frame
  * @param out RGB frame
  */
@@ -271,6 +329,8 @@ uvc_error_t uvc_mjpeg2rgb(uvc_frame_t *in, uvc_frame_t *out) {
 
 /** @brief Convert an MJPEG frame to GRAY8
  * @ingroup frame
+ *
+ * A picture whose data ends early is refused with UVC_ERROR_OTHER.
  *
  * @param in MJPEG frame
  * @param out GRAY8 frame
