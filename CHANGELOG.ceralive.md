@@ -116,6 +116,15 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
   same stream handle cleared the count of dropped bytes, so a program that
   restarted it often enough never saw a report. A restart now clears the counts
   of bytes and stalls only after a loss was reported.
+- **A compressed frame larger than the camera's limit is dropped.** An MJPEG,
+  H.264 or H.265 frame that did not fit `dwMaxVideoFrameSize` was published cut
+  off at that size, and the rest could follow as a second frame without a start.
+  Now nothing of it is published, one sequence number is consumed, and stderr
+  names the limit once per stream handle. The eighth one since the stream started
+  or last published a frame reports a lost stream, as the byte limit does. A
+  compressed frame that fills the limit exactly is published at its EOF or at the
+  next change of frame ID, no longer at once. A camera that sends neither gets no
+  compressed frames and is reported lost. Raw formats are unchanged.
 - **A restart of the same stream handle never delivers the end of a frame whose
   start it missed.** Stopping the host does not stop the camera.
 - **A payload size of 0 is no longer replaced by the descriptor's bit rate.**
@@ -133,12 +142,12 @@ Thanks to @drinkcat, who revived upstream and did most of this work.
   `UVC_STREAM_NOTIFY_LOSS` (0x02). Pass it as the flags of
   `uvc_start_streaming()` or `uvc_stream_start()`, and the frame callback is
   also called with a NULL frame, on its usual thread, when a poll would report
-  a loss: the byte limit, eight stalled requests or the end of the last
-  transfer. Reports not yet delivered can merge into one, and stopping or
-  restarting the stream drops them. Check for NULL before reading the frame,
-  and ask another thread to reopen the stream: the callback must not call
-  libuvc. Flags 0 and 1 (the reserved low bit) still deliver only frames, and
-  nothing else in the ABI changes.
+  a loss: the byte limit, eight oversized compressed frames, eight stalled
+  requests or the end of the last transfer. Reports not yet delivered can merge
+  into one, and stopping or restarting the stream drops them. Check for NULL
+  before reading the frame, and ask another thread to reopen the stream: the
+  callback must not call libuvc. Flags 0 and 1 (the reserved low bit) still
+  deliver only frames, and nothing else in the ABI changes.
 
 - **`uvc_get_stream_ctrl_format_size_interval()` requests one exact frame
   interval.** Whole frames per second cannot name 29.97 (333667) or 59.94
