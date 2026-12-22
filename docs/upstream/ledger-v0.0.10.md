@@ -1,7 +1,7 @@
 # Reconciliation with upstream v0.0.10
 
-This file says what happens to every upstream commit when `libuvc/libuvc` v0.0.10
-is merged into this fork, and why. The next sync starts from it.
+This file says what happened to every upstream commit when `libuvc/libuvc` v0.0.10
+was merged into this fork, and why. Every verdict is final. The next sync starts from it.
 
 - Range: `68d07a00e11d1944e27b7295ee69673239c00b4b` (v0.0.7, our base) to
   `0cdcd62f93e4f37bdce5ebd729cd7fcabc402f24` (v0.0.10), 107 commits without merges.
@@ -14,23 +14,28 @@ is merged into this fork, and why. The next sync starts from it.
 | Verdict | Meaning | Commits |
 |---|---|---|
 | taken | Comes in as it is | 43 |
-| taken and adapted | Comes in with changes, or only in part. Some changes arrive in the later steps named in their rows. | 34 |
+| taken and adapted | Comes in with changes, or only in part. Some changes came in the later steps named in their rows. | 34 |
 | ours kept | Our code stays, for the reason given | 7 |
 | dropped | Does not come in | 15 |
 | already ours | We had the same fix before | 8 |
 
-"Finished by" names the pull request that completes the item:
+"Finished by" names the step that completed the item. All steps are merged:
 
-| Step | What it does |
-|---|---|
-| 3 CI gate | Leak check in CI, unused workflows removed |
-| 5 merge | The merge of v0.0.10 itself |
-| 7 payload size | Automatic selection accepts the camera's payload. Explicit requests keep their nonzero ceiling. |
-| 8 probe size | UVC 1.5 probe and commit now use 48 bytes. Decode only complete fields from the reply. |
-| 10 start errors | Return why a stream did not start |
-| 12 MJPEG | MJPEG tests and hardening |
-| 13 warnings | Warnings as errors and a check of the generated code |
-| 14 fuzzing | Fuzz targets for descriptors and payloads |
+| Step | Our pull request | What it did |
+|---|---|---|
+| 3 CI gate | CERALIVE/libuvc#20 | Leak check in CI, unused workflows removed |
+| 5 merge | CERALIVE/libuvc#21 | The merge of v0.0.10 itself |
+| 7 payload size | CERALIVE/libuvc#22 | Automatic selection accepts the camera's payload. Explicit requests keep their nonzero ceiling. |
+| 8 probe size | CERALIVE/libuvc#23 | UVC 1.5 probe and commit use 48 bytes. Only complete fields of the reply are decoded. |
+| 10 start errors | CERALIVE/libuvc#26 | A failed start returns its cause |
+| 12 MJPEG | CERALIVE/libuvc#28 | MJPEG tests and hardening |
+| 13 warnings | CERALIVE/libuvc#29 | Warnings as errors and a check of the generated code |
+| 14 fuzzing | CERALIVE/libuvc#30 | Fuzz targets for descriptors and payloads |
+
+Four more pull requests finish no upstream commit. "Intentionally different from
+upstream" lists what they changed: CERALIVE/libuvc#24 (settings after stop),
+CERALIVE/libuvc#25 (compressed pictures over the limit), CERALIVE/libuvc#27 (memory,
+endpoints and claims) and CERALIVE/libuvc#31 (MJPEG pictures whose data ends early).
 
 ## Upstream commits
 
@@ -51,9 +56,9 @@ is merged into this fork, and why. The next sync starts from it.
 | 8370723a | fix test to use C++ | Reini Urban (@rurban) | #306 (from #287) | taken | Test program only, not built by default (`CMakeLists.txt:25`). Our `src/test.c` is unchanged from the base. | 5 merge |
 | da6a5b43 | cmake: Only require a C++ compiler when building the test | Nicolas Boichat (@drinkcat) | #306 | taken | Keeps the C++ compiler optional for a normal build. | 5 merge |
 | e388a7a8 | CMakeLists.txt: Downgrade WARNING to STATUS when JPEG disabled | Nicolas Boichat (@drinkcat) | #306 | taken | Message level only. | 5 merge |
-| 53982ebb | ci: Replace Travis CI with GitHub Actions | Nicolas Boichat (@drinkcat) | #304 | dropped | Our own workflow stays (`.github/workflows/build.yml:1-14`). Step 3 already deleted `.travis.yml` (`3a5ecc2`). | 3 CI gate, 5 merge |
+| 53982ebb | ci: Replace Travis CI with GitHub Actions | Nicolas Boichat (@drinkcat) | #304 | dropped | Our own workflow stays (`.github/workflows/build.yml:1-14`). Step 3 deleted `.travis.yml` (`3a5ecc2`). | 3 CI gate, 5 merge |
 | d067bcac | ci: Update pinned actions in website workflow | Nicolas Boichat (@drinkcat) | #304 | dropped | Step 3 deleted `.github/workflows/web.yml` (`3a5ecc2`). Upstream changed its action versions, so the merge reports a modify/delete conflict. Keep it deleted. | 3 CI gate, 5 merge |
-| 77ec3494 | ci: Expand build matrix over library type and JPEG support | Nicolas Boichat (@drinkcat) | #304 | taken and adapted | The clang build becomes our `clang` job and the JPEG-off build is added by step 12. The rest of the matrix is not taken. | 5 merge, 12 MJPEG |
+| 77ec3494 | ci: Expand build matrix over library type and JPEG support | Nicolas Boichat (@drinkcat) | #304 | taken and adapted | The clang build became our `clang` job, and step 12 added the JPEG-off build. The rest of the matrix is not taken. | 5 merge, 12 MJPEG |
 | d56f2366 | ci: Build on macOS | Nicolas Boichat (@drinkcat) | #304 | dropped | macOS is not a platform we ship. | 5 merge |
 | 139114cb | ci: Build with CMake 4 | Nicolas Boichat (@drinkcat) | #304 | dropped | The 3.21 minimum removes the reason for the job. Our builds need `CMAKE_POLICY_VERSION_MINIMUM` only because of 3.1 (`.github/workflows/build.yml:67`). | 5 merge |
 | e1b04b6b | ci: Cover DISABLE_JPEG | Nicolas Boichat (@drinkcat) | #304 | taken and adapted | Our JPEG-off build uses `DISABLE_JPEG`. | 12 MJPEG |
@@ -64,14 +69,14 @@ is merged into this fork, and why. The next sync starts from it.
 | 061348cf | frame-mjpeg: Chain the BGR colour space onto the existing else-if | Nicolas Boichat (@drinkcat) | #318 | taken | Without it, `b09bc9a6` makes `uvc_mjpeg2rgb()` fail for every frame. | 5 merge, 12 MJPEG |
 | 53d753ad | frame-mjpeg: Compute frame sizes in size_t | Nicolas Boichat (@drinkcat) | #318 | taken and adapted | Ours multiplied in 32 bits (`src/frame-mjpeg.c:184`, `src/frame-mjpeg.c:209`). The product can still wrap, most easily where `size_t` has 32 bits, so ours checks it first. | 5 merge, 12 MJPEG |
 | 98b8ef86 | ctrl-gen: fix script to run on Python 3 and PyYAML 6 | Nicolas Boichat (@drinkcat) | #305 | taken | Our copy still needs Python 2 (`src/ctrl-gen.py:276-277`). | 5 merge |
-| 3a61c0d7 | ci: Check the generated control accessors are up to date | Nicolas Boichat (@drinkcat) | #305 | taken and adapted | The check is added to our own workflow. | 13 warnings |
-| 04ce1984 | ci: Guard the libuvc.h marker extraction | Nicolas Boichat (@drinkcat) | #305 | taken and adapted | The marker check goes with `3a61c0d7`. Our header has one marker pair (`include/libuvc/libuvc.h:675`, `include/libuvc/libuvc.h:795`). | 13 warnings |
+| 3a61c0d7 | ci: Check the generated control accessors are up to date | Nicolas Boichat (@drinkcat) | #305 | taken and adapted | Our own workflow runs the check, `tests/check-controls.sh`. | 13 warnings |
+| 04ce1984 | ci: Guard the libuvc.h marker extraction | Nicolas Boichat (@drinkcat) | #305 | taken and adapted | The marker check came with `3a61c0d7`. Our header has one marker pair (`include/libuvc/libuvc.h:675`, `include/libuvc/libuvc.h:795`). | 13 warnings |
 | 8b810b08 | example: Print data_bytes with %zu | Nicolas Boichat (@drinkcat) | #321 | taken | Example program only. | 5 merge |
 | 47b19e7c | ci: Build for Android | Nicolas Boichat (@drinkcat) | #321 | dropped | Android is not a platform we ship. | 5 merge |
 | 2dc815ec | Remove Check for dwMaxPayloadTransferSize in _uvc_stream_params_negotiated Function | soonwon jang (@soonwonjang) | #292 | taken and adapted | `_uvc_probe_exchange` accepts a larger payload only for automatic selection or an unknown ceiling. Failed or sub-26-byte GET_MAX replies leave no stale ceiling. Format, frame and transfer errors still matter (`tests/negotiation_assertions.c`, `payload_commit_*`). Also reported in #282 by @fbzhong. | 7 payload size |
 | 8ab29757 | Fix warnings reported by -Wall | Nicolas Boichat (@drinkcat) | #311 | taken and adapted | Takes the `src/diag.c` and `src/example.c` parts. Ours already compares with `UVC_SUCCESS` (`src/stream.c:1812`). | 5 merge |
 | ca3e81db | cmake: Add options to enable warnings and warnings-as-errors | Nicolas Boichat (@drinkcat) | #311 | taken | Both options come in. Warnings stay non-fatal for users. | 5 merge |
-| 5c7884e1 | ci: Build with -Wall -Werror | Nicolas Boichat (@drinkcat) | #311 | taken and adapted | Becomes our own `warnings` job. | 13 warnings |
+| 5c7884e1 | ci: Build with -Wall -Werror | Nicolas Boichat (@drinkcat) | #311 | taken and adapted | Became our own `warnings` job. | 13 warnings |
 | aa0c7891 | test: add bounds-checking tests for the frame converters | Nicolas Boichat (@drinkcat) | #309 | taken and adapted | `test/` is built only with the new `LIBUVC_BUILD_GTEST`, because `BUILD_TESTING` already builds our C suite (`CMakeLists.txt:26`). `ENABLE_SANITIZERS` is not taken: `LIBUVC_SANITIZE` does this (`CMakeLists.txt:35-55`). | 5 merge |
 | 3f2d3275 | ci: Run the frame converter unit tests | Nicolas Boichat (@drinkcat) | #309 | taken and adapted | The tests run in our `clang` job. | 5 merge |
 | 03239b2f | fix out-of-bounds access in uvc_yuyv2bgr() and uvc_yuyv2bgr() | r00t (@r00t-) | #309 (from #211) | taken | Our `src/frame.c` is unchanged from the base. | 5 merge |
@@ -82,10 +87,10 @@ is merged into this fork, and why. The next sync starts from it.
 | 77cf2d6e | task #239: Publish uvc_frame_format_for_guid() | Damijan Skvarc (@damijans) | #314 (from #224) | taken | Makes our static function public (`src/stream.c:179`). | 5 merge |
 | 0937f152 | stream: Complete the I420 & NV21 format support | Nicolas Boichat (@drinkcat) | #314 | taken and adapted | The row length goes into our `_uvc_populate_frame()`, with the size and even-dimension checks NV12 already has (`src/stream.c:1951-1957`). Stream start refuses an odd width or height. | 5 merge |
 | 9352b075 | Task #238: Missing information about compliance to UVC standard | Damijan Skvarc (@damijans) | #319 (from #224) | taken | New function only. | 5 merge |
-| d4b7819d | device: Replace the never-populated bcdUVC field with reserved padding | Nicolas Boichat (@drinkcat) | #319 | ours kept | The field keeps the name `bcdUVC` (`include/libuvc/libuvc.h:443-444`), so programs that use it still compile. Its comment will say that it is never filled. Merges without a conflict: restore ours, and remove the two new comments in `src/device.c` that call the field reserved. | 5 merge |
+| d4b7819d | device: Replace the never-populated bcdUVC field with reserved padding | Nicolas Boichat (@drinkcat) | #319 | ours kept | The field keeps the name `bcdUVC` (`include/libuvc/libuvc.h:443-444`), so programs that use it still compile. Its comment says that it is never filled. Merges without a conflict: restore ours, and remove the two new comments in `src/device.c` that call the field reserved. | 5 merge |
 | b0598708 | device: Rename uvc_get_uvc_compliance() to uvc_get_spec_version() | Nicolas Boichat (@drinkcat) | #319 | taken and adapted | The new name is taken. Its comment on the `reserved` field is not, because `d4b7819d` is not. | 5 merge |
 | 8f02b4fa | changelog: Add the 0.0.8 entry, bump the project version | Nicolas Boichat (@drinkcat) | #324 | taken | `changelog.txt` entry. The version ends at 0.0.10. | 5 merge |
-| e7685680 | stream: Fail uvc_stream_start() if no transfer can be submitted | Nicolas Boichat (@drinkcat) | #328 | taken and adapted | Ours already fails such a start and cleans up (`src/stream.c:1818-1826`). It now returns the libusb cause instead of always `UVC_ERROR_IO`, translated by `start_error()`. Upstream's cleanup through `uvc_stream_stop()` is not taken. | 10 start errors |
+| e7685680 | stream: Fail uvc_stream_start() if no transfer can be submitted | Nicolas Boichat (@drinkcat) | #328 | taken and adapted | Ours already fails such a start and cleans up (`src/stream.c:1818-1826`). It now returns the libusb cause instead of always `UVC_ERROR_IO`, translated by `start_error()`. Upstream's cleanup through `uvc_stream_stop()` is not taken. Reported in #299 by @ChienliWang and in #326 by @Jobians. | 10 start errors |
 | eb48fdbf | stream: Make packets per isochronous transfer configurable | Nicolas Boichat (@drinkcat) | #327 | taken and adapted | `LIBUVC_PACKETS_PER_TRANSFER_MAX` replaces our fixed 32 (`src/stream.c:1720-1721`) and refuses values outside 1 to 32. Our rounding stays (`src/stream.c:1717`). The CMake variable for `LIBUVC_NUM_TRANSFER_BUFS` is not taken: storage is fixed (`include/libuvc/libuvc_internal.h:309`) and the count is set at run time (`src/stream.c:1551`). The merge also describes that variable in `README.md` without a conflict: remove that text. | 5 merge |
 | 59550983 | test: add descriptor parser tests and a libFuzzer target | Nicolas Boichat (@drinkcat) | #316 | taken and adapted | Tests and fuzz target call our parser signatures (`src/device.c:1457-1460`, `src/device.c:1503-1505`). | 5 merge, 14 fuzzing |
 | 98c61878 | device: Let uvc_scan_control() run without a device handle | Nicolas Boichat (@drinkcat) | #316 | taken and adapted | The missing-handle check comes in. Because `7a000a65` is not taken, the call at `src/device.c:1245` must also pass no device when there is no handle. The merged comment above `uvc_scan_control()` says that nothing below needs a device. That wording is from `7a000a65` and is untrue with our signatures: use the comment of this commit. | 5 merge |
@@ -93,14 +98,14 @@ is merged into this fork, and why. The next sync starts from it.
 | a66f6c3b | fuzz: Correct the input size limit and its rationale | Nicolas Boichat (@drinkcat) | #316 | taken | Fuzz target only. | 14 fuzzing |
 | 35cfc93e | fuzz: Share one configuration between the two entry points | Nicolas Boichat (@drinkcat) | #316 | taken | Fuzz target only. | 14 fuzzing |
 | 665ac2ad | device: Bounds-check the descriptor parsers | Nicolas Boichat (@drinkcat) | #316 | taken and adapted | Only the check for blocks shorter than 3 bytes in `uvc_parse_vc()` is new to us (`src/device.c:1466`). We add the same check to `uvc_parse_vs()` (`src/device.c:1965`), which upstream does not have. Our other length checks stay (`3d19246`, `ada082b`, `0179b3f`). "Intentionally different from upstream" lists where they differ. Upstream's moved allocation in `uvc_parse_vc_extension_unit()` merges without a conflict, with two checks we already have, and must be removed. Otherwise every extension unit is allocated twice and the first copy leaks (ours: `src/device.c:1429-1438`). | 5 merge |
-| 3808d360 | ci: Fuzz nightly | Nicolas Boichat (@drinkcat) | #316 | taken and adapted | Upstream's file is not taken. Step 14 adds our own nightly workflow. | 14 fuzzing |
+| 3808d360 | ci: Fuzz nightly | Nicolas Boichat (@drinkcat) | #316 | taken and adapted | Upstream's file is not taken. Step 14 added our own nightly workflow, `.github/workflows/fuzz.yml`. | 14 fuzzing |
 | 051eeb64 | stream: Bounds-check the payload header | Nicolas Boichat (@drinkcat) | #317 | taken and adapted | Takes the overflow-safe subtraction in the metadata limit (`src/stream.c:1167-1168`) and the fuzz target. The image limit (`src/stream.c:1177-1178`) compares with the space left instead, because a compressed picture that crosses it is dropped. A short header still fails the whole picture (`src/stream.c:1097-1116`). | 5 merge, 14 fuzzing |
 | 45aa563d | device: Free the selector unit descriptors | Nicolas Boichat (@drinkcat) | #317 | already ours | `12f7bf4`, `src/device.c:519-522`. Both copies merge without a conflict and do not compile: remove one. | 5 merge |
 | 97bbfb4e | ci: Make UndefinedBehaviorSanitizer actually fail the build | Nicolas Boichat (@drinkcat) | #317 | taken and adapted | Undefined behavior already fails our tests (`78b016e`, `CMakeLists.txt:46`). Step 3 enabled leak detection in our own job (`3a5ecc2`, `.github/workflows/build.yml:418`). | 3 CI gate |
 | 15be22ca | test: check converter output against reference images | Nicolas Boichat (@drinkcat) | #323 | taken | Test only. | 5 merge |
 | 554cdf96 | test: add MJPEG decoder tests | Nicolas Boichat (@drinkcat) | #323 | taken | Test only. Step 12 also covers these cases in our C suite. | 5 merge, 12 MJPEG |
 | 4e48e690 | frame-mjpeg: Reject a JPEG that does not match the frame geometry | Nicolas Boichat (@drinkcat) | #323 | taken and adapted | Ours decoded as many rows as the JPEG has, whatever the frame size (`src/frame-mjpeg.c:157-163`). The check now comes before `jpeg_start_decompress()`, which reads all of a progressive picture into memory. | 5 merge, 12 MJPEG |
-| 06cc37a2 | cmake: Only link liblog for UVC debugging on Android | Nicolas Boichat (@drinkcat) | #329 | taken and adapted | Ours looks for Android's log library everywhere (`CMakeLists.txt:159-173`). The debug build goes into our own workflow. | 5 merge, 13 warnings |
+| 06cc37a2 | cmake: Only link liblog for UVC debugging on Android | Nicolas Boichat (@drinkcat) | #329 | taken and adapted | Ours looks for Android's log library everywhere (`CMakeLists.txt:159-173`). Our `warnings` job has the debug build. | 5 merge, 13 warnings |
 | 17a8cc96 | Rename DW_TO_INT to DW_TO_UINT32 and fix signed shift UB | Nicolas Boichat (@drinkcat) | #331 | taken and adapted | The shift is already fixed (`fd6faba`, `include/libuvc/libuvc_internal.h:20`). The new name is taken, our own call sites are renamed, also in `tests/` (`tests/negotiation_assertions.c:446`), and the old name is removed. It also makes `SW_TO_SHORT` cast to an unsigned 16-bit value: take that too. Our callers pass unsigned bytes, so no value changes. | 5 merge |
 | 56f42075 | ci: Install GoogleTest in the fuzz job | Nicolas Boichat (@drinkcat) | #331 | dropped | Upstream's fuzz workflow is not taken. Ours installs GoogleTest itself. | 5 merge |
 | d8879f24 | stream: Fix spacing in the UVC 1.1 clock frequency calls | Nicolas Boichat (@drinkcat) | #331 | taken and adapted | Spacing only. Ours has one of the two lines (`src/stream.c:232`). | 5 merge |
@@ -141,7 +146,7 @@ is merged into this fork, and why. The next sync starts from it.
 | 426492d8 | ctrl-gen: Fail typed controls on short transfers and missing units | Nicolas Boichat (@drinkcat) | #368 | taken | Ours crashes when the unit is missing (`src/ctrl-gen.c:757`) and returns a short answer as a positive number (`src/ctrl-gen.c:767`). First reported in #85 by @avilleret. | 5 merge |
 | 7c61c8f6 | ctrl: Fail uvc_get_ctrl_len() and uvc_set_power_mode() on short transfers | Nicolas Boichat (@drinkcat) | #368 | taken | Ours accepts a short answer (`src/ctrl.c:71-74`, `src/ctrl.c:159-162`). | 5 merge |
 | 71ec3388 | device: Find VideoStreaming descriptors placed after the endpoint | Will Rouesnel (@wrouesnel) | #371 | taken and adapted | The fallback goes after our lookup by interface number (`src/device.c:1522-1537`). Its variable `ep` is declared in a conflict: keep it next to our `i`. | 5 merge |
-| ca424694 | bug #227: After reopening the same uvc device streaming does not work any more | Damijan Skvarc (@damijans) | #370 (from #224) | already ours | `7ae3f8e` by Paul Golmann, `src/init.c:186-191`. | 5 merge |
+| ca424694 | bug #227: After reopening the same uvc device streaming does not work any more | Damijan Skvarc (@damijans) | #370 (from #224) | already ours | `7ae3f8e` by Paul Golmann (@pjeweb), `src/init.c:186-191`. | 5 merge |
 | 653f8be1 | changelog: Add the 0.0.10 entry, bump the project version | Nicolas Boichat (@drinkcat) | #374 | taken | `changelog.txt` entry and version 0.0.10. The library name stays `libuvc.so.0`. | 5 merge |
 
 ## Merged without a conflict, but wrong for us
@@ -273,14 +278,14 @@ Git does not offer a dropped change again. Check every row here at the next sync
 | MJPEG in both printed listings | Flags. | Bits per pixel. | `8c2a7624` |
 | MJPEG picture of the wrong size | Refused before libjpeg starts on it. | Refused after that, when a progressive picture is already in memory for the size it claims. | `4e48e690` |
 | MJPEG output size that does not fit in `size_t` | `UVC_ERROR_NO_MEM`. The decoder also compares the buffer with the rows. | The product wraps, and a buffer that is too small can pass. | `53d753ad` |
-| MJPEG picture whose data ends early | `UVC_ERROR_OTHER` when a scan runs short, a component has no scan, or an end marker is missing and more could have followed. A complete picture without an end marker converts. | Converted, with the missing part made up. `TruncatedInputStaysInBounds` in `test/test_frame_mjpeg.cc` describes that but checks only the bounds. | none |
+| MJPEG picture whose data ends early | `UVC_ERROR_OTHER` when a scan runs short, a component has no scan, or an end marker is missing and more could have followed. A complete picture that lacks only its end marker converts, with three exceptions that are refused: arithmetic coding, lossless in several scans, and a progressive picture that stops before full precision. | Converted, with the missing part made up. `TruncatedInputStaysInBounds` in `test/test_frame_mjpeg.cc` describes that but checks only the bounds. | none |
 | The libjpeg decompressor | Belongs to `uvc_mjpeg_convert()`, which destroys it in one place. `uvc_mjpeg_decode()` calls `setjmp()`. | A local variable of the function that calls `setjmp()`, so it has no defined value after an error. | none |
 | Rate 0, or a step of 0, on an interval range | Skip rate 0. With step 0 only the minimum interval matches. If a range was passed over and no other frame matches, return `UVC_ERROR_INVALID_PARAM` (`src/stream.c:547-559`, `src/stream.c:585-589`, `src/stream.c:603`). | Rate 0 takes the shortest interval. A step of 0 allows the whole range. | `8e89bb09` |
 | Clock after a probe | Always from the VideoControl header (`src/stream.c:277-279`). | From the camera's probe answer. | `cf5b46df` |
 | Larger committed payload | Automatic selection accepts it for the same format and frame. Direct probes and exact intervals reject increases above a nonzero proposal. Start still checks isochronous capacity before allocating transfers. | Always accepted. | `2dc815ec` |
 | Failed probe transfer | The error is returned (`src/stream.c:802-809`). | Ignored. | none |
 | Short probe reply | `uvc_query_stream_ctrl()` refuses 1 to 25 bytes with `UVC_ERROR_IO` and leaves the settings as they were. With 26 to 33 bytes the UVC 1.1 fields keep their values. | Decoded whatever its length. Bytes that did not arrive read as 0. | `cf5b46df` |
-| Stream settings after stop | On success, `uvc_stream_ctrl()` takes the polling lock before replacing buffers and storing the settings. It drops the pending frame even if the size stays the same. `uvc_stream_get_current_ctrl()` reads the settings under the same lock. | Stores and reads the settings without the polling lock. Does not replace buffers or drop the pending frame. | `ba936dc2` |
+| Stream settings after stop | On success, `uvc_stream_ctrl()` takes the polling lock before replacing buffers and storing the settings. It drops the unread frame even if the size stays the same. `uvc_stream_get_current_ctrl()` reads the settings under the same lock. | Stores and reads the settings without the polling lock. Does not replace buffers or drop the unread frame. | `ba936dc2` |
 | Payload header that is short or reports an error | The whole picture is dropped (`src/stream.c:1097-1116`, `src/stream.c:1133-1138`). | Only that payload is dropped. | `051eeb64`, `8ec3dc0c` |
 | Compressed picture larger than `dwMaxVideoFrameSize` | Dropped as a whole. The eighth since the start or the last published picture reports the stream lost. A picture that fills the limit ends at its EOF or the next frame ID. | Cut off at the limit and published there. The rest can follow as a second picture. | none |
 | Payload size of 0 at start | Refused (`src/stream.c:1610-1611`). | The first setting with bandwidth is used. | `38a143fb` |

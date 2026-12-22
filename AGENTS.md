@@ -76,7 +76,7 @@ Upstream's suite: [README](README.md#upstreams-test-suite); it needs clang and G
 | What each upstream commit became, deliberate differences, next sync | [Upstream ledger](docs/upstream/ledger-v0.0.10.md) |
 | USB teardown, quarantine and reattach | [README device teardown contract](README.md#device-teardown-contract) |
 | Regression scope | [Compatibility evidence](docs/evidence/uvc-camera-compat-stability.md) |
-| Changes from the fork base | [CHANGELOG.ceralive.md](CHANGELOG.ceralive.md) |
+| Changes, changed test expectations, unqualified cameras | [CHANGELOG.ceralive.md](CHANGELOG.ceralive.md) |
 | Shared-library version and build options | `CMakeLists.txt` |
 | Exact test inventory and sanitizer gate | `.github/workflows/build.yml` |
 | Fuzz targets, input format and saved inputs | [test/fuzz/README.md](test/fuzz/README.md) |
