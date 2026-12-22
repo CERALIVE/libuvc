@@ -37,8 +37,9 @@ To run one group, filter by name:
 ctest --test-dir build/regression --output-on-failure -R '^libuvc\.frame\.'
 ```
 
-To check that your build has every test that CI expects, compare the count with the number in the
-workflow file. This is optional and also needs `jq`:
+You can compare the number of tests in your build with the number in the workflow file. This is optional
+and also needs `jq`. It applies to the default configuration, with MJPEG decoding and the recovery helper
+turned on:
 
 ```sh
 expected=$(grep -m1 -oE 'length == [0-9]+' .github/workflows/build.yml | grep -oE '[0-9]+')
@@ -46,7 +47,7 @@ ctest --test-dir build/regression --show-only=json-v1 \
   | jq -e --argjson expected "$expected" '.tests | length == $expected'
 ```
 
-It prints `true` if they match.
+It prints `true` if the numbers match. That doesn't prove that the names match. CI compares those too.
 
 | Group | What it checks |
 |---|---|

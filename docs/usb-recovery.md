@@ -67,7 +67,7 @@ If the camera hasn't come back, unplug it and plug it in again.
 cmake -S . -B build -DLIBUVC_REATTACH_GUARD=OFF
 ```
 
-The library still gives the camera back after a normal close and after a failed claim.
+The library still tries to give the camera back after a normal close and after a failed claim.
 
 ## When a camera stops answering
 

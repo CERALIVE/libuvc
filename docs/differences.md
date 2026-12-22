@@ -77,10 +77,14 @@ no physical camera has been qualified with this version yet. The
 ### Payload limit that you set
 
 - **Upstream:** accepts a camera's answer that is larger than the payload size you asked for.
-- **This fork:** `uvc_probe_stream_ctrl()` refuses it. The exact frame rate function refuses an answer
-  above the maximum that the camera itself gave. Normal mode selection accepts a larger answer.
-- **For live streaming:** if you limit the payload with `uvc_probe_stream_ctrl()` to save USB bandwidth, for example with several
-  cameras on one USB controller, you find out that the camera wants more before you start.
+- **This fork:** `uvc_probe_stream_ctrl()` refuses it if the size you asked for isn't 0. The exact frame
+  rate function refuses an answer above the maximum that the camera itself gave, if that isn't 0. A 0
+  means that the limit is unknown, and these functions then don't refuse an answer for its size. Normal
+  mode selection accepts a larger answer. Starting the stream can still fail if there isn't enough USB
+  bandwidth.
+- **For live streaming:** you can limit the payload with `uvc_probe_stream_ctrl()` to save USB bandwidth,
+  for example with several cameras on one USB controller. If the camera answers with more, you get an
+  error before you start.
 
 ### Camera clock in UVC 1.1 and 1.5
 
@@ -142,7 +146,7 @@ no physical camera has been qualified with this version yet. The
 
 | Situation | Upstream | This fork | For live streaming |
 |---|---|---|---|
-| Interface numbers with gaps | Uses the number as a position, so the wrong interface can be read | Looks the interface up by its number | Such a camera isn't refused or misread because of its numbering |
+| Gaps within interface numbers 0 to 31 | Uses the number as a position, so the wrong interface can be read | Looks the interface up by its number. Higher numbers are refused | A gap in that range alone doesn't make the library refuse or misread the camera |
 | Broken still image description | Refuses the camera | Ignores it | A fault in a photo feature doesn't cost you the video |
 | Missing maximum frame size or default rate in the camera's description | Keeps the empty value | Works out a value from the other fields where it can | A camera that leaves out the frame size can still get a frame buffer |
 | Out of memory while searching for or opening a camera | Often not checked, so it can crash | Returns `UVC_ERROR_NO_MEM` | Your program can handle the error and keep its other streams |

@@ -23,7 +23,8 @@ carries a few flags:
 - an **error** flag, set when the camera had a problem
 
 A **USB transfer** is something else: it's one request from the library to the USB system to fetch
-data. The library keeps many of them waiting. A bulk transfer fetches one payload. An isochronous
+data. The library keeps many of them waiting. A bulk transfer normally fetches one payload, but
+after a transfer was cut short, the next ones may not line up with payloads. An isochronous
 transfer fetches a group of packets, and each packet holds one payload.
 
 Payloads travel in one of these two ways. **Bulk** transfers are repeated by USB if they fail, and
