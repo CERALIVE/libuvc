@@ -50,12 +50,13 @@ CeraLive changes on top of upstream:
    requests 29.97 or 59.94 frames per second by its descriptor interval
    (additive). See "Exact frame intervals" below.
 
-6. **Only whole frames are published**: a frame with a lost payload, and a
-   compressed frame larger than the camera's own limit, are dropped. A stream that
-   keeps losing data is reported as lost. See "Frame delivery" below.
+6. **Frames with a detected loss are dropped**: a frame with a payload that the library
+   sees was lost or damaged, and a compressed frame larger than the camera's own limit. A
+   raw frame that is only short is still published, padded with zeros. A stream that keeps
+   losing data is reported as lost. See "Frame delivery" below.
 
-7. **MJPEG pictures that are cut off are refused**: upstream converts them and makes
-   up the missing part. See "MJPEG conversion" below.
+7. **MJPEG pictures whose data ends early are not converted**: upstream converts them
+   and makes up the missing part. See "MJPEG conversion" below.
 
 No physical camera has been qualified with this version yet. `CHANGELOG.ceralive.md`
 says what to check.
@@ -482,10 +483,10 @@ libjpeg can't decode and for a picture whose data ends early, and `UVC_ERROR_NO_
 the output doesn't fit. `uvc_any2rgb()` and `uvc_any2bgr()` call the first two. After an
 error, don't use the output: part of the picture may have been written.
 
-A complete picture without an end marker converts if it uses Huffman coding and is not
-lossless in several scans. Without that marker, arithmetic-coded pictures, lossless
-pictures in several scans and progressive pictures that stop before full precision are
-refused, even if nothing is missing: the decoder can't tell. The `cut_off`,
+A complete picture that lacks only its end marker converts, with three exceptions:
+arithmetic-coded pictures, lossless pictures in several scans and progressive pictures
+that stop before full precision. These are refused, because the decoder can't tell
+whether something is missing. The `cut_off`,
 `broken_input` and `odd_pictures` cases cover this, except for lossless pictures, which
 no test covers.
 

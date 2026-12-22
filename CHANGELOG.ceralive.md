@@ -25,23 +25,25 @@ the details follow from "Merged upstream v0.0.10" on.
 
 ### What changes for camera users
 
-- **Cameras that were refused can open:** UVC 1.5 cameras with an encoding unit, cameras
-  that list their streaming descriptors after the endpoint, cameras whose interface
-  numbers have gaps, and cameras that ask for a larger payload than they first offered.
+- **Four things no longer make the library refuse a camera:** an encoding unit in a UVC
+  1.5 camera, streaming descriptors listed after the endpoint, gaps in the interface
+  numbers, and a larger payload than the camera first offered.
 - **UVC 1.5 cameras get the longer setup request of their specification,** 48 bytes. There
   is no second try with 34 bytes, so a camera that refuses 48 can't be set up.
 - **Damaged pictures are left out.** If the library sees that part of a picture was lost,
   it does not deliver that picture.
 - **A compressed picture larger than the camera's own limit is dropped whole.** A camera
   that states its limit too low loses every larger picture. A message on stderr names the
-  limit.
+  limit, but not for each of those pictures.
 - **A compressed camera that marks neither the end of a picture nor the start of the next
-  one delivers nothing,** and its stream is reported lost.
-- **A camera that can't start says why,** for example unplugged, busy or not permitted.
-  A running stream that keeps losing data, keeps stalling or has lost its last transfer is
+  one delivers nothing.** Its stream is reported lost once enough data has gone by.
+- **A refused start can name its cause,** for example unplugged, busy or not permitted. A
+  running stream that keeps losing data, keeps stalling or has lost its last transfer is
   reported as lost. A camera that just sends nothing is not.
-- **On Linux, the system gets its camera driver back** after a normal close, after a failed
-  claim, and, with the default build options, after the program was killed.
+- **On Linux, the library tries to give the system its camera driver back** after a normal
+  close and after a failed claim. With the default build options, a helper also tries after
+  the program was killed. This can fail: the helper needs to open the camera again, and it
+  gives up on an interface that stays busy.
 
 ### What changes for the capture plugin and other programs
 
@@ -49,18 +51,23 @@ the details follow from "Merged upstream v0.0.10" on.
   that names 0.0.7 has to change. H.264 is still 8 and H.265 still 9.
 - libusb 1.0.21 or newer is required, and CMake 3.21 or newer to build.
 - `uvc_stream_start()` and `uvc_start_streaming()` return the cause of a refused first
-  request, not always `UVC_ERROR_IO`. Treat every negative value as a failure.
+  request, or `UVC_ERROR_OTHER` for one that has no code of its own. It was always
+  `UVC_ERROR_IO`. Treat every negative value as a failure.
 - `uvc_open()`, `uvc_init()` and the camera searches can return `UVC_ERROR_NO_MEM`. A search
   that runs out of memory no longer looks like "no camera".
-- A typed control returns `UVC_ERROR_NOT_SUPPORTED` if the camera lacks the unit, and
-  `UVC_ERROR_IO` for an empty or short answer. Code that took an empty answer for success
+- A typed control returns `UVC_ERROR_NOT_SUPPORTED` if the camera lacks the unit or
+  terminal, and `UVC_ERROR_IO` for an empty or short answer. Code that took an empty answer for success
   now sees an error.
 - `uvc_get_stream_ctrl_format_size()` accepts a larger payload from the camera.
-  `uvc_probe_stream_ctrl()` still refuses one above the size it was given.
+  `uvc_probe_stream_ctrl()` still refuses one above the size it was given, unless that size
+  is 0, which means that the limit is unknown.
 - `uvc_get_stream_ctrl_format_size()` returns the claim's error if another program holds the
-  camera, and `UVC_ERROR_INVALID_PARAM` for a rate that an interval range can't answer.
-- A frame callback still receives only frames. A program that wants to hear about a lost
-  stream has to pass `UVC_STREAM_NOTIFY_LOSS` and then accept a NULL frame.
+  camera. If no other frame can serve the rate, it returns `UVC_ERROR_INVALID_PARAM` for a
+  rate of 0 with an interval range. It does the same if the range has a step of 0 and the
+  rate's interval is above its minimum, up to its maximum. A rate outside the range still
+  gives `UVC_ERROR_INVALID_MODE`.
+- By default, a frame callback still receives only frames. A program that wants to hear
+  about a lost stream has to pass `UVC_STREAM_NOTIFY_LOSS` and then accept a NULL frame.
 - The MJPEG converters return `UVC_ERROR_OTHER` for a picture that is cut off. A program
   that doesn't convert MJPEG is not affected.
 - The internal parsers that tests call, such as `uvc_scan_streaming()`, keep their
@@ -180,11 +187,10 @@ What stays different from upstream 0.0.10:
   sizes, the decoder then wrote past the end of the buffer.
 - **An MJPEG picture whose data ends early is refused** with `UVC_ERROR_OTHER`.
   Upstream converts it and makes up the missing part. A complete picture that lacks only
-  its end marker still converts if it uses Huffman coding and is not lossless in several
-  scans. Without that marker, three kinds are refused even if nothing is missing, because
-  the decoder can't tell: arithmetic-coded pictures, lossless ones in several scans, and
-  progressive ones that stop before full precision. Extra bytes before the end marker,
-  wrong restart numbers and odd headers still convert.
+  its end marker still converts, with three exceptions. These are refused because the
+  decoder can't tell whether something is missing: arithmetic-coded pictures, lossless ones
+  in several scans, and progressive ones that stop before full precision. The extra bytes,
+  wrong restart numbers and odd headers in `mjpeg.odd_pictures` still convert.
 - Upstream's tests are built with `LIBUVC_BUILD_GTEST`, not `BUILD_TESTING`, and
   sanitizers with `LIBUVC_SANITIZE`, not `ENABLE_SANITIZERS`. The number of transfers
   is set at run time, not by CMake. The Android example is left out.

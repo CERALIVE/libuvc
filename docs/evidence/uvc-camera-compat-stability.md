@@ -23,7 +23,7 @@ every case.
 | status | 2 | `status_assertions.c` | Status reports |
 | teardown | 11 | `teardown_assertions.c` | The order of a close, and handles that must be kept |
 | claim | 2 | `reattach_guard_assertions.c` | A driver that is still owed after a failed claim |
-| reattach | 12 | `reattach_guard_assertions.c` | The helper that gives the driver back |
+| reattach | 12 | `reattach_guard_assertions.c` | The helper that tries to give the driver back |
 | race | 1 | `status_race_assertions.c` | Close against the status callback |
 | event_thread | 3 | `event_thread_assertions.c` | Start and end of the event thread |
 
@@ -35,11 +35,11 @@ The same suite runs with these changes:
 | `DISABLE_JPEG=ON` | 181 |
 | AddressSanitizer with leak detection | 190, with `libuvc.sanitizer.leak_is_reported` |
 | UndefinedBehaviorSanitizer | 189 |
-| ThreadSanitizer | The cases that use more than one thread, by name filter |
+| ThreadSanitizer | Selected cases: the `teardown`, `race`, `reattach` and `event_thread` groups, and `frame.resize_poll`, `frame.mode_poll` and `frame.current_ctrl` |
 
 Upstream's GoogleTest suite in `test/` runs with Clang and two sanitizers. That job also
 replays the saved inputs of both fuzz targets, and `.github/workflows/fuzz.yml` fuzzes them
-every night.
+on a nightly schedule.
 
 ### Recorded red runs
 
