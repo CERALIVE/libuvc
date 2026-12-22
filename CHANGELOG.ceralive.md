@@ -51,8 +51,8 @@ the details follow from "Merged upstream v0.0.10" on.
   that names 0.0.7 has to change. H.264 is still 8 and H.265 still 9.
 - libusb 1.0.21 or newer is required, and CMake 3.21 or newer to build.
 - `uvc_stream_start()` and `uvc_start_streaming()` return the cause of a refused first
-  request, or `UVC_ERROR_OTHER` for one that has no code of its own. It was always
-  `UVC_ERROR_IO`. Treat every negative value as a failure.
+  request: I/O error, no permission, unplugged, busy or out of memory. They return
+  `UVC_ERROR_OTHER` for any other cause. It was always `UVC_ERROR_IO`. Treat every negative value as a failure.
 - `uvc_open()`, `uvc_init()` and the camera searches can return `UVC_ERROR_NO_MEM`. A search
   that runs out of memory no longer looks like "no camera".
 - A typed control returns `UVC_ERROR_NOT_SUPPORTED` if the camera lacks the unit or
