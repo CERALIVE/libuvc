@@ -813,7 +813,8 @@ uvc_error_t uvc_get_still_ctrl_format_size(
     if (ctrl->bFormatIndex != format->bFormatIndex)
       continue;
 
-    /* get the max values */
+    /* GET_MAX uses the same streaming interface as the probe and commit. */
+    still_ctrl->bInterfaceNumber = ctrl->bInterfaceNumber;
     uvc_query_still_ctrl(devh, still_ctrl, 1, UVC_GET_MAX);
 
     //look for still format
@@ -823,7 +824,6 @@ uvc_error_t uvc_get_still_ctrl_format_size(
         if (sizePattern->wWidth != width || sizePattern->wHeight != height)
           continue;
 
-        still_ctrl->bInterfaceNumber = ctrl->bInterfaceNumber;
         still_ctrl->bFormatIndex = format->bFormatIndex;
         still_ctrl->bFrameIndex = sizePattern->bResolutionIndex;
         still_ctrl->bCompressionIndex = 0; //TODO support compression index

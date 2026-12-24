@@ -58,7 +58,7 @@ It prints `true` if the numbers match. That doesn't prove that the names match. 
 | `libuvc.frame` | Frame delivery, loss reports, start, stop and polling |
 | `libuvc.mjpeg` | MJPEG decoding |
 | `libuvc.control`, `libuvc.status` | Camera controls and status messages |
-| `libuvc.teardown`, `libuvc.race`, `libuvc.event_thread` | Closing a camera while other threads are active |
+| `libuvc.teardown`, `libuvc.race`, `libuvc.event_thread` | Closing a camera or changing event callbacks while other threads are active |
 | `libuvc.claim`, `libuvc.reattach` | Giving the system driver back |
 
 Also run the suite with the optional parts turned off, as CI does:

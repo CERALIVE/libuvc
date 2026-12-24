@@ -17,6 +17,16 @@ upstream change behaves differently here. For the upstream history, see
 - **License:** BSD-3-Clause, preserved verbatim (`LICENSE.txt`). CeraLive
   additions are also BSD-3-Clause.
 
+## Unreleased
+
+- `uvc_get_format_descs()` returns NULL instead of crashing when the camera's
+  control header links no video stream. The example reports the empty list.
+- Changing or removing a status or button callback during delivery no longer
+  mixes callbacks and contexts or calls a NULL pointer. An event already in
+  progress can still reach the old callback, so keep its context alive.
+- Still capture queries the selected streaming interface for maximum frame
+  and payload sizes, even when the caller supplies an empty control block.
+
 ## ceralive-v0.0.10.1
 
 Everything since `ceralive-v0.0.7.9`, including the merge of upstream v0.0.10. It is a

@@ -363,10 +363,12 @@ struct uvc_device_handle {
   struct uvc_device_info *info;
   struct libusb_transfer *status_xfer;
   uint8_t status_buf[32];
-  /** Function to call when we receive status updates from the camera */
+  /** Function to call when we receive status updates from the camera. Set and
+   * read together with its pointer under status_mutex, never called under it. */
   uvc_status_callback_t *status_cb;
   void *status_user_ptr;
-  /** Function to call when we receive button events from the camera */
+  /** Function to call when we receive button events from the camera. Guarded
+   * like status_cb. */
   uvc_button_callback_t *button_cb;
   void *button_user_ptr;
 

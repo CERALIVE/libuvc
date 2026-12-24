@@ -2661,14 +2661,15 @@ void uvc_process_control_status(uvc_device_handle_t *devh, unsigned char *data, 
   UVC_DEBUG("Event: class=%d, event=%d, selector=%d, attribute=%d, content_len=%zd",
     status_class, event, selector, attribute, content_len);
 
-  if(devh->status_cb) {
+  /* Take the pair together, but never run application code under the lock. */
+  pthread_mutex_lock(&devh->status_mutex);
+  uvc_status_callback_t *cb = devh->status_cb;
+  void *user = devh->status_user_ptr;
+  pthread_mutex_unlock(&devh->status_mutex);
+
+  if (cb) {
     UVC_DEBUG("Running user-supplied status callback");
-    devh->status_cb(status_class,
-                    event,
-                    selector,
-                    attribute,
-                    content, content_len,
-                    devh->status_user_ptr);
+    cb(status_class, event, selector, attribute, content, content_len, user);
   }
   
   UVC_EXIT_VOID();
@@ -2692,11 +2693,14 @@ void uvc_process_streaming_status(uvc_device_handle_t *devh, unsigned char *data
     }
     UVC_DEBUG("Button (intf %u) %s len %d\n", data[1], data[3] ? "pressed" : "released", len);
     
-    if(devh->button_cb) {
+    pthread_mutex_lock(&devh->status_mutex);
+    uvc_button_callback_t *cb = devh->button_cb;
+    void *user = devh->button_user_ptr;
+    pthread_mutex_unlock(&devh->status_mutex);
+
+    if (cb) {
       UVC_DEBUG("Running user-supplied button callback");
-      devh->button_cb(data[1],
-                      data[3],
-                      devh->button_user_ptr);
+      cb(data[1], data[3], user);
     }
   } else {
     /* bValue is only present when the device sends it. */
@@ -2789,6 +2793,9 @@ void LIBUSB_CALL _uvc_status_callback(struct libusb_transfer *transfer) {
 
 /** @brief Set a callback function to receive status updates
  *
+ * Pass NULL to unregister. Changing the registration does not wait for an
+ * event already in progress. Keep the old user_ptr valid until it finishes.
+ *
  * @ingroup device
  */
 void uvc_set_status_callback(uvc_device_handle_t *devh,
@@ -2796,13 +2803,18 @@ void uvc_set_status_callback(uvc_device_handle_t *devh,
                              void *user_ptr) {
   UVC_ENTER();
 
+  pthread_mutex_lock(&devh->status_mutex);
   devh->status_cb = cb;
   devh->status_user_ptr = user_ptr;
+  pthread_mutex_unlock(&devh->status_mutex);
 
   UVC_EXIT_VOID();
 }
 
 /** @brief Set a callback function to receive button events
+ *
+ * Pass NULL to unregister. Changing the registration does not wait for an
+ * event already in progress. Keep the old user_ptr valid until it finishes.
  *
  * @ingroup device
  */
@@ -2811,20 +2823,24 @@ void uvc_set_button_callback(uvc_device_handle_t *devh,
                              void *user_ptr) {
   UVC_ENTER();
 
+  pthread_mutex_lock(&devh->status_mutex);
   devh->button_cb = cb;
   devh->button_user_ptr = user_ptr;
+  pthread_mutex_unlock(&devh->status_mutex);
 
   UVC_EXIT_VOID();
 }
 
 /**
  * @brief Get format descriptions for the open device.
+ * @return The first stream's formats, or NULL if there is no stream or format.
  *
  * @note Do not modify the returned structure.
  *
  * @param devh Device handle to an open UVC device
  */
 const uvc_format_desc_t *uvc_get_format_descs(uvc_device_handle_t *devh) {
-  return devh->info->stream_ifs->format_descs;
+  const uvc_streaming_interface_t *stream_if = devh->info->stream_ifs;
+  return stream_if ? stream_if->format_descs : NULL;
 }
 

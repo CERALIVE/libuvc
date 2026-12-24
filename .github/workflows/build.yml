@@ -131,6 +131,8 @@ jobs:
               "libuvc.descriptor.diag_depth",
               "libuvc.descriptor.format_depth",
               "libuvc.descriptor.null_endpoint_control",
+              "libuvc.descriptor.no_linked_stream",
+              "libuvc.descriptor.no_linked_stream_encoding_unit",
               "libuvc.descriptor.alloc_sweep_open",
               "libuvc.descriptor.alloc_sweep_wrap",
               "libuvc.descriptor.alloc_sweep_list",
@@ -162,6 +164,8 @@ jobs:
               "libuvc.negotiation.probe_size_short",
               "libuvc.negotiation.null_format_id",
               "libuvc.negotiation.format_ids",
+              "libuvc.negotiation.still_interface",
+              "libuvc.negotiation.still_interface_host_sizes",
               "libuvc.transfer.retry_failure",
               "libuvc.transfer.retry_success",
               "libuvc.transfer.terminal_statuses",
@@ -288,6 +292,8 @@ jobs:
               "libuvc.status.short_error_packet",
               "libuvc.status.reserved_attribute",
               "libuvc.race.close_races_status_callback",
+              "libuvc.race.status_registration",
+              "libuvc.race.button_registration",
               "libuvc.event_thread.reopen_services_events",
               "libuvc.event_thread.failed_open_stops_thread",
               "libuvc.event_thread.close_stops_thread"
@@ -298,7 +304,7 @@ jobs:
           ctest --test-dir "$result_dir/build" --show-only=json-v1 \
             > "$result_dir/inventory.json"
           jq -e --argjson expected "$REGRESSION_TESTS" '
-            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 189)
+            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 195)
           ' "$result_dir/inventory.json" \
             2>&1 | tee "$result_dir/inventory-check.log"
 
@@ -350,7 +356,7 @@ jobs:
           inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
           ctest --test-dir build-noguard --show-only=json-v1 \
             | jq -e --slurpfile full "$inventory" '
-                     (.tests | length == 174)
+                     (.tests | length == 180)
                      and (([.tests[].name] | sort) ==
                           ([$full[0].tests[].name | select(
                             (startswith("libuvc.reattach.") or
@@ -375,11 +381,11 @@ jobs:
           # The line that CMake writes when LIBUVC_HAS_JPEG is not defined.
           grep -Fx '/* #undef LIBUVC_HAS_JPEG */' build-nojpeg/include/libuvc/libuvc_config.h
           cmake --build build-nojpeg --parallel
-          # Remove only the six decoder cases from the verified inventory.
+          # Remove only the eight decoder cases from the verified inventory.
           inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
           ctest --test-dir build-nojpeg --show-only=json-v1 \
             | jq -e --slurpfile full "$inventory" '
-                     (.tests | length == 181)
+                     (.tests | length == 187)
                      and (([.tests[].name] | sort) ==
                           ([$full[0].tests[].name
                             | select(startswith("libuvc.mjpeg.") | not)] | sort))'
@@ -534,7 +540,7 @@ jobs:
           ctest --test-dir build/asan --show-only=json-v1 \
             | jq -er --argjson regression "$REGRESSION_TESTS" '
                 ($regression + ["libuvc.sanitizer.leak_is_reported"] | sort) as $expected
-                | if (.tests | length == 190) and ([.tests[].name] | sort) == $expected
+                | if (.tests | length == 196) and ([.tests[].name] | sort) == $expected
                   then $expected[]
                   else error("Unexpected ASan test inventory") end
               ' > build/asan/expected.txt

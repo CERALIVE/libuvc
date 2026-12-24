@@ -60,9 +60,10 @@ static void on_status(enum uvc_status_class status_class, int event, int selecto
 static int check_reserved_attribute(void) {
   uvc_input_terminal_t terminal = {.bTerminalID = 1};
   uvc_device_info_t info = {.ctrl_if = {.input_term_descs = &terminal}};
-  uvc_device_handle_t handle = {.info = &info, .status_cb = on_status};
+  uvc_device_handle_t handle = {.info = &info, .status_mutex = PTHREAD_MUTEX_INITIALIZER};
   int attribute;
 
+  uvc_set_status_callback(&handle, on_status, NULL);
   for (attribute = 0; attribute < 256; ++attribute) {
     unsigned char packet[6] = {1, 1, 0, UVC_CT_ZOOM_ABSOLUTE_CONTROL,
                                (unsigned char) attribute, 0};
@@ -73,6 +74,7 @@ static int check_reserved_attribute(void) {
     CHECK(reported == (attribute <= UVC_STATUS_ATTRIBUTE_MAX_CHANGE ?
                        (enum uvc_status_attribute) attribute : UVC_STATUS_ATTRIBUTE_UNKNOWN));
   }
+  CHECK(pthread_mutex_destroy(&handle.status_mutex) == 0);
   return EXIT_SUCCESS;
 }
 
