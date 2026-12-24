@@ -129,7 +129,8 @@ Save it as `camera.c` and build it with
 | [Changelog](CHANGELOG.ceralive.md) | Changes in this fork, release by release |
 
 The [API reference for upstream libuvc](https://libuvc.github.io/) covers the functions
-that both versions share.
+that both versions share. When listing formats, check `uvc_get_format_descs()` for
+NULL before reading the first format. A camera can open without a linked video stream.
 
 ## License and credit
 

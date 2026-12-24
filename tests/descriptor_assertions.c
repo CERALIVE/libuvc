@@ -1201,6 +1201,41 @@ static int check_sweep_open(enum owner owner, int wrapped) {
   return EXIT_SUCCESS;
 }
 
+/* Discovery sees the streaming interface, but the control header links none. */
+static int check_no_linked_stream(int encoding_unit) {
+  unsigned char extra[] = {
+    12, 0x24, UVC_VC_HEADER, 0x50, 0x01, 12, 0, 0, 0, 0, 0, 0,
+    13, 0x24, UVC_VC_ENCODING_UNIT, 2, 1, 0, 3, 1, 0, 0, 1, 0, 0
+  };
+  uvc_context_t context = {0};
+  uvc_device_t **list = NULL;
+  uvc_device_handle_t *handle = NULL;
+  struct libusb_interface_descriptor control;
+  struct libusb_interface interfaces[2];
+  struct libusb_config_descriptor config;
+  int before = live_blocks;
+
+  plug_in(1);
+  config = *bus_config;
+  control = config.interface[0].altsetting[0];
+  if (encoding_unit)
+    extra[5] = sizeof(extra);
+  control.extra = extra;
+  control.extra_length = extra[5];
+  interfaces[0] = (struct libusb_interface) {&control, 1};
+  interfaces[1] = config.interface[1];
+  config.interface = interfaces;
+  bus_config = &config;
+
+  CHECK(uvc_find_devices(&context, &list, 0x1234, 0, NULL) == UVC_SUCCESS);
+  CHECK(list[0] != NULL && list[1] == NULL);
+  CHECK(uvc_open(list[0], &handle) == UVC_SUCCESS);
+  CHECK(uvc_get_format_descs(handle) == NULL);
+  uvc_close(handle);
+  uvc_free_device_list(list, 1);
+  return check_nothing_left(before);
+}
+
 enum lookup { LIST_ALL, FIND_ALL, FIND_ONE };
 
 /* The same for listing three cameras, finding all three, or finding the last one
@@ -1300,6 +1335,10 @@ int main(int argc, char **argv) {
     return check_format_fields();
   if (strcmp(argv[2], "null_endpoint_control") == 0)
     return check_null_endpoint_control();
+  if (strcmp(argv[2], "no_linked_stream") == 0)
+    return check_no_linked_stream(0);
+  if (strcmp(argv[2], "no_linked_stream_encoding_unit") == 0)
+    return check_no_linked_stream(1);
   if (strcmp(argv[2], "alloc_sweep_open") == 0)
     return check_sweep_open(OURS, 0);
   if (strcmp(argv[2], "alloc_sweep_wrap") == 0)

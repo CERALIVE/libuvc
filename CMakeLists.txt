@@ -349,6 +349,8 @@ if(BUILD_TESTING)
       parser_short_block
       format_fields
       null_endpoint_control
+      no_linked_stream
+      no_linked_stream_encoding_unit
       alloc_sweep_open
       alloc_sweep_wrap
       alloc_sweep_list

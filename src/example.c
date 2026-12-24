@@ -128,6 +128,10 @@ int main(void) {
       uvc_print_diag(devh, stderr);
 
       const uvc_format_desc_t *format_desc = uvc_get_format_descs(devh);
+      if (!format_desc) {
+        fputs("No video formats available\n", stderr);
+        goto close_device;
+      }
       const uvc_frame_desc_t *frame_desc = format_desc->frame_descs;
       enum uvc_frame_format frame_format;
       int width = 640;
@@ -206,7 +210,7 @@ int main(void) {
         }
       }
 
-      /* Release our handle on the device */
+close_device:
       uvc_close(devh);
       puts("Device closed");
     }

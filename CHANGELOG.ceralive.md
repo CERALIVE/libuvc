@@ -17,6 +17,11 @@ upstream change behaves differently here. For the upstream history, see
 - **License:** BSD-3-Clause, preserved verbatim (`LICENSE.txt`). CeraLive
   additions are also BSD-3-Clause.
 
+## Unreleased
+
+- `uvc_get_format_descs()` returns NULL instead of crashing when the camera's
+  control header links no video stream. The example reports the empty list.
+
 ## ceralive-v0.0.10.1
 
 Everything since `ceralive-v0.0.7.9`, including the merge of upstream v0.0.10. It is a

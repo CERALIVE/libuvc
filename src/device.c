@@ -2819,12 +2819,14 @@ void uvc_set_button_callback(uvc_device_handle_t *devh,
 
 /**
  * @brief Get format descriptions for the open device.
+ * @return The first stream's formats, or NULL if there is no stream or format.
  *
  * @note Do not modify the returned structure.
  *
  * @param devh Device handle to an open UVC device
  */
 const uvc_format_desc_t *uvc_get_format_descs(uvc_device_handle_t *devh) {
-  return devh->info->stream_ifs->format_descs;
+  const uvc_streaming_interface_t *stream_if = devh->info->stream_ifs;
+  return stream_if ? stream_if->format_descs : NULL;
 }
 
