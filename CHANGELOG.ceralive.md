@@ -21,6 +21,9 @@ upstream change behaves differently here. For the upstream history, see
 
 - `uvc_get_format_descs()` returns NULL instead of crashing when the camera's
   control header links no video stream. The example reports the empty list.
+- Changing or removing a status or button callback during delivery no longer
+  mixes callbacks and contexts or calls a NULL pointer. An event already in
+  progress can still reach the old callback, so keep its context alive.
 
 ## ceralive-v0.0.10.1
 

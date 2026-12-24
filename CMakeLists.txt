@@ -226,6 +226,7 @@ if(BUILD_TESTING)
   endif()
   add_executable(uvc_teardown_assertions tests/teardown_assertions.c)
   add_executable(uvc_status_race_assertions tests/status_race_assertions.c)
+  add_executable(uvc_registration_assertions tests/registration_assertions.c)
   add_executable(uvc_event_thread_assertions tests/event_thread_assertions.c)
   add_executable(uvc_control_assertions tests/control_assertions.c)
   # Its own copy of device.c, so that the debug messages are compiled too.
@@ -240,6 +241,7 @@ if(BUILD_TESTING)
     uvc_frame_assertions
     uvc_teardown_assertions
     uvc_status_race_assertions
+    uvc_registration_assertions
     uvc_event_thread_assertions
     uvc_control_assertions
     uvc_status_assertions
@@ -492,6 +494,12 @@ if(BUILD_TESTING)
   foreach(case_name short_error_packet reserved_attribute)
     add_test(NAME libuvc.status.${case_name}
       COMMAND uvc_status_assertions --case ${case_name})
+  endforeach()
+
+  foreach(case_name status_registration button_registration)
+    add_test(NAME libuvc.race.${case_name}
+      COMMAND uvc_registration_assertions --case ${case_name})
+    set_tests_properties(libuvc.race.${case_name} PROPERTIES TIMEOUT 60)
   endforeach()
 
   add_test(NAME libuvc.race.close_races_status_callback
