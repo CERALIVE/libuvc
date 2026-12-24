@@ -17,21 +17,10 @@ upstream change behaves differently here. For the upstream history, see
 - **License:** BSD-3-Clause, preserved verbatim (`LICENSE.txt`). CeraLive
   additions are also BSD-3-Clause.
 
-## Unreleased
-
-- `uvc_get_format_descs()` returns NULL instead of crashing when the camera's
-  control header links no video stream. The example reports the empty list.
-- Changing or removing a status or button callback during delivery no longer
-  mixes callbacks and contexts or calls a NULL pointer. An event already in
-  progress can still reach the old callback, so keep its context alive.
-- Still capture queries the selected streaming interface for maximum frame
-  and payload sizes, even when the caller supplies an empty control block.
-
 ## ceralive-v0.0.10.1
 
-Everything since `ceralive-v0.0.7.9`, including the merge of upstream v0.0.10. It is a
-candidate until the tag `ceralive-v0.0.10.1` exists. The first parts are a summary, and
-the details follow from "Merged upstream v0.0.10" on.
+Everything since `ceralive-v0.0.7.9`, including the merge of upstream v0.0.10. The first
+parts are a summary, and the details follow from "Merged upstream v0.0.10" on.
 
 ### What changes for camera users
 
@@ -82,6 +71,13 @@ the details follow from "Merged upstream v0.0.10" on.
   that doesn't convert MJPEG is not affected.
 - The internal parsers that tests call, such as `uvc_scan_streaming()`, keep their
   parameters.
+- `uvc_get_format_descs()` returns NULL instead of crashing when the camera's
+  control header links no video stream. The example reports the empty list.
+- Changing or removing a status or button callback during delivery no longer
+  mixes callbacks and contexts or calls a NULL pointer. An event already in
+  progress can still reach the old callback, so keep its context alive.
+- Still capture queries the selected streaming interface for maximum frame
+  and payload sizes, even when the caller supplies an empty control block.
 
 ### Changed test expectations
 
@@ -104,13 +100,30 @@ The rows of #25 still check the old result with raw pictures.
 
 ### Cameras still unqualified
 
-All of them. The tests simulate USB, so nothing here shows how a physical camera behaves
-with this version. The board measurements in the entries below are older than the merge of
-v0.0.10 and qualify nothing here. Cameras that worked with an earlier version are unqualified too:
+All of them. One camera has had one short test, which is not a qualification.
 
-- DJI action cameras, the Osmo Pocket 3 among them
-- HDMI capture devices that present themselves as USB cameras
-- every other H.264, H.265, MJPEG or raw UVC camera
+On December 24, 2026, a ROCK 5B+ board ran library commit `01bb4af` inside the capture plugin
+(gstlibuvcsrc pull request 37, commit `03fc7e19`). The camera was a DJI Osmo Pocket 3 sending
+H.264 at 1920x1080 and 30 frames per second. Each check was run once:
+
+- It ran for 10 minutes with no stalls.
+- It passed 5 stop and start rounds, with 2 `capture_source_lost` events. The old setup, with
+  library 0.0.7, had 2 as well.
+- After an unplug, the stream stayed up with a black picture.
+- After a replug in the same port, the picture came back. The old setup stayed black.
+- After a stop, the camera went back to the system driver.
+- A switch to a RODE MJPEG camera, which does not use this library, and back passed. The Osmo
+  stayed open meanwhile.
+- The 1080p30 mode and the pan, tilt and zoom ranges were the same as with the old setup.
+- The plugin logged `dropped an oversized parameter set` once.
+
+Not tested: any other H.264 or H.265 camera, HDMI capture devices, raw video, other sizes or
+rates, resolution switches, two-camera layouts, the Orange Pi board, a forced kill of the
+program, the USB traffic and the received frame rate.
+
+The tests in this repository simulate USB. The board measurements in the entries below are
+older than the merge of v0.0.10 and qualify nothing here. Cameras that worked with an earlier
+version are unqualified too.
 
 Points to check on each one: the UVC version and the answer to a 48-byte request, the
 largest compressed picture against the stated limit, payload headers that are too short

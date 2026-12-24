@@ -6,8 +6,9 @@ This page describes the main differences between the fork and [upstream libuvc](
 **v0.0.10**, the last upstream release that we merged. In December 2026 we also checked
 upstream's development branch, and the differences below still applied.
 
-The benefits follow from what the code does. They haven't been measured with real cameras:
-no physical camera has been qualified with this version yet. The
+The benefits follow from what the code does. They haven't been measured with real cameras,
+and no physical camera has been qualified with this version yet
+([what was tested](../CHANGELOG.ceralive.md#cameras-still-unqualified)). The
 [merge record](upstream/ledger-v0.0.10.md) has the smaller differences.
 
 ## Video formats and frame rates
