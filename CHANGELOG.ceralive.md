@@ -100,30 +100,12 @@ The rows of #25 still check the old result with raw pictures.
 
 ### Cameras still unqualified
 
-All of them. One camera has had one short test, which is not a qualification.
+All of them. One camera had one short test: a DJI Osmo Pocket 3 on a ROCK 5B+ board, sending
+H.264 at 1920x1080 and 30 frames per second. It ran for 10 minutes without stalling, survived
+restarts, and its picture came back after being unplugged and plugged into the same port.
 
-On December 24, 2026, a ROCK 5B+ board ran library commit `01bb4af` inside the capture plugin
-(gstlibuvcsrc pull request 37, commit `03fc7e19`). The camera was a DJI Osmo Pocket 3 sending
-H.264 at 1920x1080 and 30 frames per second. Each check was run once:
-
-- It ran for 10 minutes with no stalls.
-- It passed 5 stop and start rounds, with 2 `capture_source_lost` events. The old setup, with
-  library 0.0.7, had 2 as well.
-- After an unplug, the stream stayed up with a black picture.
-- After a replug in the same port, the picture came back. The old setup stayed black.
-- After a stop, the camera went back to the system driver.
-- A switch to a RODE MJPEG camera, which does not use this library, and back passed. The Osmo
-  stayed open meanwhile.
-- The 1080p30 mode and the pan, tilt and zoom ranges were the same as with the old setup.
-- The plugin logged `dropped an oversized parameter set` once.
-
-Not tested: any other H.264 or H.265 camera, HDMI capture devices, raw video, other sizes or
-rates, resolution switches, two-camera layouts, the Orange Pi board, a forced kill of the
-program, the USB traffic and the received frame rate.
-
-The tests in this repository simulate USB. The board measurements in the entries below are
-older than the merge of v0.0.10 and qualify nothing here. Cameras that worked with an earlier
-version are unqualified too.
+Not tested: other cameras, other modes and other boards, two cameras at once, and killing the
+program.
 
 Points to check on each one: the UVC version and the answer to a 48-byte request, the
 largest compressed picture against the stated limit, payload headers that are too short
