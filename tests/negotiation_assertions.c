@@ -49,7 +49,9 @@ KEEPS(UVC_VC_VIDEO_POWER_MODE_DEVICE_DEPENDENT, 0x1b);
 enum mock_mode {
   MOCK_SUCCESS,
   MOCK_SET_ERROR,
-  MOCK_GET_ERROR
+  MOCK_GET_ERROR,
+  MOCK_STILL_CAMERA_SIZES,
+  MOCK_STILL_HOST_SIZES
 };
 
 static enum mock_mode mode;
@@ -106,9 +108,29 @@ int __wrap_libusb_control_transfer(libusb_device_handle *device_handle,
   (void) timeout;
   call_count++;
   if (value != (selector << 8) || index != 2 || length != expected_length) {
-    fprintf(stderr, "selector=%u length=%u expected=%d\n", value >> 8, length, expected_length);
+    fprintf(stderr, "request=%#x interface=%u selector=%u length=%u expected=%d\n",
+            request, index, value >> 8, length, expected_length);
     unexpected_call = 1;
     return LIBUSB_ERROR_INVALID_PARAM;
+  }
+  if (mode == MOCK_STILL_CAMERA_SIZES || mode == MOCK_STILL_HOST_SIZES) {
+    if (request == UVC_SET_CUR) {
+      memcpy(sent, data, length);
+    } else if (request == UVC_GET_CUR) {
+      memcpy(data, sent, length);
+      memset(sent, 0, length); /* Only the commit may supply the final sizes. */
+      selector = UVC_VS_STILL_COMMIT_CONTROL;
+    } else if (request != UVC_GET_MAX) {
+      unexpected_call = 1;
+      return LIBUSB_ERROR_INVALID_PARAM;
+    }
+    /* Some cameras supply the sizes on readback, others keep the proposal. */
+    if (request == UVC_GET_MAX ||
+        (request == UVC_GET_CUR && mode == MOCK_STILL_CAMERA_SIZES)) {
+      static const unsigned char sizes[] = {0, 0x20, 0x1c, 0, 0, 0x0c, 0, 0};
+      memcpy(data + 3, sizes, sizeof(sizes));
+    }
+    return length;
   }
   if (request == UVC_SET_CUR) {
     if (request_type != 0x21) {
@@ -224,6 +246,33 @@ static void make_graph(uvc_device_handle_t *devh, uvc_device_info_t *info,
     frames[i].wHeight = 1080;
     frames[i].intervals = intervals[i];
   }
+}
+
+static int check_still_interface(enum mock_mode sizes) {
+  uvc_device_handle_t devh;
+  uvc_device_info_t info;
+  uvc_streaming_interface_t stream_if;
+  uvc_format_desc_t formats[2];
+  uvc_frame_desc_t frames[2];
+  uvc_still_frame_res_t size = {.bResolutionIndex = 3, .wWidth = 1280, .wHeight = 720};
+  uvc_still_frame_desc_t still = {.imageSizePatterns = &size};
+  uvc_stream_ctrl_t ctrl = {.bInterfaceNumber = 2, .bFormatIndex = 4};
+  uvc_still_ctrl_t request = {0};
+
+  reset_mock(sizes);
+  expected_length = 11;
+  selector = UVC_VS_STILL_PROBE_CONTROL;
+  make_graph(&devh, &info, &stream_if, formats, frames);
+  stream_if.bStillCaptureMethod = 2;
+  formats[0].still_frame_desc = &still;
+  CHECK(uvc_get_still_ctrl_format_size(&devh, &ctrl, &request, 1280, 720) == UVC_SUCCESS);
+  printf("committed frame=%u payload=%u\n", (unsigned) DW_TO_UINT32(sent + 3),
+         (unsigned) DW_TO_UINT32(sent + 7));
+  CHECK(DW_TO_UINT32(sent + 3) == 1280 * 720 * 2);
+  CHECK(DW_TO_UINT32(sent + 7) == 3072);
+  CHECK(sent[0] == 4 && sent[1] == 3);
+  CHECK(!unexpected_call && call_count == 4 && request.bInterfaceNumber == 2);
+  return EXIT_SUCCESS;
 }
 
 static int check_explicit_empty(void) {
@@ -996,6 +1045,10 @@ int main(int argc, char **argv) {
     return check_null_format_id();
   if (strcmp(argv[2], "format_ids") == 0)
     return check_format_ids();
+  if (strcmp(argv[2], "still_interface") == 0)
+    return check_still_interface(MOCK_STILL_CAMERA_SIZES);
+  if (strcmp(argv[2], "still_interface_host_sizes") == 0)
+    return check_still_interface(MOCK_STILL_HOST_SIZES);
   if (strcmp(argv[2], "probe_set_error") == 0)
     return check_probe_error(MOCK_SET_ERROR, UVC_ERROR_PIPE);
   if (strcmp(argv[2], "probe_get_error") == 0)

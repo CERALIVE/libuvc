@@ -24,6 +24,8 @@ upstream change behaves differently here. For the upstream history, see
 - Changing or removing a status or button callback during delivery no longer
   mixes callbacks and contexts or calls a NULL pointer. An event already in
   progress can still reach the old callback, so keep its context alive.
+- Still capture queries the selected streaming interface for maximum frame
+  and payload sizes, even when the caller supplies an empty control block.
 
 ## ceralive-v0.0.10.1
 

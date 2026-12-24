@@ -50,15 +50,15 @@ Hardware-independent suite, guard-off rollback and JPEG-off build:
 ```bash
 cmake -S . -B build/regression -DCMAKE_BUILD_TYPE=Debug -DCMAKE_BUILD_TARGET=Static -DBUILD_SHARED_LIBS=OFF -DBUILD_EXAMPLE=OFF -DBUILD_TEST=OFF -DBUILD_TESTING=ON
 cmake --build build/regression --parallel
-ctest --test-dir build/regression --show-only=json-v1 | jq -e '.tests | length == 193'
+ctest --test-dir build/regression --show-only=json-v1 | jq -e '.tests | length == 195'
 ctest --test-dir build/regression --output-on-failure --no-tests=error
 cmake -S . -B build-noguard -DCMAKE_BUILD_TYPE=Debug -DCMAKE_BUILD_TARGET=Static -DBUILD_SHARED_LIBS=OFF -DBUILD_EXAMPLE=OFF -DBUILD_TEST=OFF -DBUILD_TESTING=ON -DLIBUVC_REATTACH_GUARD=OFF
 cmake --build build-noguard --parallel
-ctest --test-dir build-noguard --show-only=json-v1 | jq -e '(.tests | length == 178) and ([.tests[].name] | map(startswith("libuvc.reattach.")) | any | not)'
+ctest --test-dir build-noguard --show-only=json-v1 | jq -e '(.tests | length == 180) and ([.tests[].name] | map(startswith("libuvc.reattach.")) | any | not)'
 ctest --test-dir build-noguard --output-on-failure --no-tests=error
 cmake -S . -B build-nojpeg -DCMAKE_BUILD_TYPE=Debug -DCMAKE_BUILD_TARGET=Static -DBUILD_SHARED_LIBS=OFF -DBUILD_EXAMPLE=OFF -DBUILD_TEST=OFF -DBUILD_TESTING=ON -DDISABLE_JPEG=ON
 cmake --build build-nojpeg --parallel
-ctest --test-dir build-nojpeg --show-only=json-v1 | jq -e '(.tests | length == 185) and ([.tests[].name] | map(startswith("libuvc.mjpeg.")) | any | not)'
+ctest --test-dir build-nojpeg --show-only=json-v1 | jq -e '(.tests | length == 187) and ([.tests[].name] | map(startswith("libuvc.mjpeg.")) | any | not)'
 ctest --test-dir build-nojpeg --output-on-failure --no-tests=error
 ```
 
