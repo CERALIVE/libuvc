@@ -39,10 +39,12 @@ static void record(void *user, int owner) {
     (void) cls; (void) event; (void) selector; \
     (void) attr; (void) data; (void) length; \
     record(user, n); \
+    uvc_set_status_callback(&handle, NULL, NULL); \
   } \
   static void button_##n(int number, int state, void *user) { \
     (void) number; (void) state; \
     record(user, n); \
+    uvc_set_button_callback(&handle, NULL, NULL); \
   }
 CALLBACKS(0)
 CALLBACKS(1)
