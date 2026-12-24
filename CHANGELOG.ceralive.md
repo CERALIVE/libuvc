@@ -17,21 +17,10 @@ upstream change behaves differently here. For the upstream history, see
 - **License:** BSD-3-Clause, preserved verbatim (`LICENSE.txt`). CeraLive
   additions are also BSD-3-Clause.
 
-## Unreleased
-
-- `uvc_get_format_descs()` returns NULL instead of crashing when the camera's
-  control header links no video stream. The example reports the empty list.
-- Changing or removing a status or button callback during delivery no longer
-  mixes callbacks and contexts or calls a NULL pointer. An event already in
-  progress can still reach the old callback, so keep its context alive.
-- Still capture queries the selected streaming interface for maximum frame
-  and payload sizes, even when the caller supplies an empty control block.
-
 ## ceralive-v0.0.10.1
 
-Everything since `ceralive-v0.0.7.9`, including the merge of upstream v0.0.10. It is a
-candidate until the tag `ceralive-v0.0.10.1` exists. The first parts are a summary, and
-the details follow from "Merged upstream v0.0.10" on.
+Everything since `ceralive-v0.0.7.9`, including the merge of upstream v0.0.10. The first
+parts are a summary, and the details follow from "Merged upstream v0.0.10" on.
 
 ### What changes for camera users
 
@@ -82,6 +71,13 @@ the details follow from "Merged upstream v0.0.10" on.
   that doesn't convert MJPEG is not affected.
 - The internal parsers that tests call, such as `uvc_scan_streaming()`, keep their
   parameters.
+- `uvc_get_format_descs()` returns NULL instead of crashing when the camera's
+  control header links no video stream. The example reports the empty list.
+- Changing or removing a status or button callback during delivery no longer
+  mixes callbacks and contexts or calls a NULL pointer. An event already in
+  progress can still reach the old callback, so keep its context alive.
+- Still capture queries the selected streaming interface for maximum frame
+  and payload sizes, even when the caller supplies an empty control block.
 
 ### Changed test expectations
 
@@ -104,13 +100,12 @@ The rows of #25 still check the old result with raw pictures.
 
 ### Cameras still unqualified
 
-All of them. The tests simulate USB, so nothing here shows how a physical camera behaves
-with this version. The board measurements in the entries below are older than the merge of
-v0.0.10 and qualify nothing here. Cameras that worked with an earlier version are unqualified too:
+All of them. One camera had one short test: a DJI Osmo Pocket 3 on a ROCK 5B+ board, sending
+H.264 at 1920x1080 and 30 frames per second. It ran for 10 minutes without stalling, survived
+restarts, and its picture came back after being unplugged and plugged into the same port.
 
-- DJI action cameras, the Osmo Pocket 3 among them
-- HDMI capture devices that present themselves as USB cameras
-- every other H.264, H.265, MJPEG or raw UVC camera
+Not tested: other cameras, other modes and other boards, two cameras at once, and killing the
+program.
 
 Points to check on each one: the UVC version and the answer to a 48-byte request, the
 largest compressed picture against the stated limit, payload headers that are too short
