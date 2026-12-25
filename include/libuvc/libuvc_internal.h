@@ -306,6 +306,13 @@ enum uvc_open_payload {
   UVC_PAYLOAD_SKIPPED /* The same, but its picture has failed. */
 };
 
+/* Whether a full payload may go on past dwMaxPayloadTransferSize, least likely first. */
+enum uvc_overruns {
+  UVC_TWO_SIZES, /* A picture can be larger than a payload: the camera may split it there. */
+  UVC_ONE_SIZE,  /* It states one size for both, so it doesn't. */
+  UVC_WENT_PAST  /* A payload did go on. */
+};
+
 /* A finished picture that waits behind the held one. */
 struct uvc_queued_picture {
   uint8_t *image, *meta;
@@ -357,7 +364,7 @@ struct uvc_stream_handle {
   uint16_t packet_size; /* Of the bulk endpoint. */
   uint8_t payload_open; /* enum uvc_open_payload */
   uint8_t open_length, open_flags; /* Of the last readable header; length 0 before the first. */
-  uint8_t overruns; /* A payload went past the stated size, or that is a whole picture's size. */
+  uint8_t overruns; /* enum uvc_overruns */
   uint8_t splits; /* Headers in a row with which a picture went on after a full payload, up to 2. */
   uint8_t split_unproven; /* The picture in progress went on like that with fewer than 2. */
   uint8_t split_signs; /* Such headers in a row while overruns is set. */

@@ -130,8 +130,10 @@ static uint32_t rnd(uint32_t n) {
   return random_state % n;
 }
 
-/* The rest of a picture can look like a header by chance, and that costs the picture. A
- * case that wants every picture sets this, and then no rest does. */
+/* Where a packet begins, the data of a picture can look like a header by chance. That can
+ * cost the picture, and with a fault in the library a damaged one comes out. This edits the
+ * data so that it never does, and so it hides such faults too. Only a case that counts on
+ * every picture sets it, and the same must also run on unedited noise. */
 static int no_chance;
 
 /* One wire payload: a 2-byte header and a picture of n bytes that begins as real
@@ -462,6 +464,21 @@ static void restart_inside(void) {
     free(b);
     recovers(2);
   }
+  /* The rest is as short as a tiny picture and reads as one, with both frame IDs. */
+  for (int i = 0; i < 10; ++i) {
+    small_pictures(2);
+    size_t q = request(), n = q + 2 + i / 2;
+    uint8_t *b = payload(n - 2, EOF_);
+    sent[pictures - 1].n = 0;
+    b[q] = 2;
+    b[q + 1] = b[1] ^ (i & 1);
+    send_rest(b, 0, q, 0);
+    stop();
+    start(NULL);
+    send_rest(b, q, n, 1);
+    free(b);
+    recovers(2);
+  }
 }
 
 /* The same, but the camera has forgotten the old picture. */
@@ -487,7 +504,7 @@ static void restart_fresh(void) {
 /* The last program died: a new stream first gets the rest of an old payload. */
 static void leftover_at_start(void) {
   for (int i = 0; i < 100; ++i) {
-    size_t n = 21 + rnd(3 * request()); /* Less can't be told from a tiny picture. */
+    size_t n = 18 + rnd(3 * request()); /* Less can read as a header and a tiny picture. */
     uint8_t *b = malloc(n);
     CHECK(b);
     for (size_t j = 0; j < n; ++j)
@@ -533,22 +550,31 @@ static void lookalikes(void) {
 /* Stated limits are no limits, four bytes per pixel are. Past that a picture goes as
  * a whole, takes one number and doesn't harm the next. */
 static void ceiling(void) {
+  static long came, went;
   size_t most = shape->frame > 16384 ? shape->frame : 16384;
-  no_chance = 1;
-  small_pictures(3);
-  for (int i = 0; i < 6; ++i) {
-    send_picture(most - i, EOF_);
-    CHECK(delivered == pictures);
-  }
-  for (int i = 1; i < 6; ++i) {
-    int had = delivered;
-    unsigned before = sequence;
-    send_picture(most + i * i * 300 - 299, EOF_);
-    CHECK(delivered == had && polls == UVC_SUCCESS);
-    sent[pictures - 1].n = 0;
+  /* First every picture counts. Then the same on unedited noise, which may cost a few. */
+  for (int edited = 1; edited >= 0; --edited) {
+    no_chance = edited;
+    small_pictures(3);
+    for (int i = 0; i < 6; ++i) {
+      int had = delivered;
+      send_picture(most - i, EOF_);
+      CHECK(!edited || delivered == had + 1);
+      came += delivered - had;
+      ++went;
+    }
     small_pictures(1);
-    CHECK(delivered == had + 1 && sequence == before + 2);
+    for (int i = 1; i < 6; ++i) {
+      int had = delivered;
+      unsigned before = sequence;
+      send_picture(most + i * i * 300 - 299, EOF_);
+      CHECK(delivered == had && polls == UVC_SUCCESS);
+      sent[pictures - 1].n = 0;
+      small_pictures(1);
+      CHECK(delivered == had + 1 && (!edited || sequence == before + 2));
+    }
   }
+  CHECK(went < 1000 || 100 * came >= 97 * went); /* a rate over all cameras so far */
 }
 
 /* A payload that never ends takes no more memory than the ceiling, and the stream is
@@ -807,6 +833,90 @@ static void other_header_length(void) {
   }
 }
 
+/* The same inside a request, where a packet begins: the flags fit, but the camera has never
+ * used a header with these fields. Or the length fits, but the camera never changed its EOH.
+ * Neither is a next payload that shares the request, and neither costs the picture. */
+static void other_header_inside(void) {
+  small_pictures(3);
+  for (int i = 0; i < 40; ++i) {
+    size_t packet = endpoint.wMaxPacketSize;
+    uint8_t *b = payload(packet + 100, EOF_), *next = b + packet;
+    next[0] = i & 1 ? 12 : 2;
+    next[1] = b[1] ^ (UVC_STREAM_FID | (i & 1 ? UVC_STREAM_PTS | UVC_STREAM_SCR : EOH));
+    memcpy(next + next[0], mjpeg ? "\xff\xd8\xff\xdb\x44" : "\0\0\0\1\x65", 5);
+    memcpy(sent[pictures - 1].image + packet - 2, next, 50);
+    send_rest(b, 0, packet + 102, 1);
+    free(b);
+    CHECK(delivered == pictures);
+  }
+}
+
+/* A camera leaves out the empty packet, and its first payload past the stated size ends
+ * with a whole packet. So the next picture follows in the same request. Only the header
+ * shows it, and what the library forgets about headers at this moment must not include that
+ * one. The two can't be told apart for sure: both go, and never as one. */
+static void shared_request(void) {
+  static uint8_t shared[4096];
+  for (int i = 0; i < 20; ++i) {
+    if (i) {
+      close_camera();
+      open_camera(shape->frame, shape->payload);
+      start(NULL);
+    }
+    /* A length that its flags don't declare, or time stamps from the first payload on. */
+    size_t q = request(), packet = endpoint.wMaxPacketSize, h = i & 1 ? 14 : 12, n = 100 + rnd(300);
+    uint8_t flags = i & 1 ? 0 : UVC_STREAM_PTS | UVC_STREAM_SCR, *b = payload(q + packet - h, EOF_ | flags);
+    uint8_t *full = calloc(1, q + packet), *next;
+    CHECK(full && packet + h + n < q);
+    full[0] = h;
+    full[1] = b[1];
+    memcpy(full + h, b + 2, q + packet - h);
+    next = payload(n, EOF_ | flags);
+    memcpy(shared, full + q, packet);
+    memcpy(shared + packet, full, h);
+    shared[packet + 1] = next[1];
+    memcpy(shared + packet + h, next + 2, n);
+    sent[0].n = sent[1].n = 0;
+    complete(DONE, full, q);
+    complete(DONE, shared, packet + h + n);
+    CHECK(!delivered);
+    free(full);
+    free(b);
+    free(next);
+    small_pictures(3);
+    CHECK(delivered >= 2 && newest == pictures - 1);
+  }
+}
+
+/* A request that is only a header, after a full one. A camera that has kept to its size may
+ * send that between its pictures, and then the full one is whole. But once a payload went
+ * past the size, the last two bytes of one can read the same, and nothing may come out
+ * without them. */
+static void bare_header(void) {
+  no_chance = 1;
+  small_pictures(3);
+  for (int i = 0; i < 20; ++i) {
+    uint8_t *b = payload(request() - 2, EOF_);
+    send_rest(b, 0, request(), 0);
+    free(b);
+    complete(DONE, (uint8_t[]){2, EOH | fid}, 2);
+    CHECK(delivered == pictures);
+    small_pictures(rnd(2));
+  }
+  for (int i = 0; i < 20; ++i) {
+    send_picture(request() + 700 + rnd(3000), EOF_);
+    uint8_t *b = payload(request(), EOF_);
+    size_t q = request();
+    b[q] = 2;
+    b[q + 1] = b[1] ^ (rnd(2) | rnd(2) * EOF_);
+    memcpy(sent[pictures - 1].image + q - 2, b + q, 2);
+    send_rest(b, 0, q + 2, 1);
+    free(b);
+    small_pictures(3);
+    CHECK(newest == pictures - 1);
+  }
+}
+
 /* The rest of the first large picture reads as the header of a payload that goes on with
  * it: the right length and flags and the same frame ID, and with a time stamp just not the
  * same one. A camera that splits its pictures can send exactly that, but one such header
@@ -938,6 +1048,31 @@ static void mode_change(void) {
       }
       CHECK(delivered - had == pictures - before);
     }
+    /* A header of 14 bytes in one mode. In the next one, the rest of a picture reads as a
+     * new one with such a header. */
+    size_t q = request(), n = 100;
+    uint8_t *b = payload(n, EOF_), *rest;
+    memset(unit, 0, 14);
+    unit[0] = 14;
+    unit[1] = b[1];
+    memcpy(unit + 14, b + 2, n);
+    complete(DONE, unit, 14 + n);
+    free(b);
+    CHECK(newest == pictures - 1);
+    stop();
+    CHECK(uvc_stream_ctrl(stream, &ctrl) == UVC_SUCCESS);
+    start(NULL);
+    small_pictures(2);
+    b = payload(2 * q + 100, EOF_);
+    rest = b + q;
+    rest[0] = 14;
+    rest[1] = b[1] ^ UVC_STREAM_FID;
+    memcpy(rest + 14, mjpeg ? "\xff\xd8\xff\xdb\x44" : "\0\0\0\1\x65", 5);
+    memcpy(sent[pictures - 1].image + q - 2, rest, 50);
+    send_rest(b, 0, 2 * q + 102, 1);
+    free(b);
+    small_pictures(3);
+    CHECK(newest == pictures - 1);
     close_camera();
   }
   frame.wWidth = frame.wHeight = 64;
@@ -1242,6 +1377,9 @@ static const struct {
   {"leftover_at_start", leftover_at_start, NULL, 0},
   {"lookalikes", lookalikes, NULL, 0},
   {"other_header_length", other_header_length, NULL, 0},
+  {"other_header_inside", other_header_inside, NULL, 0},
+  {"shared_request", shared_request, NULL, 0},
+  {"bare_header", bare_header, NULL, 0},
   {"one_look_alike", one_look_alike, NULL, 0},
   {"rests_name_nothing", rests_name_nothing, NULL, 0},
   {"nothing_earns_trust", nothing_earns_trust, NULL, 0},

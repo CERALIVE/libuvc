@@ -286,7 +286,8 @@ Boichat (@drinkcat) the size check and the tests that ours follow (upstream #323
   - After a loss, a camera that fills every request is found again at the start of a frame. The
     library waited for a request that ends short before, which such a camera never sends.
   - After a start, the rest of an old payload is no longer taken for a frame, and nothing in it
-    is taken for the end of one.
+    is taken for the end of one. One exception: a rest of 3 to 17 bytes right after the stream
+    was opened can still come out, as a frame of four bytes at most.
   - Compressed bulk requests ask for whole USB packets and have no time limit. The limit of
     5 seconds counted from the submission, so it could cut the payloads of a slow camera.
   - Isochronous payloads are read as before. Only the frame buffer grows. Raw formats are
