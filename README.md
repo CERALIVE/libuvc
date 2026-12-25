@@ -30,6 +30,7 @@ This compares the fork with upstream v0.0.10.
 |---|---|---|---|
 | Camera sends H.265 | Format not supported | Supported | You can use the camera's H.265 mode |
 | Part of a frame is lost over USB | Delivers the frame with a gap in it | Drops the frame | No half-broken pictures from losses the library sees |
+| Camera sends a larger compressed frame than it announced | Cuts it | Delivers it whole, up to a safety limit | Large key frames arrive complete |
 | All USB requests of a stream have ended, as after an unplug | No error is reported | Polling returns an error, a callback can opt in | Your program gets a clear signal to reconnect |
 | Camera runs at 29.97 fps | Whole numbers only | Exact interval | You ask for the rate you mean |
 | Camera stops answering during a stop | Waits for USB without a limit | Gives up after five one-second USB waits run out | A dead camera alone doesn't block the stop for good |

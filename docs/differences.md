@@ -38,13 +38,16 @@ and no physical camera has been qualified with this version yet
   broken one. H.264 and H.265 frames build on each other, so later frames can still look wrong
   until the next key frame. The gap in `frame->sequence` tells your program that this happened.
 
-### Compressed frames over the camera's limit
+### Compressed frames larger than the camera states
 
-- **Upstream:** cuts the frame at the limit and delivers the first part. The rest can follow
+- **Upstream:** cuts the frame at the stated size and delivers the first part. The rest can follow
   as a second frame.
-- **This fork:** drops the frame and prints a message that names the limit.
-- **For live streaming:** decoders don't receive half a frame. The price is that a camera with
-  a limit that is too low loses all its larger frames.
+- **This fork:** delivers the whole frame, for any camera, up to a safety limit. If it can't tell
+  whether a frame is whole, it drops it. See
+  [Cameras that send more than they state](frames.md#cameras-that-send-more-than-they-state).
+- **For live streaming:** large key frames arrive whole, so the picture doesn't break when a scene
+  gets busy. This was tested with simulated USB and with recorded data from one camera, not yet
+  live.
 
 ### Cut-off MJPEG pictures
 

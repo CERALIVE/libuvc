@@ -715,13 +715,16 @@ static int publications;
 int __wrap_pthread_cond_broadcast(pthread_cond_t *c) {
   int rc = __real_pthread_cond_broadcast(c);
   if (!rc && waiting && c == &waiting->cb_cond) {
+    int queued = waiting->queued.used; /* behind the held one: the newest */
+    unsigned seq = queued ? waiting->queued.seq : waiting->hold_seq;
+    size_t bytes = queued ? waiting->queued.image_bytes : waiting->hold_bytes;
     ++broadcasts;
-    if (waiting->hold_seq && waiting->hold_seq != last_signalled && waiting->hold_bytes <= 32) {
+    if (seq && seq != last_signalled && bytes <= 32) {
       struct publication *p = &published[publications++ % 8];
-      *p = (struct publication){waiting->hold_seq, waiting->hold_bytes, {0}};
-      memcpy(p->data, waiting->holdbuf, p->bytes);
+      *p = (struct publication){seq, bytes, {0}};
+      memcpy(p->data, queued ? waiting->queued.image : waiting->holdbuf, p->bytes);
     }
-    last_signalled = waiting->hold_seq;
+    last_signalled = seq;
   }
   return rc;
 }
@@ -1247,6 +1250,12 @@ static void send_bytes(const uint8_t *p, int n) {
   CHECK(!completing);
 }
 
+/* packet()'s 13-byte header alone, which carries no picture. Right after a full
+ * compressed payload only a header length that the camera has used before counts. */
+static void show_header(uint8_t flags) {
+  send_bytes((uint8_t[13]){13, flags | UVC_STREAM_PTS | UVC_STREAM_SCR | UVC_STREAM_EOF}, 13);
+}
+
 /* packet()'s payload, delivered through the transport. */
 static void send_packet(uint8_t flags, uint8_t value) {
   uint8_t p[] = {13, flags | UVC_STREAM_PTS | UVC_STREAM_SCR,
@@ -1386,13 +1395,21 @@ static void wire_bounds(void) {
   close_stream(s);
 }
 
+/* A real picture begins with a start code, or with FF D8 FF for MJPEG. */
+static uint8_t sized_byte(size_t i) {
+  static const uint8_t start_code[] = {0, 0, 0, 1}, jpeg[] = {0xff, 0xd8, 0xff};
+  if (dev.streams->frame_format == UVC_FRAME_FORMAT_MJPEG)
+    return i < sizeof(jpeg) ? jpeg[i] : i;
+  return i < sizeof(start_code) ? start_code[i] : i;
+}
+
 /* A 32-byte limit, with the last payload crossing it by at most one. */
 static void sized_picture(int bytes, uint8_t end) {
   for (int i = 0; i < bytes; i += 14) {
     int n = bytes - i > 14 ? 14 : bytes - i;
     uint8_t p[16] = {2, i + n == bytes ? end : 0};
     for (int j = 0; j < n; ++j)
-      p[2 + j] = i + j;
+      p[2 + j] = sized_byte(i + j);
     send_bytes(p, n + 2);
   }
 }
@@ -1402,7 +1419,7 @@ static void sized_poll(uvc_stream_handle_t *s, unsigned seq, size_t bytes) {
   CHECK(uvc_stream_get_frame(s, &f, -1) == UVC_SUCCESS && f && f->sequence == seq);
   CHECK(f->data_bytes == bytes && f->frame_format == s->frame_format);
   for (size_t i = 0; i < bytes; ++i)
-    CHECK(((uint8_t *)f->data)[i] == i);
+    CHECK(((uint8_t *)f->data)[i] == sized_byte(i));
   CHECK(uvc_stream_get_frame(s, &f, -1) == UVC_SUCCESS && !f);
 }
 
@@ -2328,11 +2345,14 @@ static void rest_row(const struct rest_row *r) {
  * A picture publishes only if every payload of it arrived as one completion
  * that began a payload; a loss no header names is charged per the
  * drop-both decision. Expected: sequence, first byte and length of each
- * publication, in order. The first word of a name runs that row alone. */
+ * publication, in order; the first byte is the one after a start code, if there
+ * is one. The first word of a name runs that row alone. The raw rows are about
+ * full requests, which end a payload at once only if the pictures are raw. */
 #define STEP(status, ...) {status, sizeof((uint8_t[]){__VA_ARGS__}), {__VA_ARGS__}}
 #define EMPTY(status) {status, 0, {0}}
 #define X6(v) v, v, v, v, v, v
 #define X14(v) X6(v), X6(v), v, v
+#define S14(v) 0, 0, 1, X6(v), v, v, v, v, v /* the same behind a start code */
 /* Stop and start the handle; the first cancelled request had received the
  * step's bytes. A bulk camera then goes on where it was. In a raced restart
  * every request completes empty before its cancellation takes effect. */
@@ -2342,7 +2362,7 @@ static const struct script_row {
   const char *name;
   struct script_step steps[16];
   struct { unsigned seq; uint8_t first; size_t bytes; } pubs[4];
-  int iso;
+  int iso, raw;
 } sync_rows[] = {
   {"s1 abandoned rest, a fresh full payload follows",
    {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x83, X6(33)), STEP(0, 2, 0x80, X14(44)),
@@ -2351,7 +2371,16 @@ static const struct script_row {
   {"s2 a timeout that filled the request leaves no rest",
    {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x83, X14(33)), STEP(0, 2, 0x80, X14(44)),
     STEP(0, 2, 0x82, 55), STEP(0, 2, 0x83, 66), EMPTY(-1)},
-   .pubs = {{1, 11, 1}, {3, 44, 15}, {4, 66, 1}}},
+   .pubs = {{1, 11, 1}, {3, 44, 15}, {4, 66, 1}}, .raw = 1},
+  {"s12 the same, compressed, once the camera has shown that it splits its pictures",
+   {STEP(0, 2, 0x80, S14(11)), STEP(0, 2, 0x80, X14(12)), STEP(0, 2, 0x82, 13),
+    STEP(2, 2, 0x83, S14(33)), STEP(0, 2, 0x80, S14(44)),
+    STEP(0, 2, 0x82, 55), STEP(0, 2, 0x83, 66), EMPTY(-1)},
+   .pubs = {{1, 11, 29}, {3, 44, 15}, {4, 66, 1}}},
+  {"s14 the same, before that: the second payload may be the rest of the first",
+   {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x83, S14(33)), STEP(0, 2, 0x80, S14(44)),
+    STEP(0, 2, 0x82, 55), STEP(0, 2, 0x83, 66), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {4, 66, 1}}},
   {"s3 the rest shares a completion with the next payload",
    {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x83, X6(33)),
     STEP(0, X6(33), 33, 33, 2, 0x80, X6(44)), STEP(0, 2, 0x82, 55, 55, 55, 55, 55),
@@ -2387,7 +2416,11 @@ static const struct script_row {
     STEP(0, 2, 0x83, X14(41)), STEP(0, 2, 0x82, X14(42)), STEP(0, 2, 0x83, X14(43)),
     STEP(0, 2, 0x82, X14(44)), STEP(0, 2, 0x83, X6(45)), STEP(0, 2, 0x82, X14(46)),
     STEP(0, 2, 0x83, X14(47)), EMPTY(-1)},
-   .pubs = {{1, 11, 1}, {4, 47, 14}}},
+   .pubs = {{1, 11, 1}, {4, 47, 14}}, .raw = 1},
+  {"s13 the same, compressed: a picture's first bytes show a payload start",
+   {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x83, X6(22)), STEP(0, 2, 0x82, S14(40)),
+    STEP(0, 2, 0x83, S14(41)), STEP(0, 2, 0x82, S14(42)), STEP(0, 2, 0x83, 43), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {4, 41, 14}, {5, 42, 14}, {6, 43, 1}}},
   {"s11 eight pictures unread after a cut: thirteen lost",
    {STEP(0, 2, 0x83, 11), STEP(0, 2, 0x80, 12), STEP(2, 2), STEP(0, 2, 0x82, X14(40)),
     STEP(0, 2, 0x83, X14(41)), STEP(0, 2, 0x82, X14(42)), STEP(0, 2, 0x83, X14(43)),
@@ -2398,11 +2431,16 @@ static const struct script_row {
   {"m1 ISO: a loss joins two maximum-size pictures, the second one's end follows",
    {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, X14(21)), EMPTY(4), STEP(0, 2, 0x81, X14(31)),
     STEP(0, 2, 0x81, X14(32)), STEP(0, 2, 0x83, 33, 33, 33, 33), STEP(0, 2, 0x82, 44), EMPTY(-1)},
-   {{1, 11, 1}, {3, 44, 1}}, 1},
+   .pubs = {{1, 11, 1}, {3, 44, 1}}, .iso = 1},
   {"m2 bulk: the same loss on an EOF-less camera",
    {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, X14(21)), EMPTY(4), STEP(0, 2, 0x81, X14(31)),
     STEP(0, 2, 0x81, X14(32)), STEP(0, 2, 0x81, 33, 33, 33, 33), STEP(0, 2, 0x82, 44), EMPTY(-1)},
-   .pubs = {{1, 11, 1}, {3, 44, 1}}},
+   .pubs = {{1, 11, 1}, {3, 44, 1}}, .raw = 1},
+  {"m3 the same, compressed: the loss came in an open payload, so the next one is charged",
+   {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, S14(21)), EMPTY(4), STEP(0, 2, 0x81, X14(31)),
+    STEP(0, 2, 0x81, X14(32)), STEP(0, 2, 0x81, 33, 33, 33, 33), STEP(0, 2, 0x82, 44),
+    STEP(0, 2, 0x83, 55), EMPTY(-1)},
+   .pubs = {{1, 11, 1}, {4, 55, 1}}},
   {"o1 an overflow that reports nothing hides a cut payload",
    {STEP(0, 2, 0x82, 11), EMPTY(6), STEP(0, 2, 0x83, X6(0xee)), STEP(0, 2, 0x83, 33),
     STEP(0, 2, 0x82, 44), EMPTY(-1)},
@@ -2449,10 +2487,10 @@ static const struct script_row {
   {"p5 ISO restart inside a picture",
    {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, 22), EMPTY(RESTART), STEP(0, 2, 0x83, 33),
     STEP(0, 2, 0x82, 44), EMPTY(-1)},
-   {{1, 11, 1}, {2, 44, 1}}, 1},
+   .pubs = {{1, 11, 1}, {2, 44, 1}}, .iso = 1},
   {"p6 ISO restart, the next picture began during the pause",
    {STEP(0, 2, 0x82, 11), EMPTY(RESTART), STEP(0, 2, 0x83, 33), STEP(0, 2, 0x82, 44), EMPTY(-1)},
-   {{1, 11, 1}, {2, 44, 1}}, 1},
+   .pubs = {{1, 11, 1}, {2, 44, 1}}, .iso = 1},
   {"p7 bulk restart after a loss no header placed",
    {STEP(0, 2, 0x82, 11), EMPTY(4), EMPTY(RESTART), STEP(0, 2, 0x83, 33), STEP(0, 2, 0x82, 44),
     EMPTY(-1)},
@@ -2464,7 +2502,7 @@ static const struct script_row {
   {"p9 ISO restart, an empty EOF doesn't pay the charge",
    {STEP(0, 2, 0x82, 11), EMPTY(RESTART), STEP(0, 2, 0x83), STEP(0, 2, 0x82, 33),
     STEP(0, 2, 0x83, 44), EMPTY(-1)},
-   {{1, 11, 1}, {2, 44, 1}}, 1},
+   .pubs = {{1, 11, 1}, {2, 44, 1}}, .iso = 1},
   {"p10 bulk stop cuts a payload",
    {STEP(0, 2, 0x82, 11), STEP(RESTART, 2, 0x83, X6(33)), STEP(0, 2, 0x83, X6(0xee)),
     STEP(0, 2, 0x82, 44), STEP(0, 2, 0x83, 55), EMPTY(-1)},
@@ -2483,11 +2521,11 @@ static const struct script_row {
    .pubs = {{1, 11, 1}, {2, 44, 1}}},
   {"p15 ISO restart whose requests all completed first",
    {STEP(0, 2, 0x82, 11), EMPTY(RACED_RESTART), STEP(0, 2, 0x83, 33), STEP(0, 2, 0x82, 44), EMPTY(-1)},
-   {{1, 11, 1}, {2, 44, 1}}, 1},
+   .pubs = {{1, 11, 1}, {2, 44, 1}}, .iso = 1},
   {"p16 ISO restart, an empty payload with the error bit, then its picture's data",
    {STEP(0, 2, 0x82, 11), EMPTY(RESTART), STEP(0, 2, 0xc1), STEP(0, 2, 0x83, 44),
     STEP(0, 2, 0x82, 55), STEP(0, 2, 0x83, 66), EMPTY(-1)},
-   {{1, 11, 1}, {2, 55, 1}, {3, 66, 1}}, 1},
+   .pubs = {{1, 11, 1}, {2, 55, 1}, {3, 66, 1}}, .iso = 1},
   {"p17 bulk restart inside a cut picture: the next one is still charged",
    {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, 22), STEP(2, 2, 0x81, X6(23)), EMPTY(RESTART),
     STEP(0, X6(0xee), 0xee), STEP(0, 2, 0x83, 24), STEP(0, 2, 0x82, 33), STEP(0, 2, 0x83, 44), EMPTY(-1)},
@@ -2551,6 +2589,7 @@ static void script_row(const struct script_row *r) {
   snprintf(during, sizeof(during), "%s", r->name);
   tick = 0;
   broadcasts = 0;
+  raw_camera(r->raw);
   uvc_stream_handle_t *s = start_stream(r->iso);
   waiting = s;
   size_t got = 0;
@@ -2581,17 +2620,22 @@ static void script_row(const struct script_row *r) {
     waiting = s;
     CHECK(!completing);
     uvc_frame_t *f;
-    CHECK(uvc_stream_get_frame(s, &f, -1) == UVC_SUCCESS);
-    if (f) {
-      CHECK(got < 4 && f->sequence == r->pubs[got].seq);
-      CHECK(f->data_bytes == r->pubs[got].bytes && *(uint8_t *)f->data == r->pubs[got].first);
+    while (uvc_stream_get_frame(s, &f, -1) == UVC_SUCCESS && f) {
+      const uint8_t *first = f->data;
+      if (f->data_bytes > 3 && !first[0] && !first[1] && first[2] == 1)
+        first += 3;
+      CHECK(got < 4 && f->sequence == r->pubs[got].seq && *first == r->pubs[got].first);
+      /* A short raw picture is padded. */
+      CHECK((r->raw ? s->hold_bytes : f->data_bytes) == r->pubs[got].bytes);
       ++got;
     }
+    CHECK(!f && !s->lost);
   }
   CHECK((got == 4 || !r->pubs[got].seq) && broadcasts == tick && tick == (time_t)got);
   printf("%s: %zu published\n", r->name, got);
   waiting = NULL;
   close_stream(s);
+  raw_camera(0);
   during[0] = 0;
 }
 
@@ -2908,8 +2952,16 @@ static void full_payload(int status, uint8_t flags, uint8_t value, int n) {
   CHECK(!completing);
 }
 
+/* The empty packet with which a camera ends a full payload. A raw one needs none. */
+static void end_full(uvc_stream_handle_t *s) {
+  if (s->payload_open)
+    full_payload(LIBUSB_TRANSFER_COMPLETED, 0, 0, 0);
+}
+
 static void poll_full(uvc_stream_handle_t *s, uvc_error_t result, unsigned seq, uint8_t value) {
   uvc_frame_t *f;
+  if (seq)
+    end_full(s);
   CHECK(uvc_stream_get_frame(s, &f, -1) == result && !f == !seq);
   if (seq)
     CHECK(f->sequence == seq && f->data_bytes == 4 && *(uint8_t *)f->data == value);
@@ -2963,8 +3015,8 @@ static void lost_callback_wait(uvc_stream_handle_t *s) {
     full_payload(LIBUSB_TRANSFER_COMPLETED, 0, 0, 0);
     full_payload(LIBUSB_TRANSFER_COMPLETED, UVC_STREAM_EOF, 81, 16);
     full_payload(LIBUSB_TRANSFER_COMPLETED, UVC_STREAM_FID | UVC_STREAM_EOF, 82, 16);
+    end_full(s);
   }
-  (void)s;
 }
 
 static void lost_poll(uvc_stream_handle_t *s) {
@@ -2991,6 +3043,7 @@ static void lost_wakes(uvc_stream_handle_t *s) {
 
 static void lost_told(uvc_stream_handle_t *s) {
   full_payload(LIBUSB_TRANSFER_COMPLETED, UVC_STREAM_EOF, 11, 16);
+  end_full(s);
   s->user_cb = lost_callback;
   s->user_ptr = s;
   waits = callbacks = 0;
@@ -3042,6 +3095,7 @@ static void lost_found_wait(uvc_stream_handle_t *s) {
   full_payload(LIBUSB_TRANSFER_COMPLETED, 0, 0, 0);
   full_payload(LIBUSB_TRANSFER_COMPLETED, UVC_STREAM_EOF, 81, 16);
   full_payload(LIBUSB_TRANSFER_COMPLETED, UVC_STREAM_FID | UVC_STREAM_EOF, 82, 16);
+  end_full(s);
 }
 
 /* A picture is published before any poll sees the loss: first while a poll
@@ -3128,7 +3182,7 @@ static void lost_longest_header(uvc_stream_handle_t *s) {
   uint8_t longest[16] = {14, UVC_STREAM_EOH | UVC_STREAM_PTS | UVC_STREAM_SCR | UVC_STREAM_EOF};
   uvc_frame_t *f;
   send_bytes(longest, sizeof(longest));
-  CHECK(uvc_stream_get_frame(s, &f, -1) == UVC_SUCCESS && f && f->data_bytes == 2);
+  CHECK(uvc_stream_get_frame(s, &f, -1) == UVC_SUCCESS && f && s->hold_bytes == 2);
   full_payload(LIBUSB_TRANSFER_COMPLETED, UVC_STREAM_FID | UVC_STREAM_EOF, 12, 16);
   poll_full(s, UVC_SUCCESS, 2, 12);
   full_payload(LIBUSB_TRANSFER_TIMED_OUT, UVC_STREAM_EOF, 22, 8);
@@ -3149,6 +3203,7 @@ static void lost_overflows(uvc_stream_handle_t *s) {
 /* A picture published before the loss is still the next one polled. */
 static void lost_after_picture(uvc_stream_handle_t *s) {
   full_payload(LIBUSB_TRANSFER_COMPLETED, UVC_STREAM_EOF, 11, 16);
+  end_full(s);
   full_payload(LIBUSB_TRANSFER_TIMED_OUT, UVC_STREAM_FID | UVC_STREAM_EOF, 22, 8);
   for (int i = 0; i < LOST_AT; ++i)
     full_payload(LIBUSB_TRANSFER_COMPLETED, UVC_STREAM_EOF | (i & 1), 40 + i, 16);
@@ -3200,11 +3255,13 @@ static void lost_cold(uvc_stream_handle_t *s) {
       send_bytes(p, rest % size);
       p[1] |= UVC_STREAM_FID | UVC_STREAM_EOF;
       send_bytes(p, size); /* pays the charge */
+      end_full(s);
       poll_full(s, UVC_SUCCESS, 0, 0);
       p[1] ^= UVC_STREAM_FID;
       send_bytes(p, size);
+      end_full(s);
       CHECK(uvc_stream_get_frame(s, &f, -1) == UVC_SUCCESS && f && !library_logs);
-      CHECK(f->sequence == losses[i / 2].seq && f->data_bytes == (size_t)(size - header));
+      CHECK(f->sequence == losses[i / 2].seq && s->hold_bytes == (size_t)(size - header));
     } else {
       send_bytes(p, size);
       poll_full(s, UVC_ERROR_IO, 0, 0);
@@ -3235,6 +3292,7 @@ static void lost_endless(uvc_stream_handle_t *s, int period) {
       send_bytes(p, sizeof(p));
     }
     p[1] &= ~UVC_STREAM_EOF;
+    end_full(s);
     CHECK(uvc_stream_get_frame(s, &f, -1) == UVC_SUCCESS && f && f->data_bytes == 32);
     for (int i = 0; i < LOST_AT; ++i) {
       poll_full(s, UVC_SUCCESS, 0, 0);
@@ -3265,6 +3323,7 @@ static void oversize_markerless(void) {
   for (int iso = 0; iso <= 1; ++iso) {
     uvc_stream_handle_t *s = start_stream(iso);
     uint8_t p[16] = {12, UVC_STREAM_PTS | UVC_STREAM_SCR};
+    show_header(0);
     for (int i = 0; i < LOST_AT; ++i) {
       send_bytes(p, sizeof(p));
       poll_full(s, i + 1 == LOST_AT ? UVC_ERROR_IO : UVC_SUCCESS, 0, 0);
@@ -3296,6 +3355,7 @@ static void oversize_loss(int short_header) {
     char *log = NULL;
     size_t size = 0;
     FILE *err = stderr;
+    show_header(0);
     library_logs = 0;
     stderr = open_memstream(&log, &size);
     for (int i = 0; i < 7; ++i)
@@ -3405,6 +3465,8 @@ static void lost_full_eof(uvc_stream_handle_t *s) {
         send_bytes(request, sizeof(request));
       else
         send_bytes(p, k == 3 ? 13 : 16);
+      if (p[1] & UVC_STREAM_EOF)
+        end_full(s);
       CHECK(uvc_stream_get_frame(s, &f, -1) == UVC_SUCCESS && !library_logs);
       if (f)
         CHECK(k >= 6 && j == 7 && f->data_bytes == 32 && ++next == k - 5 - (k > 100));
@@ -3469,11 +3531,12 @@ static void notify_loss(uvc_stream_handle_t *s) {
   callbacks = 0;
   s = open_stream();
   CHECK(uvc_stream_start(s, loss_event, s, UVC_STREAM_NOTIFY_LOSS) == UVC_SUCCESS);
+  show_header(UVC_STREAM_EOH);
   for (int i = 0; i < LOST_AT; ++i)
     full_payload(LIBUSB_TRANSFER_COMPLETED, UVC_STREAM_ERR, 11, 16);
   rendezvous();
-  send_packet(UVC_STREAM_EOF, 11);
-  send_packet(UVC_STREAM_FID | UVC_STREAM_EOF, 12);
+  send_packet(UVC_STREAM_EOH | UVC_STREAM_EOF, 11);
+  send_packet(UVC_STREAM_EOH | UVC_STREAM_FID | UVC_STREAM_EOF, 12);
   rendezvous();
   unplug();
   unplug();
@@ -3507,11 +3570,12 @@ static void reserved_bit(uvc_stream_handle_t *s) {
   callbacks = 0;
   s = open_stream();
   CHECK(uvc_stream_start(s, picture_only, s, 1) == UVC_SUCCESS);
+  show_header(UVC_STREAM_EOH);
   for (int i = 0; i < LOST_AT; ++i)
     full_payload(LIBUSB_TRANSFER_COMPLETED, UVC_STREAM_ERR, 11, 16);
   CHECK(loss_pending(s));
-  send_packet(UVC_STREAM_EOF, 11);
-  send_packet(UVC_STREAM_FID | UVC_STREAM_EOF, 12);
+  send_packet(UVC_STREAM_EOH | UVC_STREAM_EOF, 11);
+  send_packet(UVC_STREAM_EOH | UVC_STREAM_FID | UVC_STREAM_EOF, 12);
   rendezvous();
   unplug();
   unplug();
@@ -3521,30 +3585,36 @@ static void reserved_bit(uvc_stream_handle_t *s) {
   alarm(0);
 }
 
+/* Most rows run twice, first with raw pictures, whose full payloads end at once,
+ * then with compressed ones. Two begin with one or two image bytes behind a long
+ * header. That can't be a compressed picture, and after a start it isn't taken for
+ * one. */
+enum lost_kind { BOTH, RAW_ONLY, COMPRESSED_ONLY };
 static const struct lost_row {
   const char *name;
   void (*run)(uvc_stream_handle_t *);
+  enum lost_kind kind;
 } lost_rows[] = {
-  {"l1 full payloads after a cut: polling reports the lost stream", lost_poll},
-  {"l2 full payloads after a cut: a waiting poll wakes with the error", lost_wakes},
-  {"l3 full payloads after a cut: the callback is only called with frames", lost_told},
-  {"l4 a reopened stream delivers the first picture", lost_reopened},
-  {"l5 a request that ends short finds a lost stream again", lost_found},
-  {"l6 a maximum-size picture with a short end is not reported lost", lost_not},
-  {"l7 a loss that ends before any poll sees it is still returned once", lost_briefly},
-  {"l8 restarts of the same handle: one report per loss", lost_restarts},
-  {"l9 requests that expire part-filled count by their bytes", lost_partly},
-  {"l10 the headers seen do not move the limit", lost_longest_header},
-  {"l11 a picture not polled yet comes before the loss", lost_after_picture},
-  {"l12 an overflow counts as a full request", lost_overflows},
-  {"l13 a cold handle's first loss has the budget of a warm one", lost_cold},
-  {"l14 a damaged picture that never ends is reported lost", lost_damaged_once},
-  {"l15 damage that keeps coming back doesn't put off the report", lost_damaged_often},
-  {"l16 pictures that end in full payloads are not a lost stream", lost_full_eof},
-  {"l17 a healthy camera with long headers is not reported lost", lost_nothing},
-  {"l18 consecutive stalled requests report loss even without data", stall_run},
-  {"l19 opted-in callbacks receive loss, recovery and unplug", notify_loss},
-  {"l20 the reserved low bit asks for no loss report", reserved_bit},
+  {"l1 full payloads after a cut: polling reports the lost stream", lost_poll, BOTH},
+  {"l2 full payloads after a cut: a waiting poll wakes with the error", lost_wakes, BOTH},
+  {"l3 full payloads after a cut: the callback is only called with frames", lost_told, BOTH},
+  {"l4 a reopened stream delivers the first picture", lost_reopened, BOTH},
+  {"l5 a request that ends short finds a lost stream again", lost_found, BOTH},
+  {"l6 a maximum-size picture with a short end is not reported lost", lost_not, BOTH},
+  {"l7 a loss that ends before any poll sees it is still returned once", lost_briefly, BOTH},
+  {"l8 restarts of the same handle: one report per loss", lost_restarts, BOTH},
+  {"l9 requests that expire part-filled count by their bytes", lost_partly, BOTH},
+  {"l10 the headers seen do not move the limit", lost_longest_header, RAW_ONLY},
+  {"l11 a picture not polled yet comes before the loss", lost_after_picture, BOTH},
+  {"l12 an overflow counts as a full request", lost_overflows, BOTH},
+  {"l13 a cold handle's first loss has the budget of a warm one", lost_cold, BOTH},
+  {"l14 a damaged picture that never ends is reported lost", lost_damaged_once, COMPRESSED_ONLY},
+  {"l15 damage that keeps coming back doesn't put off the report", lost_damaged_often, COMPRESSED_ONLY},
+  {"l16 pictures that end in full payloads are not a lost stream", lost_full_eof, BOTH},
+  {"l17 a healthy camera with long headers is not reported lost", lost_nothing, RAW_ONLY},
+  {"l18 consecutive stalled requests report loss even without data", stall_run, BOTH},
+  {"l19 opted-in callbacks receive loss, recovery and unplug", notify_loss, COMPRESSED_ONLY},
+  {"l20 the reserved low bit asks for no loss report", reserved_bit, COMPRESSED_ONLY},
 };
 
 static int lost_named(const char *name, int run) {
@@ -3555,15 +3625,21 @@ static int lost_named(const char *name, int run) {
     ++rows;
     if (!run)
       continue;
-    snprintf(during, sizeof(during), "%s", lost_rows[i].name);
-    tick = 0;
-    library_logs = 0;
-    uvc_stream_handle_t *s = start_stream(0);
-    waiting = s;
-    lost_rows[i].run(s);
-    waiting = NULL;
-    on_wait = NULL;
-    close_stream(dev.streams);
+    for (int raw = 1; raw >= 0; --raw) {
+      if (lost_rows[i].kind == (raw ? COMPRESSED_ONLY : RAW_ONLY))
+        continue;
+      snprintf(during, sizeof(during), "%s, %s", lost_rows[i].name, raw ? "raw" : "compressed");
+      tick = 0;
+      library_logs = 0;
+      raw_camera(raw);
+      uvc_stream_handle_t *s = start_stream(0);
+      waiting = s;
+      lost_rows[i].run(s);
+      waiting = NULL;
+      on_wait = NULL;
+      close_stream(dev.streams);
+      raw_camera(0);
+    }
     printf("%s\n", lost_rows[i].name);
     during[0] = 0;
   }
@@ -4013,7 +4089,19 @@ static struct spec_picture {
   size_t bytes, metas;
   uint32_t pts, scr;
   int sent; /* payloads built for it */
+  int broken; /* one of them can't be received whole */
 } spec_pictures[SPEC_PICTURES];
+
+/* The rule above lets a full request end a payload, and trusts a payload start after
+ * a request that failed without a byte and after a start. Compressed pictures have to
+ * show both. So with those the library is compared with the rule only up to the first
+ * such request, and after that with the truth: the generator knows every picture. */
+static struct {
+  int on;            /* past that request */
+  int newest;        /* the last picture that came out */
+  unsigned seq;      /* its number, 0 after a start */
+  unsigned exact, judged, out; /* requests compared with each, and pictures judged */
+} truth;
 
 static struct {
   int open, image, failed, unnamed, sync, charge; /* what the host can know */
@@ -4205,6 +4293,36 @@ static void spec_apply(struct spec_unit u, size_t k) {
     spec_silence(0);
 }
 
+/* Whatever comes out is one whole picture of the camera, a later one than before, and
+ * its number shows if one is missing in between. */
+static void spec_judge(uvc_stream_handle_t *s) {
+  uvc_frame_t *f;
+  uvc_error_t result;
+  while ((result = uvc_stream_get_frame(s, &f, -1)) == UVC_SUCCESS && f) {
+    int k = truth.newest + 1;
+    while (k < SPEC_PICTURES && (spec_pictures[k].bytes != f->data_bytes ||
+           memcmp(spec_pictures[k].data, f->data, f->data_bytes)))
+      ++k;
+    CHECK(k < SPEC_PICTURES && !spec_pictures[k].broken);
+    const struct spec_picture *p = &spec_pictures[k];
+    /* A payload dropped before its picture's first bytes was only a header: what that
+     * said can be missing, but nothing else may take its place. */
+    size_t m = 0;
+    for (size_t i = 0; i < p->metas; ++i)
+      m += m < f->metadata_bytes && ((uint8_t *)f->metadata)[m] == p->meta[i];
+    CHECK(m == f->metadata_bytes);
+    if (s->hold_seq == f->sequence) { /* else one behind it is held by now */
+      CHECK(s->hold_pts == p->pts || !s->hold_pts);
+      CHECK(s->hold_last_scr == p->scr || s->hold_last_scr < p->scr);
+    }
+    CHECK(f->sequence > truth.seq + (truth.seq && k > truth.newest + 1));
+    truth.newest = k;
+    truth.seq = f->sequence;
+    ++truth.out;
+  }
+  CHECK(result == UVC_SUCCESS || result == UVC_ERROR_IO);
+}
+
 /* Compare everything a consumer can observe with the model. */
 static void spec_compare(uvc_stream_handle_t *s, int iso) {
   static const struct spec_picture none;
@@ -4212,6 +4330,15 @@ static void spec_compare(uvc_stream_handle_t *s, int iso) {
   uvc_frame_t *f;
   snprintf(during, sizeof(during), "spec_%s sequence %u step %u", iso ? "iso" : "bulk",
            spec_index, ++spec.step);
+  /* The rule knows one picture only: the second that a request ends hides the first. */
+  truth.on |= s->queued.used;
+  if (truth.on) {
+    ++truth.judged;
+    spec_judge(s);
+    publications = spec_publications = 0;
+    return;
+  }
+  ++truth.exact;
   CHECK(s->seq == spec.seq && s->hold_seq == spec.held_seq);
   CHECK(tick == spec.tick && broadcasts == spec.signals);
   CHECK(s->hold_bytes == p->bytes && !memcmp(s->holdbuf, p->data, p->bytes));
@@ -4233,7 +4360,9 @@ static void spec_compare(uvc_stream_handle_t *s, int iso) {
   CHECK(f && f->sequence == spec.held_seq && f->data_bytes == shown);
   CHECK(!memcmp(f->data, p->data, shown) && f->metadata_bytes == p->metas);
   CHECK(!p->metas || !memcmp(f->metadata, p->meta, p->metas));
-  spec.polled = spec.held_seq;
+  spec.polled = truth.seq = spec.held_seq;
+  truth.newest = spec.held;
+  ++truth.out;
 }
 
 /* What a cut unit still tells: the flags once two bytes under a valid
@@ -4354,6 +4483,7 @@ static void spec_bulk_complete(uvc_stream_handle_t *s, int status, const uint8_t
   completing = !terminal;
   t->callback(t);
   CHECK(!completing);
+  truth.on |= !spec_raw && (k == ctrl.dwMaxPayloadTransferSize || s->unproven_starts);
   spec_bulk_rule(status, buf, k, start_p, start_o);
   spec_compare(s, 0);
 }
@@ -4394,6 +4524,8 @@ static void spec_restart_rule(int iso, const uint8_t *buf, size_t k, int start_p
 static void spec_restart(uvc_stream_handle_t *s, int iso, const uint8_t *buf, size_t k,
                          int start_p, size_t start_o) {
   restart_stream(s, buf, k);
+  truth.on |= !spec_raw && !iso;
+  truth.seq = 0;
   spec_restart_rule(iso, buf, k, start_p, start_o);
   spec_covered[COVER_STOP_CUT] += k != 0;
   if (spec_random(3) == 0) /* This camera did begin again. */
@@ -4417,6 +4549,7 @@ static uvc_stream_handle_t *spec_reopen(uvc_stream_handle_t *s) {
   s = start_stream(0);
   waiting = s;
   publications = spec_publications = 0;
+  truth.on = truth.seq = 0;
   spec_begin();
   spec_next_picture();
   ++spec_covered[COVER_REOPENED];
@@ -4636,6 +4769,8 @@ static size_t spec_payload(int k, int j, uint8_t flags, size_t data, int full, i
     u->b[n++] = idle ? 0xee : 0xa0 + 4 * k + j;
   for (size_t i = 0; i < data; ++i)
     u->b[n++] = 1 + (31 * k + 15 * j + i) % 250;
+  if (first && data > 4)
+    memcpy(u->b + n - data, (uint8_t[]){0, 0, 0, 1}, 4); /* as a real picture begins */
   u->n = n;
   u->first = first;
   u->last = last;
@@ -4658,6 +4793,7 @@ static size_t spec_payload(int k, int j, uint8_t flags, size_t data, int full, i
 static void spec_impair(int k, int error) {
   struct spec_payload *u = &spec_stream[spec_units - 1];
   unsigned r = error ? 0 : spec_random(100);
+  spec_pictures[k].broken |= r < 12;
   if (r < 4) {
     u->b[1] |= UVC_STREAM_ERR;
     u->meaning = (struct spec_unit){SPEC_NAMED, k, u->b[1], u->meaning.data, 0};
@@ -4687,6 +4823,8 @@ static void spec_sequence(int iso, unsigned index) {
   memset(&spec_iso, 0, sizeof(spec_iso));
   memset(&spec_dev, 0, sizeof(spec_dev));
   spec_units = 0;
+  truth.on = truth.seq = 0;
+  truth.newest = -1;
   spec_iso.outage = -1;
   spec_index = index;
   spec_state = (0x9e3779b9u ^ (index + 1) * 2654435761u ^ (iso ? 0x85ebca6bu : 0)) | 1;
@@ -4782,10 +4920,17 @@ static void spec_suite(int iso) {
   mute_library = 1;
   for (spec_raw = 0; spec_raw < 2; ++spec_raw) {
     raw_camera(spec_raw);
+    memset(&truth, 0, sizeof(truth));
+    unsigned published = spec_covered[COVER_PUBLISHED];
     for (unsigned i = 0; i < SPEC_SEQUENCES; ++i)
       spec_sequence(iso, i);
+    published = spec_covered[COVER_PUBLISHED] - published;
+    printf("spec_%s, %s: %u sequences, %u requests against the rule and %u against the truth, "
+           "%u pictures out, %u by the rule\n", iso ? "iso" : "bulk", spec_raw ? "raw" : "compressed",
+           SPEC_SEQUENCES, truth.exact, truth.judged, truth.out, published);
+    /* Only compressed bulk pictures may cost more than the rule says. */
+    CHECK(spec_raw || iso ? !truth.judged : truth.exact && truth.judged);
   }
-  printf("spec_%s: %u sequences, compressed and raw\n", iso ? "iso" : "bulk", SPEC_SEQUENCES);
   for (int c = 0; c < COVERS; ++c) {
     printf("  %-20s %u\n", spec_cover_names[c], spec_covered[c]);
     if (!((iso ? bulk_only : iso_only) & 1ull << c))
@@ -4807,7 +4952,11 @@ static void spec_suite(int iso) {
  * picture, polling reports the stream lost, and after a reopen the first
  * picture is published. Image bytes imitate payload headers.
  *
- * live_bulk and live_iso judge the library. live_model puts the same traces
+ * live_bulk and live_iso judge the library. A full request ends a payload only if
+ * the pictures are raw, so live_bulk sends such, and live_compressed sends the same
+ * losses to cameras with compressed pictures, with and without a start code. They send
+ * no empty packet either, so a picture that ends in a full payload comes out of the
+ * next request. live_model puts the same traces
  * through the rule of the model above and judges what that publishes, so the
  * two models can't agree on a blind spot: they must publish the same
  * pictures as the library, and the model must keep the drop rule itself. */
@@ -4843,6 +4992,8 @@ static struct {
   int newest, polled, gap; /* pictures published, polled, missing in between */
 } cam;
 static int shadow; /* judge the model's publications, not the library's */
+static int joins; /* its pictures are compressed */
+static int start_codes; /* and begin with a start code. Else they are too short to tell. */
 enum { LIVE_LOST = 384, UNREAD = 12 };
 
 static const struct camera *live_style(int k) {
@@ -4859,6 +5010,8 @@ static size_t live_payload(int k, int j, uint8_t *b) {
          (last && c->eof ? UVC_STREAM_EOF : 0);
   for (size_t i = 2; i < n; ++i)
     b[i] = i & 1 ? 0x82 | (k & 1) : 2;
+  if (start_codes && !j && n == 16)
+    memcpy(b + 12, (uint8_t[]){0, 0, 1}, 3);
   if (n > 12)
     b[n - 1] = 0x40 + 4 * k + j;
   return n;
@@ -4986,7 +5139,9 @@ static void live_seen(void) {
     if (cam.newest <= cam.touched)
       cam.first = k;
     cam.newest = k;
-    cam.quiet = live_style(k)->eof ? 0 : cam.last; /* ended by the next one's start */
+    /* Without an EOF the next one's start ends it, and shows the end of a full
+     * compressed payload. */
+    cam.quiet = live_style(k)->eof && !(joins && live_style(k)->full) ? 0 : cam.last;
   }
   publications = spec_publications = 0;
 }
@@ -5014,8 +5169,13 @@ static uvc_error_t live_poll(void) {
   uvc_frame_t *f;
   uvc_error_t result = uvc_stream_get_frame(waiting, &f, -1);
   CHECK(!f == (cam.polled == cam.newest));
-  if (f)
-    CHECK(live_picture(f->data, f->data_bytes) == cam.newest);
+  if (f && waiting->hold_seq > f->sequence) { /* The request ended two. */
+    CHECK(joins && live_picture(f->data, f->data_bytes) > cam.polled);
+    result = uvc_stream_get_frame(waiting, &f, -1);
+    CHECK(f);
+  }
+  if (f) /* A short raw picture is padded. */
+    CHECK(live_picture(f->data, joins ? f->data_bytes : waiting->hold_bytes) == cam.newest);
   if (shadow)
     CHECK(result == (!f && spec.lost ? UVC_ERROR_IO : UVC_SUCCESS));
   cam.polled = cam.newest;
@@ -5174,7 +5334,11 @@ static void live_sweep(int iso) {
   }
   printf("live_%s%s: %u single losses, %u streams lost and reopened\n", iso ? "iso" : "bulk",
          shadow ? " in the model" : "", live_combos, live_reopens);
-  CHECK(live_combos == (iso ? 407 : 2377) && live_reopens == (iso ? 0 : 835));
+  CHECK(live_combos == (iso ? 407 : 2377));
+  if (!joins)
+    CHECK(live_reopens == (iso ? 0 : 835));
+  else if (start_codes) /* It shows where a payload starts, so fewer streams stay lost. */
+    CHECK(live_reopens < 835);
 }
 
 /* The most pictures one loss can cost. The pictures around it end in every
@@ -5237,9 +5401,10 @@ static void cost_sweep(int iso) {
   for (int n = 0; !iso && n <= UNREAD; ++n)
     printf("%s%d", n ? "," : "; with 0-12 pictures unread: ", cost_by_unread[n]);
   printf("\n");
+  /* A start code can end a loss before a short request does, never later. */
   for (int n = 1; !iso && n <= UNREAD; ++n)
-    CHECK(cost_by_unread[n] == n + 4);
-  CHECK(cost_worst == (iso ? 3 : 16));
+    CHECK(joins ? cost_by_unread[n] <= n + 4 : cost_by_unread[n] == n + 4);
+  CHECK(joins ? cost_worst <= 16 : cost_worst == (iso ? 3 : 16));
 }
 
 enum { TARGET = 0x81, OTHER = 0x82, NONE = -1 };
@@ -5785,13 +5950,24 @@ int main(int argc, char **argv) {
   } else if (!strcmp(name, "leak_control")) {
     leak_control();
   } else if (!strcmp(name, "live_bulk") || !strcmp(name, "live_iso")) {
+    raw_camera(!strcmp(name, "live_bulk"));
     live_sweep(!strcmp(name, "live_iso"));
+  } else if (!strcmp(name, "live_compressed")) {
+    joins = 1;
+    for (start_codes = 0; start_codes < 2; ++start_codes)
+      live_sweep(0);
   } else if (!strcmp(name, "live_model")) {
-    shadow = 1;
+    shadow = spec_raw = 1;
+    raw_camera(1);
     live_sweep(0);
+    raw_camera(spec_raw = 0);
     live_sweep(1);
   } else if (!strcmp(name, "cost_bulk") || !strcmp(name, "cost_iso")) {
+    raw_camera(!strcmp(name, "cost_bulk"));
     cost_sweep(!strcmp(name, "cost_iso"));
+  } else if (!strcmp(name, "cost_compressed")) {
+    joins = start_codes = 1;
+    cost_sweep(0);
   } else if (!strcmp(name, "spec_bulk") || !strcmp(name, "spec_iso")) {
     spec_suite(!strcmp(name, "spec_iso"));
   } else if (!strcmp(name, "bulk_timeouts") || !strcmp(name, "iso_timeouts")) {

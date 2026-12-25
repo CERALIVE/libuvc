@@ -76,7 +76,9 @@ has to build with those too, test for it with a link check.
 
 A payload is one chunk of video data as the camera sends it, and a frame is often split into many. It
 isn't the same as a USB transfer, which is a request by the library to fetch data. The
-camera and the library agree on the largest payload before the stream starts.
+camera and the library agree on the largest payload before the stream starts. Some cameras send larger
+ones anyway. For compressed video the library
+[joins them](frames.md#cameras-that-send-more-than-they-state).
 
 - `uvc_get_stream_ctrl_format_size()` accepts a larger payload than the camera first
   offered, as long as the format and size match.

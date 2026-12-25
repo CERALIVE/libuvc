@@ -295,6 +295,33 @@ typedef struct uvc_device_info {
 
 #define LIBUVC_XFER_META_BUF_SIZE ( 4 * 1024 )
 
+/* No compressed picture grows past this, whatever its width and height. */
+#define LIBUVC_PICTURE_CEILING (128u * 1024 * 1024)
+
+/* What is known about a full bulk request on a compressed stream, see
+ * receive_bulk(). */
+enum uvc_open_payload {
+  UVC_PAYLOAD_CLOSED, /* The next request begins a payload. */
+  UVC_PAYLOAD_OPEN,   /* It may go on in the next request, and its picture waits. */
+  UVC_PAYLOAD_SKIPPED /* The same, but its picture has failed. */
+};
+
+/* Whether a full payload may go on past dwMaxPayloadTransferSize, least likely first. */
+enum uvc_overruns {
+  UVC_TWO_SIZES, /* A picture can be larger than a payload: the camera may split it there. */
+  UVC_ONE_SIZE,  /* It states one size for both, so it doesn't. */
+  UVC_WENT_PAST  /* A payload did go on. */
+};
+
+/* A finished picture that waits behind the held one. */
+struct uvc_queued_picture {
+  uint8_t *image, *meta;
+  size_t image_size, image_bytes, meta_bytes;
+  uint32_t seq, pts, last_scr;
+  struct timespec finished;
+  uint8_t used;
+};
+
 struct uvc_stream_handle {
   struct uvc_device_handle *devh;
   struct uvc_stream_handle *prev, *next;
@@ -319,7 +346,7 @@ struct uvc_stream_handle {
   uint8_t restarted; /* No readable header since the last start. */
   uint8_t short_header_logged;
   uint8_t oversize_logged;
-  uint8_t oversized; /* This picture ran past the camera's limit. */
+  uint8_t oversized; /* This picture ran past the ceiling. */
   uint8_t oversized_pictures; /* Since the start or the last published one, at most eight. */
   uint8_t lost; /* Silence, consecutive stalls or no transfer left; read under cb_mutex. */
   uint8_t loss_unpolled; /* Pending poll or opt-in callback report under cb_mutex. */
@@ -329,6 +356,27 @@ struct uvc_stream_handle {
   uint32_t last_scr, hold_last_scr;
   size_t got_bytes, hold_bytes;
   uint8_t *outbuf, *holdbuf;
+  size_t out_size, hold_size; /* Set once a buffer has grown past dwMaxVideoFrameSize. */
+  size_t picture_ceiling; /* No compressed picture of this stream grows past it. */
+  struct uvc_queued_picture queued; /* Only one bulk request can fill it; under cb_mutex. */
+  uint32_t requests, hold_request; /* Bulk requests, and the one that held the picture. */
+  uint8_t hold_taken; /* The client has read the held picture; under cb_mutex. */
+  uint16_t packet_size; /* Of the bulk endpoint. */
+  uint8_t payload_open; /* enum uvc_open_payload */
+  uint8_t open_length, open_flags; /* Of the last readable header; length 0 before the first. */
+  uint8_t overruns; /* enum uvc_overruns */
+  uint8_t splits; /* Headers in a row with which a picture went on after a full payload, up to 2. */
+  uint8_t split_unproven; /* The picture in progress went on like that with fewer than 2. */
+  uint8_t split_signs; /* Such headers in a row while overruns is set. */
+  uint8_t fid_toggles; /* The last picture had another frame ID than the one before it. */
+  uint8_t odd_flags; /* Header flags that should never change, but do on this camera. */
+  uint8_t maybe_length, maybe_flags; /* The last unusual header that may have been one. */
+  uint8_t unproven_starts; /* 3: the next payload has to show a picture's first bytes, else it is
+                            * dropped. 2: the same, if it is long enough to tell. 1: one was
+                            * dropped, and the next has to show them, else its picture fails,
+                            * or it is dropped too if its header is no usual one. */
+  uint8_t header_lengths[32]; /* One bit for each header length seen in this mode. */
+  uint8_t join_logged;
   pthread_mutex_t cb_mutex;
   pthread_cond_t cb_cond;
   pthread_t cb_thread;

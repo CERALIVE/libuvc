@@ -224,6 +224,7 @@ if(BUILD_TESTING)
   if(ENABLE_UVC_DEBUGGING)
     target_compile_definitions(uvc_frame_assertions PRIVATE LIBUVC_TEST_DEBUG_TRACES)
   endif()
+  add_executable(uvc_whole_picture_assertions tests/whole_picture_assertions.c)
   add_executable(uvc_teardown_assertions tests/teardown_assertions.c)
   add_executable(uvc_status_race_assertions tests/status_race_assertions.c)
   add_executable(uvc_registration_assertions tests/registration_assertions.c)
@@ -239,6 +240,7 @@ if(BUILD_TESTING)
     uvc_negotiation_assertions
     uvc_transfer_assertions
     uvc_frame_assertions
+    uvc_whole_picture_assertions
     uvc_teardown_assertions
     uvc_status_race_assertions
     uvc_registration_assertions
@@ -302,6 +304,13 @@ if(BUILD_TESTING)
       libusb_handle_events_timeout_completed libusb_interrupt_event_handler
       libusb_get_ss_endpoint_companion_descriptor uvc_reattach_guard_destroy)
     set_property(TARGET uvc_frame_assertions APPEND_STRING
+      PROPERTY LINK_FLAGS " -Wl,--wrap=${seam}")
+  endforeach()
+  foreach(seam pthread_cond_timedwait libusb_control_transfer libusb_submit_transfer
+      libusb_cancel_transfer libusb_claim_interface libusb_release_interface
+      libusb_detach_kernel_driver libusb_attach_kernel_driver
+      libusb_set_interface_alt_setting libusb_get_ss_endpoint_companion_descriptor)
+    set_property(TARGET uvc_whole_picture_assertions APPEND_STRING
       PROPERTY LINK_FLAGS " -Wl,--wrap=${seam}")
   endforeach()
   set_property(TARGET uvc_teardown_assertions APPEND_STRING
@@ -388,7 +397,7 @@ if(BUILD_TESTING)
       delayed_callback damage_poll damage_delayed damage_stop retry_regressions
       bulk_timeouts iso_timeouts restart late_completion bulk_rest spec_bulk spec_iso
       bulk_sync header_fields stream_lost restart_inside header_warning live_bulk live_iso
-      live_model cost_bulk cost_iso stream_interface endpoint_budget
+      live_compressed live_model cost_bulk cost_compressed cost_iso stream_interface endpoint_budget
       interface_lookup claim_numbers transfers_gone_bulk transfers_gone_iso
       frame_source empty_frame refused_growth duplicate_metadata duplicate_refused
       odd_size_start resize_poll mode_poll current_ctrl
@@ -404,7 +413,18 @@ if(BUILD_TESTING)
   # cost_bulk replays 231,336 single losses, each through a stream open, start,
   # stop and close. That takes about a second of CPU in a Debug build, and a
   # slow shared runner needed more than 5 s. Bound it for a hang, not the work.
-  set_tests_properties(libuvc.frame.cost_bulk PROPERTIES TIMEOUT 60)
+  set_tests_properties(libuvc.frame.cost_bulk libuvc.frame.cost_compressed PROPERTIES TIMEOUT 60)
+  # Real picture sizes, for every camera, format and seed: bound a hang, not the work.
+  foreach(case_name all_whole all_whole_noise exact_empty exact_no_empty padded no_eof eof_if_it_fits
+      error_flag faults restart_inside restart_fresh leftover_at_start lookalikes
+      other_header_length other_header_inside shared_request changed_header bare_header
+      one_look_alike rests_name_nothing nothing_earns_trust
+      ceiling endless unplugged storm split_pictures changing_headers mode_change wire requests
+      raw_unchanged iso_unchanged callback_gets_both hard_ceiling)
+    add_test(NAME libuvc.whole_picture.${case_name}
+      COMMAND uvc_whole_picture_assertions --case ${case_name})
+    set_tests_properties(libuvc.whole_picture.${case_name} PROPERTIES TIMEOUT 60)
+  endforeach()
   foreach(case_name
       status_xfer_stops_before_control_release
       every_claimed_interface_released_control_last
