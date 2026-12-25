@@ -78,14 +78,18 @@ before. This has some effects:
 - One transfer can complete two frames. Your program gets both, one after the other.
 - A camera whose header flags change in the middle of a frame can lose the first large frame after a mode is
   set. From then on the library knows its headers.
+- A camera that splits its frames at the stated payload size can lose one frame after a mode is set: the first
+  one that is split, if it has just two payloads and no time stamp in its headers. One header could be a
+  look-alike, so the library waits for a second one.
 - If a camera leaves out the empty packet, two frames can share a transfer. The library drops both.
 
 What the library can't tell apart:
 
-- **A part that looks exactly like a header.** This concerns only cameras that state two different sizes and
-  set no end-of-frame flag on a large frame. The next part of such a frame can look by chance like the
-  header of a camera that splits its frames. If that happens before the library has joined a
-  payload of that stream, one frame can come out damaged. The chance is about 1 in 4,000 for each part.
+- **Parts that look exactly like headers.** The next part of a large frame can look like a header by chance,
+  about once in 4,000 parts of random data. That costs the frame, but doesn't damage one. A frame comes out
+  damaged only if two parts in a row look like that before the library has joined a payload of the stream,
+  or if a part also has the first bytes of a new frame behind the header. For random data either is less
+  likely than one in a million.
 - **Wrong flags.** If a camera sends a wrong frame ID or leaves out an end-of-frame flag, two frames can
   come out as one.
 - **A tiny rest.** Right after a stream was opened, the last four bytes or less of an old frame can come

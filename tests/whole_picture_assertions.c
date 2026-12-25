@@ -130,21 +130,8 @@ static uint32_t rnd(uint32_t n) {
   return random_state % n;
 }
 
-/* Whether two bytes inside a picture read as the 2-byte header of a next payload that
- * goes on with it. Nothing can tell that from a camera that splits the picture there,
- * and such cameras work and must go on working. It takes a camera that sets no EOF on
- * a large picture and states two sizes, before the first of them that is joined, and
- * then a chance of about 1 in 4,000. So these cases leave it out. Any other look-alike
- * stays in. */
-static int reads_as_next(const uint8_t *b, uint8_t flags) {
-  size_t length = 2 + (b[1] & UVC_STREAM_PTS ? 4 : 0) + (b[1] & UVC_STREAM_SCR ? 6 : 0);
-  return b[0] == length &&
-      !((b[1] ^ flags) & ~(UVC_STREAM_EOF | UVC_STREAM_PTS | UVC_STREAM_SCR | UVC_STREAM_ERR));
-}
-
-/* The rest of a picture can also look like the header of a next one by chance, about once
- * in 16,000 joined requests, and that costs the picture. A case that wants every picture
- * sets this, and then no rest does. */
+/* The rest of a picture can look like a header by chance, and that costs the picture. A
+ * case that wants every picture sets this, and then no rest does. */
 static int no_chance;
 
 /* One wire payload: a 2-byte header and a picture of n bytes that begins as real
@@ -161,14 +148,11 @@ static uint8_t *payload(size_t n, uint8_t flags) {
     memcpy(b + 2, (uint8_t[]){0xff, 0xd8, 0xff, 0xdb}, n < 4 ? n : 4);
   else
     memcpy(b + 2, (uint8_t[]){0, 0, 0, 1, 0x65}, n < 5 ? n : 5);
-  for (size_t at = endpoint.wMaxPacketSize; at < n + 2; at += endpoint.wMaxPacketSize)
-    if (no_chance) {
-      b[at] = 0x55;
-      if (at <= n)
-        b[at + 1] = 0; /* no EOH */
-    } else if (!(flags & UVC_STREAM_EOF) && at <= n && reads_as_next(b + at, b[1])) {
-      b[at] = 0x55;
-    }
+  for (size_t at = endpoint.wMaxPacketSize; no_chance && at < n + 2; at += endpoint.wMaxPacketSize) {
+    b[at] = 0x55;
+    if (at <= n)
+      b[at + 1] = 0; /* no EOH */
+  }
   sent[pictures].image = malloc(n ? n : 1);
   CHECK(sent[pictures].image);
   memcpy(sent[pictures].image, b + 2, n);
@@ -590,37 +574,46 @@ static void endless(void) {
 /* A camera that keeps its stated size: 15,360 bytes a payload with no short packet
  * between them, as the MS2130 HDMI stick sends them, and a short one at the end of
  * most pictures. Each picture comes out of the request that ends it, or of the next one
- * if it has no EOF or ends in a full payload. */
+ * if it has no EOF or ends in a full payload. One can go: the first that is split, if it
+ * has two payloads and no time stamp. Nothing tells it from the picture in
+ * one_look_alike(). */
 static void split_pictures(void) {
   static uint8_t unit[15360];
   frame.wWidth = 1920;
   frame.wHeight = 1080;
   for (int f = 0; f < 3; ++f)
-    for (int eof = 1; eof >= 0; --eof) {
+    for (int mode = 0; mode < 4; ++mode) {
+      int eof = !(mode & 1), header = mode & 2 ? 6 : 2; /* 6: with a time stamp */
+      size_t room = sizeof(unit) - header;
+      snprintf(during, sizeof(during), "seed %u, format %d, mode %d", seed, compressed[f], mode);
       endpoint.wMaxPacketSize = 512;
       set_format(compressed[f]);
       mjpeg = compressed[f] == UVC_FRAME_FORMAT_MJPEG;
       open_camera(4147200, sizeof(unit));
       start(NULL);
       CHECK(request() == sizeof(unit));
-      for (int i = 0, waits = 0; i < 60; ++i) {
+      for (int i = 0, waits = 0, gone = 0; i < 60; ++i) {
         /* Every fifth ends in a full payload. */
-        size_t n = i % 5 == 4 ? 15358 * (1 + rnd(6)) : 15359 + rnd(90000);
+        size_t n = i % 5 == 4 ? room * (1 + rnd(6)) : room + 1 + rnd(90000);
         uint8_t *b = payload(n, 0);
-        for (size_t at = 0; at < n; at += 15358) {
-          size_t take = n - at < 15358 ? n - at : 15358;
-          unit[0] = 2;
-          unit[1] = b[1] | (eof && at + take == n ? EOF_ : 0);
-          memcpy(unit + 2, b + 2 + at, take);
-          CHECK(delivered == pictures - 1 - (waits && !at));
-          complete(DONE, unit, take + 2);
+        for (size_t at = 0; at < n; at += room) {
+          size_t take = n - at < room ? n - at : room;
+          unit[0] = header;
+          unit[1] = b[1] | (eof && at + take == n ? EOF_ : 0) | (header == 6 ? UVC_STREAM_PTS : 0);
+          if (header == 6)
+            memset(unit + 2, i + 1, 4);
+          memcpy(unit + header, b + 2 + at, take);
+          CHECK(delivered == pictures - 1 - gone - (waits && !at));
+          complete(DONE, unit, take + header);
         }
         free(b);
-        waits = !eof || n % 15358 == 0;
-        CHECK(delivered == pictures - waits);
+        gone += !i && header == 2 && n <= 2 * room;
+        waits = !(gone && !i) && (!eof || n % room == 0);
+        CHECK(delivered == pictures - gone - waits);
       }
       close_camera();
     }
+  during[0] = 0;
   frame.wWidth = frame.wHeight = 64;
 }
 
@@ -810,6 +803,67 @@ static void other_header_length(void) {
   }
 }
 
+/* The rest of the first large picture reads as the header of a payload that goes on with
+ * it: the right length and flags and the same frame ID, and with a time stamp just not the
+ * same one. A camera that splits its pictures can send exactly that, but one such header
+ * is no proof, so no part may come out alone. Later large pictures are joined again. */
+static void one_look_alike(void) {
+  for (int i = 0; i < 20; ++i) {
+    if (i) {
+      close_camera();
+      open_camera(shape->frame, shape->payload);
+      start(NULL);
+    }
+    small_pictures(rnd(3));
+    size_t header = i & 2 ? 6 : 2, q = request(), n = q + 40 + rnd(q - 40);
+    uint8_t *b = payload(n - header, 0), *stamped = malloc(n);
+    CHECK(stamped);
+    stamped[0] = header;
+    stamped[1] = b[1] | (header == 6 ? UVC_STREAM_PTS : 0);
+    memset(stamped + 2, 0x11, header - 2);
+    memcpy(stamped + header, b + 2, n - header);
+    memcpy(stamped + q, stamped, 2);
+    stamped[q + 1] |= i & 1 ? EOF_ : 0;
+    memcpy(sent[pictures - 1].image + q - header, stamped + q, 2);
+    send_rest(stamped, 0, n, 1);
+    free(stamped);
+    free(b);
+    no_chance = 1;
+    int had = delivered;
+    for (int k = 0; k < 4; ++k)
+      send_picture(q + 700 + rnd(3000), EOF_);
+    CHECK(delivered >= had + 3 && newest == pictures - 1); /* one more to see the mistake */
+    no_chance = 0;
+  }
+}
+
+/* Two rests in a row after a stop, then the end of the same picture with a good header.
+ * What a rest has where the flags would be names no picture and ends none, so that end
+ * doesn't come out as a picture. */
+static void rests_name_nothing(void) {
+  static uint8_t rest[300];
+  for (int i = 0; i < 60; ++i) {
+    small_pictures(2);
+    uint8_t old = fid ^ UVC_STREAM_FID;
+    for (int part = 0; part < 3; ++part) {
+      for (size_t j = 0; j < sizeof(rest); ++j)
+        rest[j] = rnd(256);
+      rest[0] = part == 2 ? 2 : 20 + 20 * part + rnd(20);
+      rest[1] = EOH | EOF_ | (part == 2 ? old : fid);
+      rest[2] = 0x37;
+      if (part < 2) {
+        stop();
+        start(NULL);
+      }
+      int had = delivered;
+      complete(DONE, rest, 100 + rnd(200));
+      CHECK(delivered == had);
+    }
+    small_pictures(3);
+    CHECK(newest == pictures - 1);
+  }
+}
+
 /* Whatever the camera did before, its next full payload can go on: after exact fits,
  * after a request that failed behind one, and after a rest that read as a header. */
 static void nothing_earns_trust(void) {
@@ -865,7 +919,7 @@ static void mode_change(void) {
           send_picture(rnd(3) ? 4095 + rnd(9000) : 100 + rnd(900), EOF_);
       } else {
         for (int k = 0; k < 10; ++k) {
-          size_t n = 4095 + rnd(20000);
+          size_t n = k ? 4095 + rnd(20000) : 8189 + rnd(16000); /* first a third header */
           uint8_t *b = payload(n, 0);
           for (size_t at = 0, take; at < n; at += take) {
             take = n - at < 4094 ? n - at : 4094;
@@ -1016,10 +1070,6 @@ static void wire_picture(void) {
     h = wire_header(header, 0, 1, id);
     if (c->eof == 2 && n + h >= q)
       header[1] &= ~EOF_;
-    if (!(header[1] & EOF_)) /* see reads_as_next() */
-      for (size_t at = endpoint.wMaxPacketSize; at < n; at += endpoint.wMaxPacketSize)
-        if (reads_as_next(b + 2 + at - h, header[1]))
-          b[2 + at - h] = sent[pictures - 1].image[at - h] = 0x55;
     wire_payload(header, h, image, n);
   }
   free(b);
@@ -1188,6 +1238,8 @@ static const struct {
   {"leftover_at_start", leftover_at_start, NULL, 0},
   {"lookalikes", lookalikes, NULL, 0},
   {"other_header_length", other_header_length, NULL, 0},
+  {"one_look_alike", one_look_alike, NULL, 0},
+  {"rests_name_nothing", rests_name_nothing, NULL, 0},
   {"nothing_earns_trust", nothing_earns_trust, NULL, 0},
   {"ceiling", ceiling, NULL, 0},
   {"endless", endless, NULL, 0},

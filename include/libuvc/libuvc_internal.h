@@ -358,14 +358,16 @@ struct uvc_stream_handle {
   uint8_t payload_open; /* enum uvc_open_payload */
   uint8_t open_length, open_flags; /* Of the last readable header; length 0 before the first. */
   uint8_t overruns; /* A payload went past the stated size, or that is a whole picture's size. */
-  uint8_t splits; /* The last picture that went on after a full payload had a header there. */
-  uint8_t split_signs; /* The same, in a row, while overruns is set. */
+  uint8_t splits; /* Headers in a row with which a picture went on after a full payload, up to 2. */
+  uint8_t split_unproven; /* The picture in progress went on like that with fewer than 2. */
+  uint8_t split_signs; /* Such headers in a row while overruns is set. */
   uint8_t fid_toggles; /* The last picture had another frame ID than the one before it. */
   uint8_t odd_flags; /* Header flags that should never change, but do on this camera. */
   uint8_t maybe_length, maybe_flags; /* The last unusual header that may have been one. */
   uint8_t unproven_starts; /* 3: the next payload has to show a picture's first bytes, else it is
                             * dropped. 2: the same, if it is long enough to tell. 1: one was
-                            * dropped, and the next has to show them, else its picture fails. */
+                            * dropped, and the next has to show them, else its picture fails,
+                            * or it is dropped too if its header is no usual one. */
   uint8_t header_lengths[32]; /* One bit for each header length seen in this mode. */
   uint8_t join_logged;
   pthread_mutex_t cb_mutex;

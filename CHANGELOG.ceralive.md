@@ -113,7 +113,7 @@ pictures, and compressed ones are checked as well:
 | `frame.live_bulk`, `live_model` | New `live_compressed` with the same 2,377 losses | A picture that ends in a full request comes out with the next one |
 | `frame.cost_bulk` | New `cost_compressed`: a loss costs at most as many pictures as before | A start code can end a loss sooner |
 | `frame.stream_lost` | The same rows, with an empty packet after a full picture. Rows l10 and l17 run with raw pictures only | Those two begin with one or two bytes behind a long header, which can't be a compressed picture |
-| `frame.bulk_sync`, rows s2, s10 and m2 | New rows s12, s13 and m3 with start codes. m3 loses one picture more | The loss of m3 comes while a payload is open, so its end is unknown |
+| `frame.bulk_sync`, rows s2, s10 and m2 | New rows s12, s13, s14 and m3 with start codes. s14 loses the picture with two payloads if nothing has shown yet that the camera splits its pictures. m3 loses one picture more | In s14 the second payload could as well be the rest of the first, and then the old result is a damaged picture. The loss of m3 comes while a payload is open, so its end is unknown |
 | `frame.oversize_markerless`, `oversize_loss`, and rows l19 and l20 of `stream_lost` | Same results. The camera shows its 13-byte header once before | Right after a full request, a header length that the camera never used is no proof |
 | `frame.oversize_*`, `frame.spec_bulk`, `frame.spec_iso` | Same results. Pictures of five bytes or more begin with a start code, or with `FF D8 FF` for MJPEG | Real compressed pictures do, and the library now looks for it |
 
@@ -127,8 +127,9 @@ Not tested: other cameras, other modes and other boards, two cameras at once, an
 program.
 
 Not seen live yet: a picture larger than the camera states. The change was tested with simulated USB
-and with 27 recordings from the DJI Osmo Pocket 3, replayed by a program that isn't part of this repository. In one of them, a picture went past the size that the
-camera itself had stated. No recording has a USB 3 link, 4K video or another camera.
+and with 27 recordings from the DJI Osmo Pocket 3, replayed by a program that isn't part of this
+repository. In one of them, a picture went past the size that the camera itself had stated. No
+recording has a USB 3 link, 4K video or another camera.
 
 Points to check on each one: the UVC version and the answer to a 48-byte request, the
 largest compressed picture and payload against the stated sizes, payload headers that are too short
@@ -275,13 +276,17 @@ Boichat (@drinkcat) the size check and the tests that ours follow (upstream #323
     can't tell, it drops the frame. This check never ends, whatever the camera did before. A
     frame that fills its request exactly, with no empty packet after it, is published with the
     next one, so a camera that fills every request gets each frame published one frame later.
+  - A camera that splits its frames at the stated payload size has to show it: with two headers
+    in a row, or with one that repeats the time stamp of the frame. Until then a split frame is
+    dropped. This can cost one frame after a mode is set.
     `docs/frames.md` lists what can't be told apart.
   - If a camera leaves out the empty packet and two frames share a request, both are dropped.
     They were published as one before.
   - If one request ends two frames, the client gets both.
   - After a loss, a camera that fills every request is found again at the start of a frame. The
     library waited for a request that ends short before, which such a camera never sends.
-  - After a start, the rest of an old payload is no longer taken for a frame.
+  - After a start, the rest of an old payload is no longer taken for a frame, and nothing in it
+    is taken for the end of one.
   - Compressed bulk requests ask for whole USB packets and have no time limit. The limit of
     5 seconds counted from the submission, so it could cut the payloads of a slow camera.
   - Isochronous payloads are read as before. Only the frame buffer grows. Raw formats are

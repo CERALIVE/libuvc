@@ -947,6 +947,7 @@ static void reset_assembly(uvc_stream_handle_t *strmh) {
   strmh->fid_valid = 0;
   strmh->image_seen = 0;
   strmh->oversized = 0;
+  strmh->split_unproven = 0;
 }
 
 /* A compressed picture has no fixed size, so only an EOF or a changed FID
@@ -1117,6 +1118,7 @@ static void count_silence(uvc_stream_handle_t *strmh, size_t bytes) {
 }
 
 static void finish_assembly(uvc_stream_handle_t *strmh) {
+  strmh->frame_had_errors |= strmh->split_unproven;
   if (strmh->got_bytes || strmh->frame_had_errors)
     _uvc_swap_buffers(strmh);
   else
@@ -1501,6 +1503,12 @@ static int usual_header(const uvc_stream_handle_t *strmh, const uint8_t *p) {
   return usual_length(strmh, p) && !(odd_changes(strmh, p) & UVC_STEADY_FLAGS);
 }
 
+/* A usual header, or an unusual one that comes for the second time. */
+static int known_header(const uvc_stream_handle_t *strmh, const uint8_t *p) {
+  return usual_header(strmh, p) ||
+      (p[0] == strmh->maybe_length && (p[1] & UVC_STEADY_FLAGS) == strmh->maybe_flags);
+}
+
 /* Whether this can be the payload after the open one's EOF or in the next picture:
  * a new picture's, with the other frame ID unless this camera doesn't change it, or
  * one that is only a header. The rest of a payload can look like either by chance,
@@ -1523,8 +1531,8 @@ enum boundary { PAYLOAD_ENDED, PAYLOAD_GOES_ON, PAYLOAD_UNCLEAR };
  * After an EOF or with the other frame ID only a new picture can follow, and that
  * shows its first bytes, whatever the camera. With the same frame ID the picture goes
  * on in a payload of its own, and only the header can show that. A camera that states
- * different sizes gets the benefit of the doubt for it, but not once it went past its
- * size. An unusual header is accepted when it comes for the second time. */
+ * different sizes gets the benefit of the doubt for it, see count_split(), but not once
+ * it went past its size. */
 static enum boundary find_boundary(const uvc_stream_handle_t *strmh, const uint8_t *p, size_t len) {
   if (!len)
     return PAYLOAD_ENDED;
@@ -1548,8 +1556,7 @@ static enum boundary find_boundary(const uvc_stream_handle_t *strmh, const uint8
   }
   if (strmh->overruns)
     return begins == 1 || usual ? PAYLOAD_UNCLEAR : PAYLOAD_GOES_ON;
-  if (usual || (steady && strmh->splits) ||
-      (p[0] == strmh->maybe_length && (p[1] & UVC_STEADY_FLAGS) == strmh->maybe_flags))
+  if (known_header(strmh, p) || (steady && strmh->splits))
     return PAYLOAD_ENDED;
   return begins == 1 || steady || usual_length(strmh, p) ? PAYLOAD_UNCLEAR : PAYLOAD_GOES_ON;
 }
@@ -1584,6 +1591,18 @@ static int same_picture(const uvc_stream_handle_t *strmh, const uint8_t *p) {
   return !(strmh->open_flags & UVC_STREAM_EOF) && !((p[1] ^ strmh->open_flags) & UVC_STREAM_FID);
 }
 
+/* The picture goes on in a payload with this header, or the header is a part of the
+ * picture and only looks like one. That happens by chance, but not twice in a row, and
+ * the time stamp of the picture isn't repeated by chance either. Until one of the two
+ * has shown that this camera splits its pictures, the picture isn't published. */
+static void count_split(uvc_stream_handle_t *strmh, const uint8_t *p) {
+  if ((p[1] & strmh->open_flags & UVC_STREAM_PTS) && DW_TO_UINT32(p + 2) == strmh->pts)
+    strmh->splits = 2;
+  else if (strmh->splits < 2)
+    strmh->splits += known_header(strmh, p);
+  strmh->split_unproven = strmh->splits < 2;
+}
+
 /* This request may hold the start of another payload, and what of it belongs to which
  * picture can't be told: the open one fails. After the next short request a picture
  * has to show its start. */
@@ -1615,7 +1634,7 @@ static int continue_payload(uvc_stream_handle_t *strmh, struct libusb_transfer *
   switch (boundary) {
   case PAYLOAD_GOES_ON:
     if (strmh->splits) {
-      /* It had a header at the last such place. One of the two was no header. */
+      /* A picture had a header at the last such place. One of the two was no header. */
       strmh->splits = 0;
       break;
     }
@@ -1654,11 +1673,13 @@ static int continue_payload(uvc_stream_handle_t *strmh, struct libusb_transfer *
       strmh->maybe_flags = p[1] & UVC_STEADY_FLAGS;
     } else if (usual_header(strmh, p) && ++strmh->split_signs == 4) {
       strmh->overruns = strmh->split_signs = 0;
+      strmh->splits = 2;
     }
     break;
 
   case PAYLOAD_ENDED:
-    strmh->splits |= len && strmh->payload_open == UVC_PAYLOAD_OPEN && same_picture(strmh, p);
+    if (len && strmh->payload_open == UVC_PAYLOAD_OPEN && same_picture(strmh, p))
+      count_split(strmh, p);
     end_payload(strmh);
     return !len;
   }
@@ -1675,8 +1696,9 @@ static int continue_payload(uvc_stream_handle_t *strmh, struct libusb_transfer *
  * If it doesn't begin one, it is that rest or the start came in the middle of a
  * picture. It is dropped, returning 0, up to the next short request, and with it a
  * picture that was open. The payload after that can be the end of the same picture,
- * so it must show a picture's first bytes. If it doesn't, the picture it names
- * fails, and no more proof is asked. */
+ * so it must show a picture's first bytes. If it doesn't, but has a header that this
+ * camera uses, the picture it names fails, and no more proof is asked. Any other can be
+ * a rest too, and its flags would name a picture by chance, so it is dropped as well. */
 static int prove_start(uvc_stream_handle_t *strmh, const struct libusb_transfer *transfer,
                        enum unit_arrival *arrival) {
   const uint8_t *p = transfer->buffer;
@@ -1700,10 +1722,14 @@ static int prove_start(uvc_stream_handle_t *strmh, const struct libusb_transfer 
       strmh->unproven_starts = 2; /* An unusual header alone settles nothing. */
     return 1;
   }
-  if (asked == 1) {
-    if (readable)
-      *arrival = UNIT_CUT;
-    return 1;
+  if (len > 1 && p[0] > 1) { /* A camera can also send the same broken header each time. */
+    if (asked == 1 && known_header(strmh, p)) {
+      if (readable)
+        *arrival = UNIT_CUT;
+      return 1;
+    }
+    strmh->maybe_length = p[0];
+    strmh->maybe_flags = p[1] & UVC_STEADY_FLAGS;
   }
   UVC_DEBUG("dropping the rest of an old payload: %zu bytes", len);
   strmh->unproven_starts = 1;
