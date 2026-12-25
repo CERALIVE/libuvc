@@ -77,8 +77,9 @@ compressed frame has. If it can't tell, it drops the frame. This has three effec
 - That wait ends for a camera that has shown that it keeps to its stated payload size. It does so by
   splitting a frame at that size, or by filling two payloads in a row exactly.
 - One case can't be told apart. A camera that states two different sizes and sets no end-of-frame flag
-  can send a large frame whose second part happens to look exactly like a header. The first large frame
-  after a start can then still be damaged. For random data the chance is at most about 1 in 2,000.
+  can send a large frame whose second part happens to look exactly like a header. Until the library has
+  joined a payload of that stream, such a frame can still come out damaged. That is rare: one frame did in
+  600 runs of our simulated cameras without that flag, each with other random data.
 
 Raw video is not joined. Isochronous payloads are not joined either, because each packet has a header of
 its own.

@@ -1393,7 +1393,6 @@ static void wire_bounds(void) {
   close_stream(s);
 }
 
-/* A 32-byte limit, with the last payload crossing it by at most one. */
 /* A real picture begins with a start code, or with FF D8 FF for MJPEG. */
 static uint8_t sized_byte(size_t i) {
   static const uint8_t start_code[] = {0, 0, 0, 1}, jpeg[] = {0xff, 0xd8, 0xff};
@@ -1402,6 +1401,7 @@ static uint8_t sized_byte(size_t i) {
   return i < sizeof(start_code) ? start_code[i] : i;
 }
 
+/* A 32-byte limit, with the last payload crossing it by at most one. */
 static void sized_picture(int bytes, uint8_t end) {
   for (int i = 0; i < bytes; i += 14) {
     int n = bytes - i > 14 ? 14 : bytes - i;
