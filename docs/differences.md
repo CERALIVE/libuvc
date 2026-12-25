@@ -6,7 +6,7 @@ This page describes the main differences between the fork and [upstream libuvc](
 **v0.0.10**, the last upstream release that we merged. In December 2026 we also checked
 upstream's development branch, and the differences below still applied.
 
-The benefits follow from what the code does. They haven't been measured with real cameras,
+The benefits follow from what the code does. Most haven't been measured with real cameras,
 and no physical camera has been qualified with this version yet
 ([what was tested](../CHANGELOG.ceralive.md#cameras-still-unqualified)). The
 [merge record](upstream/ledger-v0.0.10.md) has the smaller differences.
@@ -46,8 +46,8 @@ and no physical camera has been qualified with this version yet
   whether a frame is whole, it drops it. See
   [Cameras that send more than they state](frames.md#cameras-that-send-more-than-they-state).
 - **For live streaming:** large key frames arrive whole, so the picture doesn't break when a scene
-  gets busy. This was tested with simulated USB and with recorded data from one camera, not yet
-  live.
+  gets busy. This was tested with simulated USB, with recorded data and live with one camera, where
+  clearly larger pictures were seen in one mode only.
 
 ### Cut-off MJPEG pictures
 
