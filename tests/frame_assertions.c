@@ -548,6 +548,22 @@ int __wrap_libusb_release_interface(libusb_device_handle *h, int i) {
 
 static uint32_t also_held; /* claims that outlive the one being released */
 
+/* What a stopped bulk stream sends to its video endpoint. libusb wants no
+ * request in flight then, and the interface has to be ours still. A stop
+ * that still held cb_mutex would block here, and the event thread with it. */
+static int halts, halt_result;
+int __wrap_libusb_clear_halt(libusb_device_handle *h, unsigned char endpoint) {
+  if (also_held) /* Another camera's stream; ours goes on. */
+    return 0;
+  uvc_stream_handle_t *s = dev.streams;
+  CHECK(h == dev.usb_devh && s && endpoint == s->stream_if->bEndpointAddress);
+  CHECK(!s->running && !transfers && (dev.claimed & 1u << s->stream_if->bInterfaceNumber));
+  CHECK(!__real_pthread_mutex_lock(&s->cb_mutex));
+  CHECK(!__real_pthread_mutex_unlock(&s->cb_mutex));
+  ++halts;
+  return halt_result;
+}
+
 int __wrap_libusb_attach_kernel_driver(libusb_device_handle *h, int i) {
   if (whole_camera(h)) {
     whole_camera(h)->detached = 0;
@@ -5809,6 +5825,66 @@ static int claim_rows(const char *name) {
   return rows;
 }
 
+/* Both requests are cancelled and complete while the stop waits for them. */
+static void stop_as_cancelled(uvc_stream_handle_t *s) {
+  cancellations = 0;
+  stop_completes = 1;
+  CHECK(uvc_stream_stop(s) == UVC_SUCCESS && cancellations == 2);
+  stop_completes = 0;
+}
+
+/* Every stop of a bulk stream clears its endpoint's halt once, and an
+ * isochronous one never does. The mock checks when. */
+static void stop_request(int iso) {
+  const int sent = !iso;
+  int stops = 0;
+
+  uvc_stream_handle_t *s = start_stream(iso);
+  CHECK(!halts); /* A start leaves the endpoint alone. */
+  stop_as_cancelled(s);
+  CHECK(halts == sent * ++stops && !releases);
+  CHECK(uvc_stream_stop(s) == UVC_ERROR_INVALID_PARAM && halts == sent * stops);
+  CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_SUCCESS && submits == 2);
+  stop_as_cancelled(s);
+  CHECK(halts == sent * ++stops);
+  /* A close stops a running stream first. */
+  CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_SUCCESS && submits == 2);
+  cancellations = 0;
+  stop_completes = 1;
+  uvc_stream_close(s);
+  stop_completes = 0;
+  CHECK(cancellations == 2 && halts == sent * ++stops && releases == 1);
+  CHECK(!dev.streams && !dev.has_quarantined_stream && !dev.claimed);
+
+  /* A camera left halted fails every request of the next start, which reports
+   * the stream lost. That one needs it most. */
+  s = start_stream(iso);
+  drain_transfers();
+  CHECK(s->lost && uvc_stream_stop(s) == UVC_SUCCESS && halts == sent * ++stops);
+  close_stream(s);
+
+  /* Never with requests in flight, not even once they drain later. */
+  cancellations = timeouts = 0;
+  s = start_stream(iso);
+  CHECK(uvc_stream_stop(s) == UVC_ERROR_TIMEOUT);
+  CHECK(timeouts == LIBUVC_STREAM_STOP_TIMEOUT_ATTEMPTS);
+  close_stream(s);
+  CHECK(halts == sent * stops);
+
+  /* A camera that refuses it or is gone still stops and is released. */
+  static const int failures[] = {LIBUSB_ERROR_OTHER, LIBUSB_ERROR_NOT_FOUND,
+                                 LIBUSB_ERROR_NO_DEVICE};
+  for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
+    int released = releases;
+    halt_result = failures[i];
+    s = start_stream(iso);
+    stop_as_cancelled(s);
+    CHECK(halts == sent * ++stops);
+    close_stream(s);
+    CHECK(releases == released + 1);
+  }
+}
+
 /* Loses streams on purpose, allocated through the same wraps as in every other
  * case, to prove that an AddressSanitizer build reports a leak. CTest runs it
  * only there and expects the report, see CMakeLists.txt. Not inlined, so that
@@ -5931,6 +6007,8 @@ int main(int argc, char **argv) {
     init_no_mem();
   } else if (!strcmp(name, "null_endpoint_bulk") || !strcmp(name, "null_endpoint_iso")) {
     null_endpoint(!strcmp(name, "null_endpoint_iso"));
+  } else if (!strcmp(name, "stop_request_bulk") || !strcmp(name, "stop_request_iso")) {
+    stop_request(!strcmp(name, "stop_request_iso"));
   } else if (!strcmp(name, "stream_interface")) {
     stream_interface();
   } else if (!strcmp(name, "frame_source")) {

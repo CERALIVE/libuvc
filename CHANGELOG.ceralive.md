@@ -36,6 +36,9 @@ parts are a summary, and the details follow from "Merged upstream v0.0.10" on.
   whole, it drops it. A picture above a safety limit of four bytes per pixel is dropped too.
 - **A compressed camera that marks neither the end of a picture nor the start of the next
   one delivers nothing.** Its stream is reported lost once enough data has gone by.
+- **A stop now also clears the halt state of a bulk camera's video endpoint,** as Linux and
+  Windows do. It is meant for the Sony FX30, which gave no picture after a stop. Not yet proven
+  on the camera.
 - **A refused start can name its cause,** for example unplugged, busy or not permitted. A
   running stream that keeps losing data, keeps stalling or has lost its last transfer is
   reported as lost. A camera that just sends nothing is not.

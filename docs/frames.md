@@ -222,7 +222,7 @@ frame that you haven't read yet.
 ## Stop and start the same stream
 
 After `uvc_stream_stop()` you can start the same stream handle again. Numbering starts again
-at 1. Keep in mind that stopping the program's side doesn't stop the camera:
+at 1. Keep in mind that stopping the program's side doesn't always stop the camera:
 
 - **Isochronous:** the first frame after a restart is dropped, because its beginning may have
   been missed.

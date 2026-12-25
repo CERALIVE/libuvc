@@ -143,6 +143,11 @@ those waits have run out, it gives up and `uvc_stream_stop()` returns `UVC_ERROR
 fixed deadline of five seconds: a wait starts again whenever something wakes it, for example when
 another transfer ends.
 
+If the camera sends its video in bulk transfers, the stop then clears the halt state of the video
+endpoint, as Linux and Windows do. This is meant for cameras that otherwise give no picture at the
+next start. A camera that is still plugged in but doesn't answer this request can delay the stop by
+up to five seconds more on Linux. An unplugged one doesn't.
+
 A stop also waits for a callback that is still running, **without a time limit**. A blocked callback
 keeps the stop from returning.
 
