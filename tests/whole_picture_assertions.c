@@ -92,6 +92,7 @@ int __wrap_libusb_claim_interface(libusb_device_handle *h, int i) { (void)h; (vo
 int __wrap_libusb_release_interface(libusb_device_handle *h, int i) { (void)h; (void)i; return 0; }
 int __wrap_libusb_detach_kernel_driver(libusb_device_handle *h, int i) { (void)h; (void)i; return 0; }
 int __wrap_libusb_attach_kernel_driver(libusb_device_handle *h, int i) { (void)h; (void)i; return 0; }
+int __wrap_libusb_clear_halt(libusb_device_handle *h, unsigned char e) { (void)h; (void)e; return 0; }
 int __wrap_libusb_set_interface_alt_setting(libusb_device_handle *h, int i, int a) {
   (void)h; (void)i; (void)a;
   return 0;

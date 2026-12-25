@@ -237,6 +237,7 @@ State on 2026-12-21. None is merged in this sync.
 | Three attempts to select the alternate setting | `3195bbc` | `src/stream.c:1734-1744` | No, #293 is open |
 | Repair of empty frame sizes and default intervals | `5df5401` | `src/device.c:1706-1739` | No |
 | Time-limited stop. What a dead camera still holds is kept, not freed | `ab49e21`, `dfba86f`, `a1949ae`, `3ede00e`, `2dcca59` | `src/stream.c:2107-2180`, `src/device.c:2233-2250` | Yes (#16, #53, #146, #152) |
+| A stop clears the halt of a bulk video endpoint | In `ceralive-v0.0.10.1` | `uvc_stream_stop()` | Yes (#257), once a camera proves it |
 | Damaged or incomplete pictures are never published | `69c7da8`, `81371e5`, `3c4c98d` | `src/stream.c:883-918`, `src/stream.c:1056-1192` | Yes (relates to #212) |
 | A dead stream is reported | `844564f`, `fd6faba` | `src/stream.c:920-954`, `src/stream.c:2075-2078` | Yes (#141) |
 | Clock taken from the VideoControl header | `9874f4c` | `src/stream.c:277-279` | No |

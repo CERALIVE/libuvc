@@ -2846,12 +2846,26 @@ uvc_error_t uvc_stream_stop(uvc_stream_handle_t *strmh) {
   pthread_cond_broadcast(&strmh->cb_cond);
   pthread_mutex_unlock(&strmh->cb_mutex);
 
-  /** @todo stop the actual stream, camera side? */
-
   if (strmh->user_cb) {
     /* wait for the thread to stop (triggered by
      * LIBUSB_TRANSFER_CANCELLED transfer) */
     pthread_join(strmh->cb_thread, NULL);
+  }
+
+  /* UVC has no way to tell a bulk camera that its stream stopped. Clear the
+   * endpoint's halt, as Linux's uvcvideo and Windows do. Without it, a camera was
+   * seen to fail every request of the next start. libusb wants no transfer in
+   * flight, so a stop that timed out leaves it out. The stream has ended either way, so a
+   * camera that refuses the request or is gone doesn't fail the stop. An
+   * isochronous camera is told by altsetting 0 when its interface is released. */
+  if (ret == UVC_SUCCESS) {
+    const struct libusb_interface *interface = _uvc_find_usb_interface(
+        strmh->devh->info->config, strmh->stream_if->bInterfaceNumber);
+    if (interface && interface->num_altsetting == 1) {
+      int cleared = libusb_clear_halt(strmh->devh->usb_devh, strmh->stream_if->bEndpointAddress);
+      if (cleared != LIBUSB_SUCCESS)
+        UVC_DEBUG("libusb_clear_halt failed: %d", cleared);
+    }
   }
 
   return ret;

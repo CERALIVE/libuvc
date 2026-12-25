@@ -113,6 +113,14 @@ and no physical camera has been qualified with this version yet
   Some memory stays in use until the program ends. A callback that is stuck can still block the
   stop, because the library waits for it without a limit.
 
+### Telling a bulk camera to stop
+
+- **Upstream:** only cancels its own USB transfers (open upstream issue #257).
+- **This fork:** then also clears the halt state of the video endpoint, as Linux and Windows do.
+- **For live streaming:** helps cameras that give no picture at the next start. With a Sony FX30 on
+  a ROCK 5B+, 4 of 4 starts after a stop gave no picture without this, and 24 of 24 gave a picture
+  with it.
+
 ### Number of USB transfers
 
 - **Upstream:** fixed when the library is built.
@@ -167,6 +175,7 @@ v0.0.10.
 | H.265 | Used. The plugin handles H.264 and H.265 |
 | Number of USB transfers | Used if the plugin's `transfer-buffers` property is set |
 | Giving up on a stop | Used |
+| Telling a bulk camera to stop | Not in the revision that the plugin builds |
 | Up to three tries to select the video interface | Used |
 | Release of every interface on close | Used |
 | Driver back after a crash or a failed claim | Not in the revision that the plugin builds |

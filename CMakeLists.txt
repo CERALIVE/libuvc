@@ -298,7 +298,7 @@ if(BUILD_TESTING)
       libusb_alloc_transfer libusb_free_transfer libusb_submit_transfer
       libusb_detach_kernel_driver libusb_claim_interface
       libusb_release_interface libusb_attach_kernel_driver libusb_set_interface_alt_setting
-      libusb_init libusb_exit libusb_open libusb_close libusb_ref_device libusb_unref_device
+      libusb_clear_halt libusb_init libusb_exit libusb_open libusb_close libusb_ref_device libusb_unref_device
       libusb_get_config_descriptor libusb_free_config_descriptor
       libusb_get_device_descriptor libusb_get_string_descriptor_ascii
       libusb_get_bus_number libusb_get_device_address
@@ -309,7 +309,7 @@ if(BUILD_TESTING)
   endforeach()
   foreach(seam pthread_cond_timedwait libusb_control_transfer libusb_submit_transfer
       libusb_cancel_transfer libusb_claim_interface libusb_release_interface
-      libusb_detach_kernel_driver libusb_attach_kernel_driver
+      libusb_detach_kernel_driver libusb_attach_kernel_driver libusb_clear_halt
       libusb_set_interface_alt_setting libusb_get_ss_endpoint_companion_descriptor)
     set_property(TARGET uvc_whole_picture_assertions APPEND_STRING
       PROPERTY LINK_FLAGS " -Wl,--wrap=${seam}")
@@ -406,7 +406,7 @@ if(BUILD_TESTING)
       start_cause_io start_cause_other thread_failure_first_open thread_failure_reopen
       thread_failure_second_device open_status_refused
       open_transfer_refused companion_no_mem init_no_mem
-      null_endpoint_bulk null_endpoint_iso)
+      null_endpoint_bulk null_endpoint_iso stop_request_bulk stop_request_iso)
     add_test(NAME libuvc.frame.${case_name}
       COMMAND uvc_frame_assertions --case ${case_name})
     set_tests_properties(libuvc.frame.${case_name} PROPERTIES TIMEOUT 5)
