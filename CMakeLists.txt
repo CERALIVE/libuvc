@@ -278,7 +278,8 @@ if(BUILD_TESTING)
       libusb_attach_kernel_driver libusb_claim_interface
       libusb_release_interface libusb_set_interface_alt_setting
       libusb_alloc_transfer libusb_free_transfer
-      libusb_submit_transfer libusb_cancel_transfer nanosleep)
+      libusb_submit_transfer libusb_cancel_transfer
+      libusb_handle_events_timeout_completed nanosleep)
     set_property(TARGET uvc_descriptor_assertions APPEND_STRING
       PROPERTY LINK_FLAGS " -Wl,--wrap=${seam}")
   endforeach()
@@ -314,11 +315,11 @@ if(BUILD_TESTING)
       PROPERTY LINK_FLAGS " -Wl,--wrap=${seam}")
   endforeach()
   set_property(TARGET uvc_teardown_assertions APPEND_STRING
-    PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_submit_transfer -Wl,--wrap=libusb_cancel_transfer -Wl,--wrap=libusb_release_interface -Wl,--wrap=libusb_attach_kernel_driver -Wl,--wrap=libusb_set_interface_alt_setting -Wl,--wrap=libusb_close -Wl,--wrap=libusb_unref_device -Wl,--wrap=nanosleep")
+    PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_submit_transfer -Wl,--wrap=libusb_cancel_transfer -Wl,--wrap=libusb_release_interface -Wl,--wrap=libusb_attach_kernel_driver -Wl,--wrap=libusb_set_interface_alt_setting -Wl,--wrap=libusb_close -Wl,--wrap=libusb_unref_device -Wl,--wrap=libusb_handle_events_timeout_completed -Wl,--wrap=nanosleep")
   # nanosleep is deliberately NOT wrapped here: the race case needs uvc_close()'s
   # bounded drain to really sleep so the event thread really interleaves with it.
   set_property(TARGET uvc_status_race_assertions APPEND_STRING
-    PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_submit_transfer -Wl,--wrap=libusb_cancel_transfer -Wl,--wrap=libusb_release_interface -Wl,--wrap=libusb_attach_kernel_driver -Wl,--wrap=libusb_set_interface_alt_setting -Wl,--wrap=libusb_close -Wl,--wrap=libusb_unref_device")
+    PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_submit_transfer -Wl,--wrap=libusb_cancel_transfer -Wl,--wrap=libusb_release_interface -Wl,--wrap=libusb_attach_kernel_driver -Wl,--wrap=libusb_set_interface_alt_setting -Wl,--wrap=libusb_close -Wl,--wrap=libusb_unref_device -Wl,--wrap=libusb_handle_events_timeout_completed")
   foreach(seam libusb_handle_events_timeout_completed libusb_interrupt_event_handler
       libusb_open libusb_close libusb_ref_device libusb_unref_device
       libusb_get_config_descriptor libusb_free_config_descriptor libusb_get_device_descriptor

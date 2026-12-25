@@ -143,6 +143,17 @@ void __wrap_libusb_unref_device(libusb_device *dev) {
   (void) dev;
 }
 
+/* The closing thread also handles events, because this context belongs to the
+ * program. libusb returns with nothing done while another thread handles them. */
+int __wrap_libusb_handle_events_timeout_completed(libusb_context *usb_ctx,
+                                                  struct timeval *limit,
+                                                  int *completed) {
+  (void) usb_ctx;
+  (void) limit;
+  (void) completed;
+  return LIBUSB_SUCCESS;
+}
+
 /* One real libusb_handle_events() thread: reap whatever URB is in flight and run
  * the production callback, which re-arms it until uvc_close() stops it. */
 static void *event_thread_main(void *arg) {

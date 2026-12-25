@@ -773,7 +773,8 @@ static const struct exact_row {
   {"exact_readback", "empty_answer", .ask = 333667, .list = {333667}, .answer = EMPTY, .got = 0, .frame = 1},
   {"exact_readback", "changed_format", .ask = 333667, .list = {333667}, .answer = OTHER_FORMAT, .result = UVC_ERROR_INVALID_MODE, .got = 333667, .frame = 1},
   {"exact_readback", "changed_frame", .ask = 333667, .list = {333667}, .answer = OTHER_FRAME, .result = UVC_ERROR_INVALID_MODE, .got = 333667, .frame = 1},
-  {"exact_readback", "larger_payload", .ask = 333667, .list = {333667}, .payload = 3073, .result = UVC_ERROR_INVALID_MODE, .got = 333667, .frame = 1},
+  /* The maximum can still be the one of a smaller mode that was set before. */
+  {"exact_readback", "larger_payload", .ask = 333667, .list = {333667}, .payload = 3073, .got = 333667, .frame = 1},
 };
 
 static void offer(uvc_frame_desc_t *frame, const uint32_t list[4], const uint32_t range[3]) {

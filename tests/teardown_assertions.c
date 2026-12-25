@@ -13,6 +13,10 @@
  * and with no window in which a background thread could touch the handle after
  * uvc_close() frees it.
  *
+ * A program that supplies its own libusb context may have no such thread. With
+ * no_event_thread set, a callback runs only when the library itself handles
+ * events.
+ *
  * libusb_cancel_transfer() deliberately does NOT deliver: production calls it
  * holding devh->status_mutex, and the callback takes the same (non-recursive)
  * mutex.
@@ -57,6 +61,7 @@ static int op_count;
 static int urb_in_flight;
 static int cancel_requested;
 static int deliver_callbacks;
+static int no_event_thread;
 static int cancel_returns_not_found;
 
 static const char *op_name(op_kind kind) {
@@ -121,9 +126,9 @@ static int count_of(op_kind kind) {
 
 static struct libusb_transfer *status_xfer;
 
-/* Stand in for one libusb event-thread iteration: hand the URB back and run the
+/* Stand in for handling libusb's events once: hand the URB back and run the
  * real callback, which re-arms it unless uvc_close() told it to stop. */
-static void pump_event_thread(void) {
+static void handle_events(void) {
   if (!deliver_callbacks || !urb_in_flight || status_xfer == NULL)
     return;
   urb_in_flight = 0;
@@ -131,6 +136,21 @@ static void pump_event_thread(void) {
                                          : LIBUSB_TRANSFER_TIMED_OUT;
   record(OP_CALLBACK, -1);
   _uvc_status_callback(status_xfer);
+}
+
+static void pump_event_thread(void) {
+  if (!no_event_thread)
+    handle_events();
+}
+
+int __wrap_libusb_handle_events_timeout_completed(libusb_context *usb_ctx,
+                                                  struct timeval *limit,
+                                                  int *completed) {
+  (void) usb_ctx;
+  (void) limit;
+  (void) completed;
+  handle_events();
+  return LIBUSB_SUCCESS;
 }
 
 int __wrap_libusb_submit_transfer(struct libusb_transfer *transfer) {
@@ -234,6 +254,7 @@ static uvc_device_handle_t *make_handle_on(uint32_t claimed, uint8_t ctrl_endpoi
   urb_in_flight = 0;
   cancel_requested = 0;
   deliver_callbacks = 1;
+  no_event_thread = 0;
   cancel_returns_not_found = 0;
   status_xfer = NULL;
 
@@ -291,13 +312,15 @@ static void close_and_forget(uvc_device_handle_t *devh) {
  * lands after libusb_attach_kernel_driver() makes usbfs re-claim the interface,
  * evicting the driver, and the following libusb_close() then leaves it bound to
  * nothing at all. */
-static int check_status_xfer_stops_before_control_release(void) {
+static int check_status_xfer_stops(int without_event_thread) {
   uvc_device_handle_t *devh = make_handle(1u << 0, 0x81);
   int last_submit, release_ctrl;
 
   CHECK(devh != NULL);
+  no_event_thread = without_event_thread;
   close_and_forget(devh);
 
+  CHECK(ctx.has_quarantined_device == 0);
   CHECK(count_of(OP_CANCEL) >= 1);
   release_ctrl = index_of_first(OP_RELEASE, 0);
   CHECK(release_ctrl >= 0);
@@ -306,6 +329,12 @@ static int check_status_xfer_stops_before_control_release(void) {
   CHECK(index_of_first(OP_ATTACH, 0) > release_ctrl);
   CHECK(index_of_last(OP_CLOSE) > index_of_first(OP_ATTACH, 0));
   CHECK(index_of_last(OP_SUBMIT) < index_of_last(OP_CLOSE));
+  return EXIT_SUCCESS;
+}
+
+static int check_status_xfer_stops_before_control_release(void) {
+  CHECK(check_status_xfer_stops(0) == EXIT_SUCCESS);
+  CHECK(check_status_xfer_stops(1) == EXIT_SUCCESS);
   return EXIT_SUCCESS;
 }
 

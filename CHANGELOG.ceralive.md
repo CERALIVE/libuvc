@@ -58,6 +58,8 @@ parts are a summary, and the details follow from "Merged upstream v0.0.10" on.
   terminal, and `UVC_ERROR_IO` for an empty or short answer. Code that took an empty answer for success
   now sees an error.
 - `uvc_get_stream_ctrl_format_size()` accepts a larger payload from the camera.
+  `uvc_get_stream_ctrl_format_size_interval()` now does too, so changing from a small mode to a
+  larger one no longer fails on the first try with some cameras (upstream #384).
   `uvc_probe_stream_ctrl()` still refuses one above the size it was given, unless that size
   is 0, which means that the limit is unknown.
 - `uvc_get_stream_ctrl_format_size()` returns the claim's error if another program holds the
@@ -82,6 +84,10 @@ parts are a summary, and the details follow from "Merged upstream v0.0.10" on.
   progress can still reach the old callback, so keep its context alive.
 - Still capture queries the selected streaming interface for maximum frame
   and payload sizes, even when the caller supplies an empty control block.
+- `uvc_close()` no longer leaves the camera claimed if your program passed its own libusb context
+  and has stopped handling its events. It handles them while it waits for the status messages to
+  end, still for about half a second at most, so callbacks can run on the closing thread. Running
+  streams still need your program to handle events. Based on upstream #335 by @drinkcat.
 
 ### Changed test expectations
 
@@ -99,6 +105,7 @@ expects something else. The other rows change cases that were added after that t
 | `frame.restart_inside`, row p20 | A compressed camera that marks no picture end delivers full-size pictures | It delivers none and is reported lost | #25 |
 | `frame.restart_inside`, row p19 | A refused start gives `UVC_ERROR_IO` for `LIBUSB_ERROR_IO` | It gives `UVC_ERROR_NO_MEM` for `LIBUSB_ERROR_NO_MEM` | #26 |
 | `mjpeg.broken_input` | A picture cut in its data gives an error or success | It gives an error | #31 |
+| `negotiation.exact_readback`, row `larger_payload` | An exact frame rate is refused if the camera needs a larger payload than its stated maximum | It is accepted, as in upstream. `uvc_probe_stream_ctrl()` still refuses it | #37 |
 
 The rows of #25 still check the old result with raw pictures.
 

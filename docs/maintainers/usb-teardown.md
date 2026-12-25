@@ -53,6 +53,9 @@ cancelled but its callback hasn't run yet. Freeing the transfer then is undefine
 So only `_uvc_status_callback()` clears `status_xfer_submitted`, and the stop waits for that
 with a time limit, whatever the cancel returned.
 
+The callback runs only when someone handles libusb's events. If the program supplied the libusb
+context, there may be no event thread, so the stop handles events itself between its short sleeps.
+
 ## 5. Plan for the driver's return before detaching it
 
 Rules 1 to 4 need a program that is still alive. A killed program runs none of that code.
