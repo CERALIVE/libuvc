@@ -239,6 +239,15 @@ int __wrap_nanosleep(const struct timespec *wanted, struct timespec *left) {
   return 0;
 }
 
+/* The contexts here have no libusb context to handle events for. */
+int __wrap_libusb_handle_events_timeout_completed(libusb_context *usb_ctx,
+    struct timeval *limit, int *completed) {
+  (void) usb_ctx;
+  (void) limit;
+  (void) completed;
+  return 0;
+}
+
 void *__real_malloc(size_t);
 void *__real_calloc(size_t, size_t);
 void *__real_realloc(void *, size_t);

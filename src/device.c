@@ -2359,6 +2359,8 @@ void uvc_free_devh(uvc_device_handle_t *devh) {
  * @return 1 when the transfer is confirmed no longer submitted, 0 on timeout.
  */
 static int uvc_stop_status_xfer(uvc_device_handle_t *devh) {
+  uvc_context_t *ctx = devh->dev->ctx;
+  struct timeval no_wait = {0, 0};
   struct timespec poll;
   int waited_ms;
   int submitted;
@@ -2398,6 +2400,10 @@ static int uvc_stop_status_xfer(uvc_device_handle_t *devh) {
        submitted && waited_ms < LIBUVC_STATUS_STOP_TIMEOUT_MS;
        waited_ms += LIBUVC_STATUS_STOP_POLL_MS) {
     nanosleep(&poll, NULL);
+    /* The program may not be handling its own context's events right now. Don't
+     * wait here: other transfers would end the wait early and use up the limit. */
+    if (!ctx->own_usb_ctx)
+      libusb_handle_events_timeout_completed(ctx->usb_ctx, &no_wait, NULL);
     pthread_mutex_lock(&devh->status_mutex);
     submitted = devh->status_xfer_submitted;
     pthread_mutex_unlock(&devh->status_mutex);
@@ -2445,6 +2451,9 @@ static void uvc_release_claimed_ifs(uvc_device_handle_t *devh) {
  * Ends any stream that's in progress.
  *
  * The device handle and frame structures will be invalidated.
+ *
+ * @note If you passed your own USB context to uvc_init(), this may handle its
+ * events, so callbacks of that context can run on the calling thread.
  */
 void uvc_close(uvc_device_handle_t *devh) {
   UVC_ENTER();

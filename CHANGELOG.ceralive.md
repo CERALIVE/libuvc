@@ -80,6 +80,10 @@ parts are a summary, and the details follow from "Merged upstream v0.0.10" on.
   progress can still reach the old callback, so keep its context alive.
 - Still capture queries the selected streaming interface for maximum frame
   and payload sizes, even when the caller supplies an empty control block.
+- `uvc_close()` no longer leaves the camera claimed if your program passed its own libusb context
+  and has stopped handling its events. It handles them while it waits for the status messages to
+  end, still for about half a second at most, so callbacks can run on the closing thread. Running
+  streams still need your program to handle events. Based on upstream #335 by @drinkcat.
 
 ### Changed test expectations
 

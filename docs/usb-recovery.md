@@ -76,6 +76,11 @@ after [five one-second waits have run out](streaming.md#stop-and-close). For the
 messages it gives up after about half a second. It also waits for a callback that is still running, and
 that wait has no limit.
 
+If your program passed its own libusb context to `uvc_init()`, it has to handle that context's events. While
+`uvc_close()` waits for the status messages to end, it handles them too, so the callbacks of that context can run
+on the thread that closes the camera. It doesn't do this for open streams: keep handling events until they have
+stopped.
+
 If a transfer still hasn't ended, USB may write to its memory later. The library then:
 
 - keeps that memory until your program ends, instead of freeing it
