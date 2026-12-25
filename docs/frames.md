@@ -23,7 +23,8 @@ carries a few flags:
 - an **error** flag, set when the camera had a problem
 
 A **USB transfer** is something else: it's one request from the library to the USB system to fetch
-data. The library keeps many of them waiting. A bulk transfer normally fetches one payload, but
+data. The library keeps many of them waiting. A bulk transfer normally fetches one payload. Some
+cameras send [more in one payload than they state](#cameras-that-send-more-than-they-state), and
 after a transfer was cut short, the next ones may not line up with payloads. An isochronous
 transfer fetches a group of packets, and each packet holds one payload.
 
@@ -46,19 +47,50 @@ Two more rules depend on the format:
 
 | Format | Frame larger than the camera's stated maximum | Frame shorter than expected |
 |---|---|---|
-| Compressed (MJPEG, H.264, H.265) | Dropped as a whole | Delivered, because these frames vary in size |
+| Compressed (MJPEG, H.264, H.265) | Delivered whole, up to a safety limit. Above that, dropped as a whole | Delivered, because these frames vary in size |
 | Raw (YUYV, NV12 and so on) | Cut at the maximum size | Delivered, filled up with zeros |
 
 The library can't see every kind of damage. For example, it doesn't check that an H.264 or
 H.265 frame can be decoded.
 
+### Cameras that send more than they state
+
+A camera states two maximum sizes before the stream starts: one for a frame
+(`dwMaxVideoFrameSize`) and one for a payload (`dwMaxPayloadTransferSize`). Some state too
+little, and the frames that don't fit are often the key frames. For compressed video the library
+handles this for any camera. It has no list of camera models and nothing to switch on:
+
+- **Frame too large:** the memory for the frame grows with it.
+- **Payload too large (bulk):** it arrives in several USB transfers. The library joins them until the
+  camera ends the payload with a short or empty packet.
+
+The safety limit is four bytes per pixel, but never more than 128 MiB, and never less than the size that
+the camera states. It is about 3.7 MB at 1280x720 and 8.3 MB at 1920x1080. It only stops a frame that
+never ends. A frame above it is dropped as a whole.
+
+A completely full transfer doesn't show whether the payload is over. The library waits for the next
+transfer and looks for a new header and, after the end of a frame, for the first bytes that every
+compressed frame has. If it can't tell, it drops the frame. This has three effects:
+
+- A frame that fills its transfer exactly and has no empty packet after it arrives together with the next
+  frame. Your program gets both, one after the other.
+- That wait ends for a camera that has shown that it keeps to its stated payload size. It does so by
+  splitting a frame at that size, or by filling two payloads in a row exactly.
+- One case can't be told apart. A camera that states two different sizes and sets no end-of-frame flag
+  can send a large frame whose second part happens to look exactly like a header. The first large frame
+  after a start can then still be damaged. For random data the chance is at most about 1 in 2,000.
+
+Raw video is not joined. Isochronous payloads are not joined either, because each packet has a header of
+its own.
+
 ### Messages about unusual cameras
 
 The library prints each of these to stderr once per stream handle:
 
-- **Frames run past the camera's limit.** Some cameras state a maximum (`dwMaxVideoFrameSize`)
-  that is too low. Every larger compressed frame is then lost, and those are often the key
-  frames.
+- **The camera sends more in one payload than it states.** The frames are delivered. The message only names
+  such a camera, with its `dwMaxPayloadTransferSize`.
+- **Compressed frames run past the safety limit.** These frames are lost. The message names the limit
+  and the camera's `dwMaxVideoFrameSize`.
 - **Headers are shorter than their flags declare.** A camera that sends all its headers like
   that delivers no frames. The message contains `bHeaderLength` and `bmHeaderInfo`. Note both
   values when you test a new camera.
@@ -70,10 +102,14 @@ The library prints each of these to stderr once per stream handle:
   library waits for a clear payload boundary before it reads on, and frames that end before
   that point are lost too.
 
-Bulk transfers have a time limit of 5 seconds that starts when they are queued. With the
+A gap in `frame->sequence` says that at least one frame is missing. It can be smaller than the number of
+missing frames. H.264 and H.265 frames build on each other, so after a gap a program should hold back
+what it decodes until the next key frame.
+
+Bulk transfers for raw video have a time limit of 5 seconds that starts when they are queued. With the
 default of 100 transfers, a camera that sends fewer than about 20 payloads per second can run
 into it, and that can cut a payload. [Use fewer transfers](streaming.md#number-of-usb-transfers)
-for such a camera.
+for such a camera. Bulk transfers for compressed video have no time limit.
 
 ## Lost streams
 
@@ -82,7 +118,7 @@ The library reports a stream as lost in these cases:
 | Case | Also prints a message |
 |---|---|
 | Data keeps arriving and is dropped, and the total reaches about eight frames of the maximum size | Yes |
-| Eight compressed frames ran past the camera's limit since the last good one | Yes |
+| Eight compressed frames ran past the safety limit since the last good one | Yes |
 | Eight USB requests in a row ended in a stall, which is how a camera refuses a transfer | No |
 | All USB transfers have ended, as after an unplug | No |
 
@@ -166,7 +202,9 @@ at 1. Keep in mind that stopping the program's side doesn't stop the camera:
 
 - **Isochronous:** the first frame after a restart is dropped, because its beginning may have
   been missed.
-- **Bulk:** a frame that was interrupted by the stop is dropped.
+- **Bulk:** a frame that was interrupted by the stop is dropped. The camera may first send the rest of
+  it, also after a program that crashed. For compressed video the first frame therefore has to begin
+  the way every compressed frame does. This usually costs at most one frame.
 - **Cameras that set neither a changing frame ID nor an end-of-frame flag:** these may
   deliver nothing after a restart. Close and open the stream instead.
 

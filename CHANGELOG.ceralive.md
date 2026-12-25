@@ -31,9 +31,9 @@ parts are a summary, and the details follow from "Merged upstream v0.0.10" on.
   is no second try with 34 bytes, so a camera that refuses 48 can't be set up.
 - **Damaged pictures are left out.** If the library sees that part of a picture was lost,
   it does not deliver that picture.
-- **A compressed picture larger than the camera's own limit is dropped whole.** A camera
-  that states its limit too low loses every larger picture. A message on stderr names the
-  limit, but not for each of those pictures.
+- **Compressed pictures arrive whole even if the camera states its sizes too low.** This works
+  for any camera, without a list of models. If the library can't tell whether a picture is
+  whole, it drops it. A picture above a safety limit of four bytes per pixel is dropped too.
 - **A compressed camera that marks neither the end of a picture nor the start of the next
   one delivers nothing.** Its stream is reported lost once enough data has gone by.
 - **A refused start can name its cause,** for example unplugged, busy or not permitted. A
@@ -65,6 +65,10 @@ parts are a summary, and the details follow from "Merged upstream v0.0.10" on.
   rate of 0 with an interval range. It does the same if the range has a step of 0 and the
   rate's interval is above its minimum, up to its maximum. A rate outside the range still
   gives `UVC_ERROR_INVALID_MODE`.
+- **A dropped picture shows as a gap in `frame->sequence`.** With H.264 and H.265, hold back
+  pictures after a gap until the next key frame, because they build on the missing one.
+- A frame can now be larger than `dwMaxVideoFrameSize`. Use `frame->data_bytes`, and don't
+  size a buffer from the camera's number.
 - By default, a frame callback still receives only frames. A program that wants to hear
   about a lost stream has to pass `UVC_STREAM_NOTIFY_LOSS` and then accept a NULL frame.
 - The MJPEG converters return `UVC_ERROR_OTHER` for a picture that is cut off. A program
@@ -98,6 +102,14 @@ expects something else. The other rows change cases that were added after that t
 
 The rows of #25 still check the old result with raw pictures.
 
+The change for cameras that state their sizes too low changes no expected result. It changes what some
+tests assume about their simulated camera or put into its pictures:
+
+| Test | What changed in its setup | Why |
+|---|---|---|
+| `frame.spec_bulk`, `live_bulk`, `live_model`, `cost_bulk`, `stream_lost`, and rows s2, s10 and m2 of `bulk_sync` | The camera has already shown that it ends payloads at its stated size | Their model says that a full request always ends a payload. That is true only for such a camera: a recorded one went on after a full request. `live_unproven` runs the `live_bulk` losses without the assumption |
+| `frame.oversize_*`, `frame.spec_bulk`, `frame.spec_iso` | Pictures of five bytes or more begin with a start code, or with `FF D8 FF` for MJPEG | Real compressed pictures do, and the library now looks for it |
+
 ### Cameras still unqualified
 
 All of them. One camera had one short test: a DJI Osmo Pocket 3 on a ROCK 5B+ board, sending
@@ -107,8 +119,12 @@ restarts, and its picture came back after being unplugged and plugged into the s
 Not tested: other cameras, other modes and other boards, two cameras at once, and killing the
 program.
 
+Not seen live yet: a picture larger than the camera states. The change was tested with simulated USB
+and with 27 recordings from the DJI Osmo Pocket 3, replayed by a program that isn't part of this repository. In one of them, a picture went past the size that the
+camera itself had stated. No recording has a USB 3 link, 4K video or another camera.
+
 Points to check on each one: the UVC version and the answer to a 48-byte request, the
-largest compressed picture against the stated limit, payload headers that are too short
+largest compressed picture and payload against the stated sizes, payload headers that are too short
 for their flags, the payload size that the camera commits, and its controls.
 
 ### Credits
@@ -239,15 +255,28 @@ Boichat (@drinkcat) the size check and the tests that ours follow (upstream #323
   same stream handle cleared the count of dropped bytes, so a program that
   restarted it often enough never saw a report. A restart now clears the counts
   of bytes and stalls only after a loss was reported.
-- **A compressed frame larger than the camera's limit is dropped.** An MJPEG,
-  H.264 or H.265 frame that did not fit `dwMaxVideoFrameSize` was published cut
-  off at that size, and the rest could follow as a second frame without a start.
-  Now nothing of it is published, one sequence number is consumed, and stderr
-  names the limit once per stream handle. The eighth one since the stream started
-  or last published a frame reports a lost stream, as the byte limit does. A
-  compressed frame that fills the limit exactly is published at its EOF or at the
-  next change of frame ID, no longer at once. A camera that sends neither gets no
-  compressed frames and is reported lost. Raw formats are unchanged.
+- **Compressed frames arrive whole even if the camera states its sizes too low.** An
+  MJPEG, H.264 or H.265 frame that did not fit `dwMaxVideoFrameSize` was published cut
+  off at that size, and the rest could follow as a second frame without a start. Now
+  its buffer grows. A bulk payload that goes past `dwMaxPayloadTransferSize` is read on,
+  request by request, until the camera ends it. This doesn't depend on the camera model.
+  - Above four bytes per pixel, or 128 MiB, nothing of the frame is published, one sequence
+    number is consumed, and stderr names the limit once per stream handle. The eighth such
+    frame since the stream started or last published a frame reports a lost stream, as the
+    byte limit does.
+  - After a full request the library checks whether the next one begins a payload. If it
+    can't tell, it drops the frame. A frame that fills its request exactly, with no empty
+    packet after it, is published with the next one. A camera that splits frames at its stated
+    size, or fills two payloads in a row exactly, is handled as before from then on.
+  - If one request ends two frames, the client gets both.
+  - After a start, the rest of an old payload is no longer taken for a frame.
+  - Compressed bulk requests ask for whole USB packets and have no time limit. The limit of
+    5 seconds counted from the submission, so it could cut the payloads of a slow camera.
+  - Isochronous payloads are read as before. Only the frame buffer grows. Raw formats are
+    unchanged.
+- **A compressed frame ends at its EOF or at the next change of frame ID,** no longer as soon
+  as it reaches the stated size. A camera that sends neither gets no compressed frames and is
+  reported lost.
 - **A restart of the same stream handle never delivers the end of a frame whose
   start it missed.** Stopping the host does not stop the camera.
 - **A payload size of 0 is no longer replaced by the descriptor's bit rate.**

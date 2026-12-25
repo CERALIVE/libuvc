@@ -1165,11 +1165,18 @@ static void raw_camera(int raw) {
   memcpy(dev.info->stream_ifs->format_descs->guidFormat, raw ? "Y800" : "H264", 4);
 }
 
+/* The cameras of the models below end every payload at the stated size, and
+ * have shown it, as a camera does by splitting a picture there. Before that a full
+ * request leaves a compressed payload open, see the whole-picture cases. */
+static int keeps_size;
+
 static uvc_stream_handle_t *start_stream(int iso) {
   retired = 0;
   interface.num_altsetting = iso ? 2 : 1;
   uvc_stream_handle_t *s = open_stream();
   CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_SUCCESS && submits == 2);
+  if (keeps_size)
+    s->payload_limit = UVC_LIMIT_KEPT;
   return s;
 }
 
@@ -1387,12 +1394,20 @@ static void wire_bounds(void) {
 }
 
 /* A 32-byte limit, with the last payload crossing it by at most one. */
+/* A real picture begins with a start code, or with FF D8 FF for MJPEG. */
+static uint8_t sized_byte(size_t i) {
+  static const uint8_t start_code[] = {0, 0, 0, 1}, jpeg[] = {0xff, 0xd8, 0xff};
+  if (dev.streams->frame_format == UVC_FRAME_FORMAT_MJPEG)
+    return i < sizeof(jpeg) ? jpeg[i] : i;
+  return i < sizeof(start_code) ? start_code[i] : i;
+}
+
 static void sized_picture(int bytes, uint8_t end) {
   for (int i = 0; i < bytes; i += 14) {
     int n = bytes - i > 14 ? 14 : bytes - i;
     uint8_t p[16] = {2, i + n == bytes ? end : 0};
     for (int j = 0; j < n; ++j)
-      p[2 + j] = i + j;
+      p[2 + j] = sized_byte(i + j);
     send_bytes(p, n + 2);
   }
 }
@@ -1402,7 +1417,7 @@ static void sized_poll(uvc_stream_handle_t *s, unsigned seq, size_t bytes) {
   CHECK(uvc_stream_get_frame(s, &f, -1) == UVC_SUCCESS && f && f->sequence == seq);
   CHECK(f->data_bytes == bytes && f->frame_format == s->frame_format);
   for (size_t i = 0; i < bytes; ++i)
-    CHECK(((uint8_t *)f->data)[i] == i);
+    CHECK(((uint8_t *)f->data)[i] == sized_byte(i));
   CHECK(uvc_stream_get_frame(s, &f, -1) == UVC_SUCCESS && !f);
 }
 
@@ -2342,7 +2357,7 @@ static const struct script_row {
   const char *name;
   struct script_step steps[16];
   struct { unsigned seq; uint8_t first; size_t bytes; } pubs[4];
-  int iso;
+  int iso, keeps_size;
 } sync_rows[] = {
   {"s1 abandoned rest, a fresh full payload follows",
    {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x83, X6(33)), STEP(0, 2, 0x80, X14(44)),
@@ -2351,7 +2366,7 @@ static const struct script_row {
   {"s2 a timeout that filled the request leaves no rest",
    {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x83, X14(33)), STEP(0, 2, 0x80, X14(44)),
     STEP(0, 2, 0x82, 55), STEP(0, 2, 0x83, 66), EMPTY(-1)},
-   .pubs = {{1, 11, 1}, {3, 44, 15}, {4, 66, 1}}},
+   .pubs = {{1, 11, 1}, {3, 44, 15}, {4, 66, 1}}, .keeps_size = 1},
   {"s3 the rest shares a completion with the next payload",
    {STEP(0, 2, 0x82, 11), STEP(2, 2, 0x83, X6(33)),
     STEP(0, X6(33), 33, 33, 2, 0x80, X6(44)), STEP(0, 2, 0x82, 55, 55, 55, 55, 55),
@@ -2387,7 +2402,7 @@ static const struct script_row {
     STEP(0, 2, 0x83, X14(41)), STEP(0, 2, 0x82, X14(42)), STEP(0, 2, 0x83, X14(43)),
     STEP(0, 2, 0x82, X14(44)), STEP(0, 2, 0x83, X6(45)), STEP(0, 2, 0x82, X14(46)),
     STEP(0, 2, 0x83, X14(47)), EMPTY(-1)},
-   .pubs = {{1, 11, 1}, {4, 47, 14}}},
+   .pubs = {{1, 11, 1}, {4, 47, 14}}, .keeps_size = 1},
   {"s11 eight pictures unread after a cut: thirteen lost",
    {STEP(0, 2, 0x83, 11), STEP(0, 2, 0x80, 12), STEP(2, 2), STEP(0, 2, 0x82, X14(40)),
     STEP(0, 2, 0x83, X14(41)), STEP(0, 2, 0x82, X14(42)), STEP(0, 2, 0x83, X14(43)),
@@ -2398,11 +2413,11 @@ static const struct script_row {
   {"m1 ISO: a loss joins two maximum-size pictures, the second one's end follows",
    {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, X14(21)), EMPTY(4), STEP(0, 2, 0x81, X14(31)),
     STEP(0, 2, 0x81, X14(32)), STEP(0, 2, 0x83, 33, 33, 33, 33), STEP(0, 2, 0x82, 44), EMPTY(-1)},
-   {{1, 11, 1}, {3, 44, 1}}, 1},
+   .pubs = {{1, 11, 1}, {3, 44, 1}}, .iso = 1},
   {"m2 bulk: the same loss on an EOF-less camera",
    {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, X14(21)), EMPTY(4), STEP(0, 2, 0x81, X14(31)),
     STEP(0, 2, 0x81, X14(32)), STEP(0, 2, 0x81, 33, 33, 33, 33), STEP(0, 2, 0x82, 44), EMPTY(-1)},
-   .pubs = {{1, 11, 1}, {3, 44, 1}}},
+   .pubs = {{1, 11, 1}, {3, 44, 1}}, .keeps_size = 1},
   {"o1 an overflow that reports nothing hides a cut payload",
    {STEP(0, 2, 0x82, 11), EMPTY(6), STEP(0, 2, 0x83, X6(0xee)), STEP(0, 2, 0x83, 33),
     STEP(0, 2, 0x82, 44), EMPTY(-1)},
@@ -2449,10 +2464,10 @@ static const struct script_row {
   {"p5 ISO restart inside a picture",
    {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, 22), EMPTY(RESTART), STEP(0, 2, 0x83, 33),
     STEP(0, 2, 0x82, 44), EMPTY(-1)},
-   {{1, 11, 1}, {2, 44, 1}}, 1},
+   .pubs = {{1, 11, 1}, {2, 44, 1}}, .iso = 1},
   {"p6 ISO restart, the next picture began during the pause",
    {STEP(0, 2, 0x82, 11), EMPTY(RESTART), STEP(0, 2, 0x83, 33), STEP(0, 2, 0x82, 44), EMPTY(-1)},
-   {{1, 11, 1}, {2, 44, 1}}, 1},
+   .pubs = {{1, 11, 1}, {2, 44, 1}}, .iso = 1},
   {"p7 bulk restart after a loss no header placed",
    {STEP(0, 2, 0x82, 11), EMPTY(4), EMPTY(RESTART), STEP(0, 2, 0x83, 33), STEP(0, 2, 0x82, 44),
     EMPTY(-1)},
@@ -2464,7 +2479,7 @@ static const struct script_row {
   {"p9 ISO restart, an empty EOF doesn't pay the charge",
    {STEP(0, 2, 0x82, 11), EMPTY(RESTART), STEP(0, 2, 0x83), STEP(0, 2, 0x82, 33),
     STEP(0, 2, 0x83, 44), EMPTY(-1)},
-   {{1, 11, 1}, {2, 44, 1}}, 1},
+   .pubs = {{1, 11, 1}, {2, 44, 1}}, .iso = 1},
   {"p10 bulk stop cuts a payload",
    {STEP(0, 2, 0x82, 11), STEP(RESTART, 2, 0x83, X6(33)), STEP(0, 2, 0x83, X6(0xee)),
     STEP(0, 2, 0x82, 44), STEP(0, 2, 0x83, 55), EMPTY(-1)},
@@ -2483,11 +2498,11 @@ static const struct script_row {
    .pubs = {{1, 11, 1}, {2, 44, 1}}},
   {"p15 ISO restart whose requests all completed first",
    {STEP(0, 2, 0x82, 11), EMPTY(RACED_RESTART), STEP(0, 2, 0x83, 33), STEP(0, 2, 0x82, 44), EMPTY(-1)},
-   {{1, 11, 1}, {2, 44, 1}}, 1},
+   .pubs = {{1, 11, 1}, {2, 44, 1}}, .iso = 1},
   {"p16 ISO restart, an empty payload with the error bit, then its picture's data",
    {STEP(0, 2, 0x82, 11), EMPTY(RESTART), STEP(0, 2, 0xc1), STEP(0, 2, 0x83, 44),
     STEP(0, 2, 0x82, 55), STEP(0, 2, 0x83, 66), EMPTY(-1)},
-   {{1, 11, 1}, {2, 55, 1}, {3, 66, 1}}, 1},
+   .pubs = {{1, 11, 1}, {2, 55, 1}, {3, 66, 1}}, .iso = 1},
   {"p17 bulk restart inside a cut picture: the next one is still charged",
    {STEP(0, 2, 0x82, 11), STEP(0, 2, 0x81, 22), STEP(2, 2, 0x81, X6(23)), EMPTY(RESTART),
     STEP(0, X6(0xee), 0xee), STEP(0, 2, 0x83, 24), STEP(0, 2, 0x82, 33), STEP(0, 2, 0x83, 44), EMPTY(-1)},
@@ -2551,6 +2566,7 @@ static void script_row(const struct script_row *r) {
   snprintf(during, sizeof(during), "%s", r->name);
   tick = 0;
   broadcasts = 0;
+  keeps_size = r->keeps_size;
   uvc_stream_handle_t *s = start_stream(r->iso);
   waiting = s;
   size_t got = 0;
@@ -3558,6 +3574,7 @@ static int lost_named(const char *name, int run) {
     snprintf(during, sizeof(during), "%s", lost_rows[i].name);
     tick = 0;
     library_logs = 0;
+    keeps_size = 1; /* Its pictures fill their requests. */
     uvc_stream_handle_t *s = start_stream(0);
     waiting = s;
     lost_rows[i].run(s);
@@ -4636,6 +4653,8 @@ static size_t spec_payload(int k, int j, uint8_t flags, size_t data, int full, i
     u->b[n++] = idle ? 0xee : 0xa0 + 4 * k + j;
   for (size_t i = 0; i < data; ++i)
     u->b[n++] = 1 + (31 * k + 15 * j + i) % 250;
+  if (first && data > 4)
+    memcpy(u->b + n - data, (uint8_t[]){0, 0, 0, 1}, 4); /* as a real picture begins */
   u->n = n;
   u->first = first;
   u->last = last;
@@ -5174,7 +5193,8 @@ static void live_sweep(int iso) {
   }
   printf("live_%s%s: %u single losses, %u streams lost and reopened\n", iso ? "iso" : "bulk",
          shadow ? " in the model" : "", live_combos, live_reopens);
-  CHECK(live_combos == (iso ? 407 : 2377) && live_reopens == (iso ? 0 : 835));
+  /* An open payload makes a loss without bytes cost the position too. */
+  CHECK(live_combos == (iso ? 407 : 2377) && live_reopens == (iso ? 0 : keeps_size ? 835 : 844));
 }
 
 /* The most pictures one loss can cost. The pictures around it end in every
@@ -5785,14 +5805,19 @@ int main(int argc, char **argv) {
   } else if (!strcmp(name, "leak_control")) {
     leak_control();
   } else if (!strcmp(name, "live_bulk") || !strcmp(name, "live_iso")) {
+    keeps_size = 1;
     live_sweep(!strcmp(name, "live_iso"));
+  } else if (!strcmp(name, "live_unproven")) {
+    live_sweep(0); /* The same cameras, before they have shown that they keep the size. */
   } else if (!strcmp(name, "live_model")) {
-    shadow = 1;
+    shadow = keeps_size = 1;
     live_sweep(0);
     live_sweep(1);
   } else if (!strcmp(name, "cost_bulk") || !strcmp(name, "cost_iso")) {
+    keeps_size = 1;
     cost_sweep(!strcmp(name, "cost_iso"));
   } else if (!strcmp(name, "spec_bulk") || !strcmp(name, "spec_iso")) {
+    keeps_size = 1;
     spec_suite(!strcmp(name, "spec_iso"));
   } else if (!strcmp(name, "bulk_timeouts") || !strcmp(name, "iso_timeouts")) {
     retry_sweep(!strcmp(name, "iso_timeouts"));
