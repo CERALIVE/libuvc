@@ -126,10 +126,11 @@ restarts, and its picture came back after being unplugged and plugged into the s
 Not tested: other cameras, other modes and other boards, two cameras at once, and killing the
 program.
 
-Not seen live yet: a picture larger than the camera states. The change was tested with simulated USB
+Not tested live yet: a picture larger than the camera states. The change was tested with simulated USB
 and with 27 recordings from the DJI Osmo Pocket 3, replayed by a program that isn't part of this
-repository. In one of them, a picture went past the size that the camera itself had stated. No
-recording has a USB 3 link, 4K video or another camera.
+repository. Seven pictures in four of the recordings are larger than the camera's stated maximum. Six
+of them come from runs that asked the camera for a larger size. No recording has a USB 3 link, 4K
+video or another camera.
 
 Points to check on each one: the UVC version and the answer to a 48-byte request, the
 largest compressed picture and payload against the stated sizes, payload headers that are too short
@@ -281,7 +282,8 @@ Boichat (@drinkcat) the size check and the tests that ours follow (upstream #323
     dropped. This can cost one frame after a mode is set.
     `docs/frames.md` lists what can't be told apart.
   - If a camera leaves out the empty packet and two frames share a request, both are dropped.
-    They were published as one before.
+    They were published as one before. That can still happen if the camera has never used a
+    header with the length and flags of the second frame.
   - If one request ends two frames, the client gets both.
   - After a loss, a camera that fills every request is found again at the start of a frame. The
     library waited for a request that ends short before, which such a camera never sends.
