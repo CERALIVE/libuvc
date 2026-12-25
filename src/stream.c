@@ -512,6 +512,7 @@ uvc_error_t uvc_stream_ctrl(uvc_stream_handle_t *strmh, uvc_stream_ctrl_t *ctrl)
   strmh->open_flags = UVC_STREAM_EOH; /* As in every valid header. */
   strmh->overruns = ctrl->dwMaxPayloadTransferSize == size ? UVC_ONE_SIZE : UVC_TWO_SIZES;
   strmh->cur_ctrl = *ctrl;
+  strmh->commit_next = 0;
   pthread_mutex_unlock(&strmh->cb_mutex);
   return UVC_SUCCESS;
 }
@@ -2206,6 +2207,9 @@ static int halves_chroma(enum uvc_frame_format format) {
  *         UVC_ERROR_NO_MEM, UVC_ERROR_BUSY, UVC_ERROR_ACCESS or UVC_ERROR_IO for
  *         that cause, UVC_ERROR_OTHER for any other. Nothing is left running, so
  *         the stream can be started again.
+ *         A bulk stream that was stopped sends its settings to the camera again. If
+ *         that fails, the error is the one {uvc_stream_ctrl} gives, for example
+ *         UVC_ERROR_PIPE if the camera refuses them, and the next start tries again.
  */
 uvc_error_t uvc_stream_start(
     uvc_stream_handle_t *strmh,
@@ -2420,6 +2424,14 @@ uvc_error_t uvc_stream_start(
     if (i == num_endpoints) {
       ret = UVC_ERROR_INVALID_MODE;
       goto fail;
+    }
+    /* Clearing the halt can end the stream on the camera's side too. Only a
+     * commit starts it again. Linux's uvcvideo sends one at every start. */
+    if (strmh->commit_next) {
+      ret = uvc_query_stream_ctrl(strmh->devh, ctrl, 0, UVC_SET_CUR);
+      if (ret != UVC_SUCCESS)
+        goto fail;
+      strmh->commit_next = 0;
     }
     total_transfer_size = ctrl->dwMaxPayloadTransferSize;
 
@@ -2856,7 +2868,8 @@ uvc_error_t uvc_stream_stop(uvc_stream_handle_t *strmh) {
    * endpoint's halt, as Linux's uvcvideo and Windows do. Without it, a camera was
    * seen to fail every request of the next start. libusb wants no transfer in
    * flight, so a stop that timed out leaves it out. The stream has ended either way, so a
-   * camera that refuses the request or is gone doesn't fail the stop. An
+   * camera that refuses the request or is gone doesn't fail the stop. It may
+   * still be streaming and refuse a commit, so the next start sends none. An
    * isochronous camera is told by altsetting 0 when its interface is released. */
   if (ret == UVC_SUCCESS) {
     const struct libusb_interface *interface = _uvc_find_usb_interface(
@@ -2865,6 +2878,8 @@ uvc_error_t uvc_stream_stop(uvc_stream_handle_t *strmh) {
       int cleared = libusb_clear_halt(strmh->devh->usb_devh, strmh->stream_if->bEndpointAddress);
       if (cleared != LIBUSB_SUCCESS)
         UVC_DEBUG("libusb_clear_halt failed: %d", cleared);
+      else
+        strmh->commit_next = 1;
     }
   }
 

@@ -116,6 +116,10 @@ A start can also return `UVC_ERROR_INVALID_MODE`. The reasons include too little
 bandwidth for the agreed payload, a camera description that doesn't match the stream, and an
 odd width or height with NV12, NV21, I420 or P010.
 
+If you start a stopped bulk stream again without closing it, the library first sends the camera its
+settings again. If that fails, the start returns the same error as `uvc_stream_ctrl()` would, for
+example `UVC_ERROR_PIPE` if the camera refuses them. The next start tries again.
+
 Treat every negative value as a failure.
 
 ## Number of USB transfers
