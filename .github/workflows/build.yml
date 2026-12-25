@@ -493,9 +493,10 @@ jobs:
 
       # Scoped to the cases that share a handle, context or stream between threads.
       # From the frame suite only the ones that change the stream settings while another
-      # thread reads them, and the one that queues pictures for the callback's thread. The rest of it and the transfer suite stay out: most of those
-      # cases use one thread, and some share the test's own unlocked globals, so a report
-      # can be about the test rather than this code.
+      # thread reads them, and the one that queues pictures for the callback's thread. The
+      # rest of it and the transfer suite stay out: most of those cases use one thread, and
+      # some share the test's own unlocked globals, so a report can be about the test rather
+      # than this code.
       - name: Run teardown, race, reattach, event thread and stream settings cases under TSan
         run: |
           ctest --test-dir build/tsan --output-on-failure --no-tests=error \

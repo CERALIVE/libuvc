@@ -88,8 +88,8 @@ What the library can't tell apart:
 - **Parts that look exactly like headers.** The next part of a large frame can look like a header by chance,
   about once in 4,000 parts of random data. That costs the frame, but doesn't damage one. A frame comes out
   damaged only if two parts in a row look like that before the library has joined a payload of the stream,
-  or if a part also has the first bytes of a new frame behind the header. For random data either is less
-  likely than one in a million.
+  or if a part looks like a whole new payload, with the first bytes of a new frame behind the header or with
+  nothing at all behind it. For random data each of these is less likely than one in a million.
 - **Wrong flags.** If a camera sends a wrong frame ID or leaves out an end-of-frame flag, two frames can
   come out as one.
 - **A tiny rest.** Right after a stream was opened, the last four bytes or less of an old frame can come
