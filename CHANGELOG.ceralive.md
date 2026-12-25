@@ -19,14 +19,15 @@ upstream change behaves differently here. For the upstream history, see
 
 ## ceralive-v0.0.10.2
 
-- **A bulk camera now also streams again when a program stops a stream and starts it on the
+- **Some bulk cameras now also stream again when a program stops a stream and starts it on the
   same open handle.** Since `ceralive-v0.0.10.1`, a stop clears the halt state of the video
   endpoint. A camera can then wait for its settings before it sends anything, so the next
   start sends them again, as Linux does. Closing and opening the stream always did that.
 - If the camera refuses the settings, `uvc_stream_start()` returns the error, for example
   `UVC_ERROR_PIPE`. Nothing is left running, and the next start tries again.
 - Isochronous cameras and cameras that refuse to have the halt cleared start as before.
-- The missing settings were found with a simulated camera. A restart on the same open handle
+- The missing settings were found with a simulated camera. With ceralive-v0.0.10.1's code, a
+  Sony FX30 gave pictures at 8 of 8 starts on the same open handle. Sending the settings again
   has not been tried on a real camera.
 
 ## ceralive-v0.0.10.1
