@@ -135,8 +135,8 @@ On 25 December 2026, filming noise or a video on a screen:
 - It was started and stopped 20 times with flat memory use. That was with a memory setting of the
   program that isn't the one it ships with.
 - After being unplugged and plugged in again, its picture came back.
-- While switching sizes, one still picture, the last before Stop, was damaged at the bottom. An
-  older version of the library shows the same cut at the end.
+- The last picture before a size change or Stop is often cut off at the bottom. An older version
+  of the library shows the same.
 
 An earlier test at 1920x1080 and 30 frames per second ran for 10 minutes without stalling.
 
