@@ -330,6 +330,7 @@ struct uvc_stream_handle {
   /** if true, stream is running (streaming video to host) */
   uint8_t running;
   uint8_t quarantined; /* Closed with outstanding transfers, even if they later drain. */
+  uint8_t commit_next; /* A stop cleared the bulk halt, so the next start sends cur_ctrl again. */
   /** Current control block */
   struct uvc_stream_ctrl cur_ctrl;
 

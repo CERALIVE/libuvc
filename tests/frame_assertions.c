@@ -461,6 +461,9 @@ int __wrap_pthread_join(pthread_t t, void **result) {
 }
 
 static int probing; /* The camera answers probes: payload 16, no size limit. */
+static int commits, commit_result; /* A result other than 0 refuses them. */
+static uint8_t committed[26]; /* The last one. */
+static int submits_at_commit;
 
 int __wrap_libusb_control_transfer(libusb_device_handle *h, uint8_t type,
     uint8_t request, uint16_t value, uint16_t index, unsigned char *data,
@@ -494,7 +497,10 @@ int __wrap_libusb_control_transfer(libusb_device_handle *h, uint8_t type,
     resizing = 3;
   else if (resizing)
     meet_poll();
-  return length;
+  ++commits;
+  submits_at_commit = submits;
+  memcpy(committed, data, sizeof(committed));
+  return commit_result ? commit_result : length;
 }
 
 int __real_libusb_get_ss_endpoint_companion_descriptor(libusb_context *,
@@ -5885,6 +5891,52 @@ static void stop_request(int iso) {
   }
 }
 
+/* Clearing the halt can end the stream on the camera's side, so the next start
+ * of a bulk stream sends the same settings again, before any request. */
+static void restart_commit(int iso) {
+  const int sent = !iso;
+  uint8_t chosen[sizeof(committed)];
+
+  halt_result = 0;
+  uvc_stream_handle_t *s = start_stream(iso);
+  int expected = commits;
+  memcpy(chosen, committed, sizeof(chosen));
+  for (int i = 0; i < 2; ++i) {
+    stop_as_cancelled(s);
+    CHECK(commits == expected); /* Only the start sends it. */
+    memset(committed, 0, sizeof(committed));
+    CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_SUCCESS && submits == 2);
+    CHECK(commits == (expected += sent) && !submits_at_commit);
+    CHECK(iso || !memcmp(committed, chosen, sizeof(chosen)));
+  }
+
+  /* Not twice if the program has just sent settings. */
+  stop_as_cancelled(s);
+  CHECK(uvc_stream_ctrl(s, &ctrl) == UVC_SUCCESS && commits == ++expected);
+  CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_SUCCESS && submits == 2);
+  CHECK(commits == expected);
+
+  /* A refusal fails the start with its cause, and the next one tries again. */
+  stop_as_cancelled(s);
+  static const int failures[] = {LIBUSB_ERROR_PIPE, LIBUSB_ERROR_NO_DEVICE};
+  for (size_t i = 0; !iso && i < sizeof(failures) / sizeof(failures[0]); ++i) {
+    commit_result = failures[i];
+    CHECK(uvc_stream_start(s, NULL, NULL, 0) == (uvc_error_t)failures[i]);
+    CHECK(commits == ++expected && !s->running && !submits && !transfers);
+  }
+  commit_result = 0;
+  CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_SUCCESS && submits == 2);
+  CHECK(commits == (expected += sent));
+
+  /* A camera that refused the clear may still be streaming, and one that streams
+   * may refuse settings. It goes on as before. */
+  halt_result = LIBUSB_ERROR_PIPE;
+  stop_as_cancelled(s);
+  CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_SUCCESS && submits == 2);
+  CHECK(commits == expected);
+  close_stream(s);
+}
+
 /* Loses streams on purpose, allocated through the same wraps as in every other
  * case, to prove that an AddressSanitizer build reports a leak. CTest runs it
  * only there and expects the report, see CMakeLists.txt. Not inlined, so that
@@ -6009,6 +6061,7 @@ int main(int argc, char **argv) {
     null_endpoint(!strcmp(name, "null_endpoint_iso"));
   } else if (!strcmp(name, "stop_request_bulk") || !strcmp(name, "stop_request_iso")) {
     stop_request(!strcmp(name, "stop_request_iso"));
+    restart_commit(!strcmp(name, "stop_request_iso"));
   } else if (!strcmp(name, "stream_interface")) {
     stream_interface();
   } else if (!strcmp(name, "frame_source")) {

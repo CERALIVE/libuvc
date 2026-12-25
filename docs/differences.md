@@ -116,10 +116,11 @@ and no physical camera has been qualified with this version yet
 ### Telling a bulk camera to stop
 
 - **Upstream:** only cancels its own USB transfers (open upstream issue #257).
-- **This fork:** then also clears the halt state of the video endpoint, as Linux and Windows do.
+- **This fork:** then also clears the halt state of the video endpoint, as Linux and Windows do. The
+  next start on the same stream handle sends the camera its settings again.
 - **For live streaming:** helps cameras that give no picture at the next start. With a Sony FX30 on
   a ROCK 5B+, 4 of 4 starts after a stop gave no picture without this, and 24 of 24 gave a picture
-  with it.
+  with it. Sending the settings again was tested with simulated USB only.
 
 ### Number of USB transfers
 
