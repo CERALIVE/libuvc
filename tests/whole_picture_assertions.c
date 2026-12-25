@@ -11,7 +11,7 @@
 #include "libuvc/libuvc_internal.h"
 
 static const char *case_name = "setup";
-static char during[128];
+static char during[160];
 #define CHECK(expr) do { \
   if (!(expr)) { \
     fprintf(stderr, "%s: CHECK failed at line %d: %s (%s)\n", case_name, __LINE__, #expr, during); \
@@ -121,6 +121,7 @@ static unsigned sequence;                    /* its number; 0 after a start */
 static uint8_t fid;
 static int mjpeg;
 
+static unsigned seed = 1, seeds = 10; /* Every random case runs once with each. */
 static uint32_t random_state = 1;
 static uint32_t rnd(uint32_t n) {
   random_state ^= random_state << 13;
@@ -128,6 +129,23 @@ static uint32_t rnd(uint32_t n) {
   random_state ^= random_state << 5;
   return random_state % n;
 }
+
+/* Whether two bytes inside a picture read as the 2-byte header of a next payload that
+ * goes on with it. Nothing can tell that from a camera that splits the picture there,
+ * and such cameras work and must go on working. It takes a camera that sets no EOF on
+ * a large picture and states two sizes, before the first of them that is joined, and
+ * then a chance of about 1 in 4,000. So these cases leave it out. Any other look-alike
+ * stays in. */
+static int reads_as_next(const uint8_t *b, uint8_t flags) {
+  size_t length = 2 + (b[1] & UVC_STREAM_PTS ? 4 : 0) + (b[1] & UVC_STREAM_SCR ? 6 : 0);
+  return b[0] == length &&
+      !((b[1] ^ flags) & ~(UVC_STREAM_EOF | UVC_STREAM_PTS | UVC_STREAM_SCR | UVC_STREAM_ERR));
+}
+
+/* The rest of a picture can also look like the header of a next one by chance, about once
+ * in 16,000 joined requests, and that costs the picture. A case that wants every picture
+ * sets this, and then no rest does. */
+static int no_chance;
 
 /* One wire payload: a 2-byte header and a picture of n bytes that begins as real
  * ones do and is noise after that. The caller owns it. */
@@ -143,12 +161,23 @@ static uint8_t *payload(size_t n, uint8_t flags) {
     memcpy(b + 2, (uint8_t[]){0xff, 0xd8, 0xff, 0xdb}, n < 4 ? n : 4);
   else
     memcpy(b + 2, (uint8_t[]){0, 0, 0, 1, 0x65}, n < 5 ? n : 5);
+  for (size_t at = endpoint.wMaxPacketSize; at < n + 2; at += endpoint.wMaxPacketSize)
+    if (no_chance) {
+      b[at] = 0x55;
+      if (at <= n)
+        b[at + 1] = 0; /* no EOH */
+    } else if (!(flags & UVC_STREAM_EOF) && at <= n && reads_as_next(b + at, b[1])) {
+      b[at] = 0x55;
+    }
   sent[pictures].image = malloc(n ? n : 1);
   CHECK(sent[pictures].image);
   memcpy(sent[pictures].image, b + 2, n);
   sent[pictures++].n = n;
   return b;
 }
+
+/* Whole pictures can go in a request that reports no byte. Nobody sees that. */
+static int hidden_gaps;
 
 static void judge(const uvc_frame_t *f) {
   int k = newest + 1;
@@ -160,7 +189,7 @@ static void judge(const uvc_frame_t *f) {
   CHECK(f->sequence > sequence);
   /* Whoever decodes H.26x has to know that a picture is missing. Before the first
    * one after a start there is nothing to miss. */
-  CHECK(!sequence || k == newest + 1 || f->sequence > sequence + 1);
+  CHECK(hidden_gaps || !sequence || k == newest + 1 || f->sequence > sequence + 1);
   sequence = f->sequence;
   newest = k;
   ++delivered;
@@ -213,8 +242,11 @@ static void send_picture(size_t n, uint8_t flags) {
 }
 
 static void small_pictures(int count) {
+  int before = no_chance;
+  no_chance = 1; /* Cases count on these. */
   while (count--)
     send_picture(100 + rnd(900), EOF_);
+  no_chance = before;
 }
 
 static void open_camera(uint32_t frame_size, uint32_t payload_size) {
@@ -240,7 +272,7 @@ static void close_camera(void) {
     free(sent[--pictures].image);
   delivered = 0;
   newest = -1;
-  fid = 0;
+  fid = no_chance = 0;
 }
 
 /* Every size and packet the matrix runs with. A frame of 64x64 allows 16,384
@@ -259,8 +291,8 @@ static void each_camera(void (*run)(void)) {
   for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); ++i)
     for (int f = 0; f < 3; ++f) {
       shape = &shapes[i];
-      snprintf(during, sizeof(during), "frame %u, payload %u, packet %u, format %d",
-               shape->frame, shape->payload, shape->packet, compressed[f]);
+      snprintf(during, sizeof(during), "seed %u, frame %u, payload %u, packet %u, format %d",
+               seed, shape->frame, shape->payload, shape->packet, compressed[f]);
       endpoint.wMaxPacketSize = shape->packet;
       set_format(compressed[f]);
       mjpeg = compressed[f] == UVC_FRAME_FORMAT_MJPEG;
@@ -289,8 +321,10 @@ static void recovers(int lost_at_most) {
 
 /* ===== The cases ===== */
 
-/* Pictures of every length around the stated sizes, each as one payload. */
+/* Pictures of every length around the stated sizes, each as one payload. Every one comes
+ * out of the request that ends it. */
 static void all_whole(void) {
+  no_chance = 1;
   small_pictures(3);
   for (int i = 0; i < 120; ++i) {
     send_picture(rnd(2) ? 1 + rnd(16384) : 100 + rnd(400), EOF_);
@@ -298,8 +332,20 @@ static void all_whole(void) {
   }
 }
 
+/* The same with pure noise. Now a few may go, but each comes out at once or never. */
+static void all_whole_noise(void) {
+  small_pictures(3);
+  for (int i = 0; i < 120; ++i) {
+    int had = delivered;
+    send_picture(rnd(2) ? 1 + rnd(16384) : 100 + rnd(400), EOF_);
+    CHECK(newest == pictures - 1 || delivered == had);
+  }
+  CHECK(delivered >= pictures - 3);
+}
+
 /* The payload ends exactly with a request, and then an empty packet says so. */
 static void exact_empty(void) {
+  no_chance = 1;
   small_pictures(1);
   for (int i = 1; i * request() - 2 <= 16384 && i < 5; ++i) {
     send_picture(i * request() - 2, EOF_);
@@ -323,26 +369,33 @@ static void exact_no_empty(void) {
   }
 }
 
-/* Pictures padded to the stated size, back to back. After two of them the camera has
- * shown where its payloads end, and nothing waits any more. */
+/* Pictures padded to the stated size, back to back. Each waits for the next one, however
+ * many came before: the camera can always go past the size later, and then it does. */
 static void padded(void) {
-  for (int i = 0; i < 20; ++i) {
+  no_chance = 1;
+  for (int i = 0; i < 40; ++i) {
     uint8_t *b = payload(request() - 2, EOF_);
     send_rest(b, 0, request(), 0);
     free(b);
-    CHECK(delivered == (i < 2 ? pictures - 1 : pictures));
+    CHECK(delivered == pictures - 1);
+    if (i % 10 == 9) {
+      send_picture(request() + 1 + rnd(3000), EOF_);
+      CHECK(delivered == pictures);
+    }
   }
 }
 
-/* No end-of-frame flag: a picture ends when the next one begins. */
+/* No end-of-frame flag: a picture ends when the next one begins. Without the flag more
+ * than one large picture in twenty is unclear, until one of them is joined. After that
+ * it is one in thousands. So this many losses don't happen by chance. */
+enum { UNCLEAR_AT_FIRST = 10 };
 static void no_eof(void) {
   for (int i = 0; i < 80; ++i) {
     send_picture(rnd(2) ? 1 + rnd(16384) : 100 + rnd(400), 0);
-    /* The rest of a picture that looks like the next payload can cost it. */
-    CHECK(newest >= pictures - 4);
+    CHECK(newest >= pictures - UNCLEAR_AT_FIRST);
   }
   send_picture(100, EOF_);
-  CHECK(delivered >= pictures - 4 && newest == pictures - 1);
+  CHECK(delivered >= pictures - UNCLEAR_AT_FIRST && newest == pictures - 1);
 }
 
 /* EOF only on pictures that fit one request, as Linux' own camera side does it. */
@@ -352,7 +405,7 @@ static void eof_if_it_fits(void) {
     send_picture(n, n + 2 < request() ? EOF_ : 0);
   }
   send_picture(100, EOF_);
-  CHECK(delivered >= pictures - 4 && newest == pictures - 1);
+  CHECK(delivered >= pictures - UNCLEAR_AT_FIRST && newest == pictures - 1);
 }
 
 /* The camera says a large picture is bad. Its rest goes with it, and nothing else. */
@@ -387,8 +440,8 @@ static void faults(void) {
          * have no time limit, so only a stop can end one like that. */
         if (kinds[k].status == LIBUSB_TRANSFER_TIMED_OUT && !kinds[k].bytes && !at && !resumes)
           continue;
-        snprintf(during, sizeof(during), "status %d, %s, request %d, %s, frame %u, payload %u",
-                 kinds[k].status, kinds[k].bytes ? "some bytes" : "no bytes", at,
+        snprintf(during, sizeof(during), "seed %u, status %d, %s, request %d, %s, frame %u, payload %u",
+                 seed, kinds[k].status, kinds[k].bytes ? "some bytes" : "no bytes", at,
                  resumes ? "the rest follows" : "the rest is dropped", shape->frame, shape->payload);
         size_t q = request(), n = 4 * q + 300;
         uint8_t *b = payload(n - 2, EOF_);
@@ -497,6 +550,7 @@ static void lookalikes(void) {
  * a whole, takes one number and doesn't harm the next. */
 static void ceiling(void) {
   size_t most = shape->frame > 16384 ? shape->frame : 16384;
+  no_chance = 1;
   small_pictures(3);
   for (int i = 0; i < 6; ++i) {
     send_picture(most - i, EOF_);
@@ -535,7 +589,8 @@ static void endless(void) {
 
 /* A camera that keeps its stated size: 15,360 bytes a payload with no short packet
  * between them, as the MS2130 HDMI stick sends them, and a short one at the end of
- * most pictures. Each picture comes out of the request that ends it. */
+ * most pictures. Each picture comes out of the request that ends it, or of the next one
+ * if it has no EOF or ends in a full payload. */
 static void split_pictures(void) {
   static uint8_t unit[15360];
   frame.wWidth = 1920;
@@ -548,7 +603,7 @@ static void split_pictures(void) {
       open_camera(4147200, sizeof(unit));
       start(NULL);
       CHECK(request() == sizeof(unit));
-      for (int i = 0; i < 60; ++i) {
+      for (int i = 0, waits = 0; i < 60; ++i) {
         /* Every fifth ends in a full payload. */
         size_t n = i % 5 == 4 ? 15358 * (1 + rnd(6)) : 15359 + rnd(90000);
         uint8_t *b = payload(n, 0);
@@ -557,11 +612,12 @@ static void split_pictures(void) {
           unit[0] = 2;
           unit[1] = b[1] | (eof && at + take == n ? EOF_ : 0);
           memcpy(unit + 2, b + 2 + at, take);
-          CHECK(delivered == pictures - 1 - (!eof && !at && i));
+          CHECK(delivered == pictures - 1 - (waits && !at));
           complete(DONE, unit, take + 2);
         }
         free(b);
-        CHECK(delivered == pictures - !eof);
+        waits = !eof || n % 15358 == 0;
+        CHECK(delivered == pictures - waits);
       }
       close_camera();
     }
@@ -735,6 +791,319 @@ static void storm(void) {
   CHECK(delivered > pictures / 4);
 }
 
+/* The rest of a picture reads as a new one: a header whose flags all fit, with the other
+ * frame ID and a start code behind it, but of a length this camera has never used. It is
+ * no proof, not even when it comes again. */
+static void other_header_length(void) {
+  small_pictures(3);
+  for (int i = 0; i < 40; ++i) {
+    size_t q = request(), n = 2 * q + 200;
+    uint8_t *b = payload(n - 2, EOF_), *rest = b + q;
+    rest[0] = i & 1 ? 14 : 3;
+    rest[1] = b[1] ^ UVC_STREAM_FID;
+    memcpy(rest + rest[0], mjpeg ? "\xff\xd8\xff\xdb\x44" : "\0\0\0\1\x65", 5);
+    memcpy(sent[pictures - 1].image + q - 2, rest, 50);
+    send_rest(b, 0, n, 1);
+    free(b);
+    small_pictures(3);
+    CHECK(newest == pictures - 1);
+  }
+}
+
+/* Whatever the camera did before, its next full payload can go on: after exact fits,
+ * after a request that failed behind one, and after a rest that read as a header. */
+static void nothing_earns_trust(void) {
+  small_pictures(3);
+  for (int i = 0; i < 30; ++i) {
+    size_t q = request();
+    for (int fits = rnd(4); fits; --fits) { /* no empty packet behind them */
+      uint8_t *b = payload(q - 2, EOF_);
+      send_rest(b, 0, q, 0);
+      free(b);
+    }
+    if (i % 3 == 1) {
+      complete(LIBUSB_TRANSFER_STALL, NULL, 0);
+    } else if (i % 3 == 2) {
+      uint8_t *b = payload(2 * q + 100, EOF_);
+      b[q] = 2;
+      b[q + 1] = b[1]; /* the same frame ID */
+      memcpy(sent[pictures - 1].image + q - 2, b + q, 2);
+      send_rest(b, 0, 2 * q + 102, 1);
+      free(b);
+    }
+    recovers(3);
+  }
+}
+
+/* A new mode is a new camera: neither what it did with full payloads nor its headers
+ * carry over, in either direction. */
+static void mode_change(void) {
+  static const uint32_t modes[][2] = {{4096, 4096}, {65536, 4096}};
+  static uint8_t unit[4096];
+  frame.wWidth = frame.wHeight = 128;
+  endpoint.wMaxPacketSize = 512;
+  for (int f = 0; f < 3; ++f) {
+    set_format(compressed[f]);
+    mjpeg = compressed[f] == UVC_FRAME_FORMAT_MJPEG;
+    no_chance = 1;
+    open_camera(modes[0][0], modes[0][1]);
+    for (int i = 0; i < 12; ++i) {
+      int splits = i & 1;
+      snprintf(during, sizeof(during), "seed %u, format %d, mode %d", seed, compressed[f], i);
+      if (i) {
+        stop();
+        ctrl.dwMaxVideoFrameSize = modes[splits][0];
+        ctrl.dwMaxPayloadTransferSize = modes[splits][1];
+        CHECK(uvc_stream_ctrl(stream, &ctrl) == UVC_SUCCESS);
+      }
+      CHECK(stream->overruns == !splits && !stream->splits && !stream->fid_toggles &&
+            !stream->open_length && !stream->odd_flags);
+      start(NULL);
+      int had = delivered, before = pictures;
+      if (!splits) {
+        for (int k = 0; k < 10; ++k)
+          send_picture(rnd(3) ? 4095 + rnd(9000) : 100 + rnd(900), EOF_);
+      } else {
+        for (int k = 0; k < 10; ++k) {
+          size_t n = 4095 + rnd(20000);
+          uint8_t *b = payload(n, 0);
+          for (size_t at = 0, take; at < n; at += take) {
+            take = n - at < 4094 ? n - at : 4094;
+            unit[0] = 2;
+            unit[1] = b[1] | (at + take == n ? EOF_ : 0);
+            memcpy(unit + 2, b + 2 + at, take);
+            complete(DONE, unit, take + 2);
+          }
+          free(b);
+        }
+        send_picture(100, EOF_); /* ends one that ended in a full payload */
+      }
+      CHECK(delivered - had == pictures - before);
+    }
+    close_camera();
+  }
+  frame.wWidth = frame.wHeight = 64;
+}
+
+/* ===== Cameras on the wire =====
+ *
+ * Above, a camera ends each payload the way USB asks for. These also leave out the empty
+ * packet behind whole packets, so a next payload can follow in the same request, change
+ * their header flags and lengths, keep one frame ID, fill every request or go past their
+ * size, in any mix. The wire is one row of bytes; a mark is where a short or an empty
+ * packet ends a request. */
+enum header_style {
+  PLAIN, STAMPED, UNDECLARED, SHORT_LATER, EOH_FIRST, EOH_FIRST_STAMPED, NO_EOH_LAST,
+  RES_LATER, STI_SOMETIMES, NO_EOH, GROWING
+};
+static const struct wire_camera {
+  const char *name;
+  uint32_t frame, payload;
+  int splits;            /* its pictures, into payloads of the stated size */
+  enum header_style header;
+  int eof;               /* 0: never. 2: only if the picture fits one payload */
+  int no_empty, one_id;
+  int large, exact;      /* percent: past the size, or a payload that fills the request */
+  int trouble;           /* faults, stops and rests that never come */
+  int whole;             /* percent of its pictures that must come out */
+} wire_cameras[] = {
+  /* One payload for each picture. The first four are the common kind. */
+  {"understates", 8192, 8192, 0, PLAIN, 1, 0, 0, 20, 10, 0, 98},
+  {"understates, stamped", 8192, 8192, 0, STAMPED, 1, 0, 0, 20, 10, 0, 98},
+  {"understates, two sizes", 16384, 8192, 0, UNDECLARED, 1, 0, 0, 20, 10, 0, 98},
+  {"understates, no EOF", 16384, 8192, 0, PLAIN, 0, 0, 0, 20, 10, 0, 95},
+  {"understates, EOF if it fits", 16384, 8192, 0, STAMPED, 2, 0, 0, 20, 10, 0, 95},
+  {"understates, one ID", 8192, 8192, 0, PLAIN, 1, 0, 1, 20, 10, 0, 98},
+  {"skips empty packets and overruns", 8192, 8192, 0, PLAIN, 1, 1, 0, 20, 50, 0, 95},
+  {"mostly fills, skips and overruns", 8192, 8192, 0, PLAIN, 1, 1, 0, 10, 90, 0, 95},
+  {"fills every request", 8192, 8192, 0, PLAIN, 1, 1, 0, 0, 100, 0, 98},
+  {"fills every request, one ID", 8192, 8192, 0, PLAIN, 1, 1, 1, 0, 100, 0, 98},
+  {"keeps the size, one ID", 8192, 8192, 0, PLAIN, 1, 1, 1, 0, 30, 0, 97},
+  /* Cameras that keep to the stated size. */
+  {"splits", 262144, 3072, 1, PLAIN, 1, 1, 0, 50, 10, 0, 97},
+  {"splits, stamped", 262144, 3072, 1, STAMPED, 1, 1, 0, 50, 10, 0, 97},
+  {"splits, short headers later", 262144, 3072, 1, SHORT_LATER, 1, 1, 0, 50, 10, 0, 97},
+  {"splits, EOH first only", 262144, 3072, 1, EOH_FIRST, 1, 1, 0, 50, 10, 0, 95},
+  {"splits, stamped, EOH first only", 262144, 3072, 1, EOH_FIRST_STAMPED, 1, 1, 0, 50, 10, 0, 95},
+  {"splits, no EOH at the end", 262144, 3072, 1, NO_EOH_LAST, 1, 1, 0, 50, 10, 0, 95},
+  {"splits, reserved flag later", 262144, 3072, 1, RES_LATER, 1, 1, 0, 50, 10, 0, 95},
+  {"splits, still flag at times", 262144, 3072, 1, STI_SOMETIMES, 1, 1, 0, 50, 10, 0, 95},
+  {"splits, never EOH", 262144, 3072, 1, NO_EOH, 1, 1, 0, 50, 10, 0, 97},
+  {"splits, growing headers", 262144, 3072, 1, GROWING, 1, 1, 0, 50, 10, 0, 95},
+  {"splits, no EOF", 262144, 3072, 1, STAMPED, 0, 1, 0, 50, 10, 0, 95},
+  {"splits, one ID", 262144, 3072, 1, PLAIN, 1, 1, 1, 50, 10, 0, 97},
+  {"splits, fills every request", 262144, 3072, 1, PLAIN, 1, 1, 0, 50, 100, 0, 97},
+  {"splits, fills, EOH first only", 262144, 3072, 1, EOH_FIRST, 1, 1, 0, 50, 100, 0, 93},
+  /* The same with failed requests, stops and lost bytes at any place. */
+  {"understates, trouble", 8192, 8192, 0, PLAIN, 1, 0, 0, 20, 10, 1, 60},
+  {"understates, two sizes, trouble", 16384, 8192, 0, STAMPED, 1, 0, 0, 20, 10, 1, 60},
+  {"understates, no EOF, trouble", 8192, 8192, 0, PLAIN, 0, 0, 0, 20, 10, 1, 50},
+  {"skips and overruns, trouble", 8192, 8192, 0, PLAIN, 1, 1, 0, 20, 50, 1, 50},
+  {"splits, trouble", 262144, 3072, 1, STAMPED, 1, 1, 0, 50, 10, 1, 50},
+  {"splits, EOH first only, trouble", 262144, 3072, 1, EOH_FIRST, 1, 1, 0, 50, 10, 1, 45},
+};
+
+enum { WIRE = 1 << 20, WIRE_PICTURES = 120 };
+static struct {
+  const struct wire_camera *c;
+  uint8_t bytes[WIRE];
+  size_t n, at;              /* sent, and taken by the host */
+  size_t marks[4096], starts[4096]; /* where a request ends early, where payloads begin */
+  int mark_count, start_count;
+} wire;
+
+/* The header of payload j; last says whether it ends the picture. */
+static size_t wire_header(uint8_t *h, int j, int last, uint8_t id) {
+  const struct wire_camera *c = wire.c;
+  enum header_style style = c->header;
+  size_t n = style == PLAIN || style == EOH_FIRST || (style == SHORT_LATER && j) ? 2 :
+      style == GROWING ? 12 + 4 * (j % 3) : 12;
+  uint8_t flags = EOH | id;
+  if (last && (c->eof == 1 || (c->eof == 2 && !j)))
+    flags |= EOF_;
+  if (n > 2 && style != UNDECLARED)
+    flags |= UVC_STREAM_PTS | UVC_STREAM_SCR;
+  if (style == NO_EOH || (j && (style == EOH_FIRST || style == EOH_FIRST_STAMPED)) ||
+      (last && style == NO_EOH_LAST))
+    flags &= ~EOH;
+  if ((j && style == RES_LATER))
+    flags |= UVC_STREAM_RES;
+  if (style == STI_SOMETIMES && !rnd(50))
+    flags |= UVC_STREAM_STI;
+  for (size_t i = 2; i < n; ++i)
+    h[i] = rnd(256);
+  h[0] = n;
+  h[1] = flags;
+  return n;
+}
+
+static void wire_payload(const uint8_t *header, size_t h, const uint8_t *data, size_t n) {
+  CHECK(wire.n + h + n <= WIRE && wire.start_count < 4096 && wire.mark_count < 4096);
+  wire.starts[wire.start_count++] = wire.n;
+  memcpy(wire.bytes + wire.n, header, h);
+  memcpy(wire.bytes + wire.n + h, data, n);
+  wire.n += h + n;
+  if ((h + n) % endpoint.wMaxPacketSize || !wire.c->no_empty)
+    wire.marks[wire.mark_count++] = wire.n;
+}
+
+static void wire_picture(void) {
+  const struct wire_camera *c = wire.c;
+  uint8_t header[32], id = fid;
+  size_t q = c->payload, h = c->header == PLAIN || c->header == EOH_FIRST ? 2 : 12, n;
+  int exact = rnd(100) < (uint32_t)c->exact, large = rnd(100) < (uint32_t)c->large;
+  size_t payloads = large ? 1 + rnd(4) : 1;
+  if (!exact)
+    n = large ? q + 1 + rnd(4 * q) : 60 + rnd(q - 100);
+  else if (c->splits && c->header == SHORT_LATER)
+    n = q - 12 + (payloads - 1) * (q - 2);
+  else
+    n = payloads * (c->splits ? q - h : q) - (c->splits ? 0 : h);
+  uint8_t *b = payload(n, 0);
+  const uint8_t *image = b + 2;
+  if (c->one_id)
+    fid = id;
+  if (c->splits) {
+    size_t take;
+    for (size_t at = 0, j = 0; at < n; at += take, ++j) {
+      h = wire_header(header, j, 0, id);
+      take = n - at < q - h ? n - at : q - h;
+      if (at + take == n)
+        h = wire_header(header, j, 1, id);
+      wire_payload(header, h, image + at, take);
+    }
+  } else {
+    h = wire_header(header, 0, 1, id);
+    if (c->eof == 2 && n + h >= q)
+      header[1] &= ~EOF_;
+    if (!(header[1] & EOF_)) /* see reads_as_next() */
+      for (size_t at = endpoint.wMaxPacketSize; at < n; at += endpoint.wMaxPacketSize)
+        if (reads_as_next(b + 2 + at - h, header[1]))
+          b[2 + at - h] = sent[pictures - 1].image[at - h] = 0x55;
+    wire_payload(header, h, image, n);
+  }
+  free(b);
+}
+
+/* After lost bytes the camera goes on, drops the payload, or begins with a new one. */
+static void wire_skips(size_t from, int how) {
+  if (!how)
+    return;
+  int i = 0;
+  while (i < wire.start_count && wire.starts[i] < from)
+    ++i;
+  wire.at = i < wire.start_count ? wire.starts[i] : wire.n;
+}
+
+/* Serves requests for as long as the wire can fill or end them. */
+static void wire_serve(void) {
+  static int mark;
+  if (!wire.at)
+    mark = 0;
+  for (;;) {
+    while (mark < wire.mark_count && wire.marks[mark] < wire.at)
+      ++mark;
+    size_t q = request(), left = wire.n - wire.at;
+    int ends = mark < wire.mark_count && wire.marks[mark] - wire.at < q;
+    if (!ends && left < q)
+      return;
+    size_t take = ends ? wire.marks[mark] - wire.at : q;
+    const uint8_t *b = wire.bytes + wire.at;
+    if (wire.c->trouble && !rnd(40)) {
+      size_t lost = rnd(take + 1), told = rnd(3) ? lost : 0;
+      wire.at += lost;
+      if (rnd(4)) {
+        /* A stream request has no time limit, so none ends that way. */
+        complete(rnd(2) ? LIBUSB_TRANSFER_STALL : LIBUSB_TRANSFER_OVERFLOW, b, told);
+      } else {
+        stop_with.b = b;
+        stop_with.n = told;
+        stop();
+        start(NULL);
+      }
+      if (lost)
+        wire_skips(wire.at, rnd(2));
+      continue;
+    }
+    wire.at += take;
+    mark += ends;
+    complete(DONE, b, take);
+  }
+}
+
+static void wire_run(void) {
+  frame.wWidth = frame.wHeight = 128;
+  for (size_t i = 0; i < sizeof(wire_cameras) / sizeof(wire_cameras[0]); ++i) {
+    static long came[sizeof(wire_cameras) / sizeof(wire_cameras[0])],
+        went[sizeof(wire_cameras) / sizeof(wire_cameras[0])];
+    const struct wire_camera *c = wire.c = &wire_cameras[i];
+    snprintf(during, sizeof(during), "seed %u, %s", seed, c->name);
+    endpoint.wMaxPacketSize = 512;
+    set_format(compressed[seed % 3]);
+    mjpeg = compressed[seed % 3] == UVC_FRAME_FORMAT_MJPEG;
+    open_camera(c->frame, c->payload);
+    start(NULL);
+    wire.n = wire.at = 0;
+    wire.mark_count = wire.start_count = 0;
+    hidden_gaps = c->trouble;
+    for (int k = 0; k < WIRE_PICTURES; ++k) {
+      if (wire.n > WIRE / 2 && wire.at == wire.n)
+        wire.n = wire.at = wire.mark_count = wire.start_count = 0;
+      wire_picture();
+      wire_serve();
+    }
+    went[i] += pictures;
+    came[i] += delivered;
+    hidden_gaps = 0;
+    close_camera();
+    if (seed == seeds) { /* a rate over all seeds, not a bound for one */
+      printf("  %-34s %ld of %ld\n", c->name, came[i], went[i]);
+      CHECK(100 * came[i] >= c->whole * went[i]);
+    }
+  }
+  frame.wWidth = frame.wHeight = 64;
+}
+
 /* ===== The callback client ===== */
 
 static pthread_mutex_t got_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -803,46 +1172,60 @@ static const struct {
   const char *name;
   void (*matrix)(void); /* runs once per camera and format */
   void (*single)(void);
+  int fixed; /* nothing in it is random: one seed is enough */
 } cases[] = {
-  {"all_whole", all_whole, NULL},
-  {"exact_empty", exact_empty, NULL},
-  {"exact_no_empty", exact_no_empty, NULL},
-  {"padded", padded, NULL},
-  {"no_eof", no_eof, NULL},
-  {"eof_if_it_fits", eof_if_it_fits, NULL},
-  {"error_flag", error_flag, NULL},
-  {"faults", faults, NULL},
-  {"restart_inside", restart_inside, NULL},
-  {"restart_fresh", restart_fresh, NULL},
-  {"leftover_at_start", leftover_at_start, NULL},
-  {"lookalikes", lookalikes, NULL},
-  {"ceiling", ceiling, NULL},
-  {"endless", endless, NULL},
-  {"unplugged", unplugged, NULL},
-  {"storm", storm, NULL},
-  {"split_pictures", NULL, split_pictures},
-  {"changing_headers", NULL, changing_headers},
-  {"requests", NULL, requests},
-  {"raw_unchanged", NULL, raw_unchanged},
-  {"iso_unchanged", NULL, iso_unchanged},
-  {"callback_gets_both", NULL, callback_gets_both},
-  {"hard_ceiling", NULL, hard_ceiling}
+  {"all_whole", all_whole, NULL, 0},
+  {"all_whole_noise", all_whole_noise, NULL, 0},
+  {"exact_empty", exact_empty, NULL, 0},
+  {"exact_no_empty", exact_no_empty, NULL, 0},
+  {"padded", padded, NULL, 0},
+  {"no_eof", no_eof, NULL, 0},
+  {"eof_if_it_fits", eof_if_it_fits, NULL, 0},
+  {"error_flag", error_flag, NULL, 0},
+  {"faults", faults, NULL, 0},
+  {"restart_inside", restart_inside, NULL, 0},
+  {"restart_fresh", restart_fresh, NULL, 0},
+  {"leftover_at_start", leftover_at_start, NULL, 0},
+  {"lookalikes", lookalikes, NULL, 0},
+  {"other_header_length", other_header_length, NULL, 0},
+  {"nothing_earns_trust", nothing_earns_trust, NULL, 0},
+  {"ceiling", ceiling, NULL, 0},
+  {"endless", endless, NULL, 0},
+  {"unplugged", unplugged, NULL, 0},
+  {"storm", storm, NULL, 0},
+  {"split_pictures", NULL, split_pictures, 0},
+  {"changing_headers", NULL, changing_headers, 0},
+  {"mode_change", NULL, mode_change, 0},
+  {"wire", NULL, wire_run, 0},
+  {"requests", NULL, requests, 1},
+  {"raw_unchanged", NULL, raw_unchanged, 1},
+  {"iso_unchanged", NULL, iso_unchanged, 1},
+  {"callback_gets_both", NULL, callback_gets_both, 0},
+  {"hard_ceiling", NULL, hard_ceiling, 1}
 };
 
 int main(int argc, char **argv) {
   format.frame_descs = &frame;
   stream_if.format_descs = &format;
   info.stream_ifs = &stream_if;
-  CHECK(argc == 3 && !strcmp(argv[1], "--case"));
-  case_name = argv[2];
+  CHECK(argc >= 3 && argc <= 5 && !strcmp(argv[1], "--case"));
+  case_name = argv[2]; /* then the last and the first seed, to run more or just one */
+  if (argc > 3)
+    seeds = strtoul(argv[3], NULL, 10);
+  unsigned first = argc > 4 ? strtoul(argv[4], NULL, 10) : 1;
   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
     if (strcmp(cases[i].name, case_name))
       continue;
-    if (cases[i].matrix)
-      each_camera(cases[i].matrix);
-    else
-      cases[i].single();
-    printf("PASS %s\n", case_name);
+    if (cases[i].fixed)
+      seeds = first;
+    for (seed = first; seed <= seeds; ++seed) {
+      random_state = seed * 2654435761u | 1;
+      if (cases[i].matrix)
+        each_camera(cases[i].matrix);
+      else
+        cases[i].single();
+    }
+    printf("PASS %s, seeds %u to %u\n", case_name, first, seeds);
     return EXIT_SUCCESS;
   }
   fprintf(stderr, "unknown case %s\n", case_name);

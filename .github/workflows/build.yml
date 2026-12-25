@@ -218,9 +218,10 @@ jobs:
               "libuvc.frame.header_warning",
               "libuvc.frame.live_bulk",
               "libuvc.frame.live_iso",
-              "libuvc.frame.live_unproven",
+              "libuvc.frame.live_compressed",
               "libuvc.frame.live_model",
               "libuvc.frame.cost_bulk",
+              "libuvc.frame.cost_compressed",
               "libuvc.frame.cost_iso",
               "libuvc.frame.stream_interface",
               "libuvc.frame.endpoint_budget",
@@ -261,6 +262,7 @@ jobs:
               "libuvc.mjpeg.decoder_errors",
               "libuvc.mjpeg.no_memory",
               "libuvc.whole_picture.all_whole",
+              "libuvc.whole_picture.all_whole_noise",
               "libuvc.whole_picture.exact_empty",
               "libuvc.whole_picture.exact_no_empty",
               "libuvc.whole_picture.padded",
@@ -272,12 +274,16 @@ jobs:
               "libuvc.whole_picture.restart_fresh",
               "libuvc.whole_picture.leftover_at_start",
               "libuvc.whole_picture.lookalikes",
+              "libuvc.whole_picture.other_header_length",
+              "libuvc.whole_picture.nothing_earns_trust",
               "libuvc.whole_picture.ceiling",
               "libuvc.whole_picture.endless",
               "libuvc.whole_picture.unplugged",
               "libuvc.whole_picture.storm",
               "libuvc.whole_picture.split_pictures",
               "libuvc.whole_picture.changing_headers",
+              "libuvc.whole_picture.mode_change",
+              "libuvc.whole_picture.wire",
               "libuvc.whole_picture.requests",
               "libuvc.whole_picture.raw_unchanged",
               "libuvc.whole_picture.iso_unchanged",
@@ -328,7 +334,7 @@ jobs:
           ctest --test-dir "$result_dir/build" --show-only=json-v1 \
             > "$result_dir/inventory.json"
           jq -e --argjson expected "$REGRESSION_TESTS" '
-            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 219)
+            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 225)
           ' "$result_dir/inventory.json" \
             2>&1 | tee "$result_dir/inventory-check.log"
 
@@ -380,7 +386,7 @@ jobs:
           inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
           ctest --test-dir build-noguard --show-only=json-v1 \
             | jq -e --slurpfile full "$inventory" '
-                     (.tests | length == 204)
+                     (.tests | length == 210)
                      and (([.tests[].name] | sort) ==
                           ([$full[0].tests[].name | select(
                             (startswith("libuvc.reattach.") or
@@ -409,7 +415,7 @@ jobs:
           inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
           ctest --test-dir build-nojpeg --show-only=json-v1 \
             | jq -e --slurpfile full "$inventory" '
-                     (.tests | length == 211)
+                     (.tests | length == 217)
                      and (([.tests[].name] | sort) ==
                           ([$full[0].tests[].name
                             | select(startswith("libuvc.mjpeg.") | not)] | sort))'
@@ -564,7 +570,7 @@ jobs:
           ctest --test-dir build/asan --show-only=json-v1 \
             | jq -er --argjson regression "$REGRESSION_TESTS" '
                 ($regression + ["libuvc.sanitizer.leak_is_reported"] | sort) as $expected
-                | if (.tests | length == 220) and ([.tests[].name] | sort) == $expected
+                | if (.tests | length == 226) and ([.tests[].name] | sort) == $expected
                   then $expected[]
                   else error("Unexpected ASan test inventory") end
               ' > build/asan/expected.txt

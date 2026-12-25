@@ -56,10 +56,19 @@ It prints `true` if the numbers match. That doesn't prove that the names match. 
 | `libuvc.negotiation` | Choosing a mode |
 | `libuvc.transfer` | Which USB transfers are sent again |
 | `libuvc.frame` | Frame delivery, loss reports, start, stop and polling |
+| `libuvc.whole_picture` | Every delivered frame is compared with what a simulated camera sent |
 | `libuvc.mjpeg` | MJPEG decoding |
 | `libuvc.control`, `libuvc.status` | Camera controls and status messages |
 | `libuvc.teardown`, `libuvc.race`, `libuvc.event_thread` | Closing a camera or changing event callbacks while other threads are active |
 | `libuvc.claim`, `libuvc.reattach` | Giving the system driver back |
+
+The `whole_picture` cases use random pictures, and each one runs with ten seeds. After a change to
+`src/stream.c`, run more. The numbers are the last and the first seed, so a single one can be repeated:
+
+```sh
+build/regression/uvc_whole_picture_assertions --case storm 1000
+build/regression/uvc_whole_picture_assertions --case storm 174 174
+```
 
 Also run the suite with the optional parts turned off, as CI does:
 
@@ -110,7 +119,7 @@ cmake -S . -B build/tsan \
   -DLIBUVC_SANITIZE=thread
 cmake --build build/tsan --parallel
 ctest --test-dir build/tsan --output-on-failure --no-tests=error \
-  -R 'libuvc\.(teardown|race|reattach|event_thread)\.|^libuvc\.frame\.(resize_poll|mode_poll|current_ctrl)$'
+  -R 'libuvc\.(teardown|race|reattach|event_thread)\.|^libuvc\.(frame\.(resize_poll|mode_poll|current_ctrl)|whole_picture\.callback_gets_both)$'
 ```
 
 Keep the `-R` filter. It selects the tests in which threads share library data. Some of the others

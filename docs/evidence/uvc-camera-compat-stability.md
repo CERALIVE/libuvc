@@ -7,7 +7,7 @@ test here, so no result qualifies a camera.
 ## Regression gate
 
 CMake registers the suite from the C files in `tests/`. `.github/workflows/build.yml`
-compares the exact list of 219 names on Ubuntu 22.04 and 24.04 and requires every case to
+compares the exact list of 225 names on Ubuntu 22.04 and 24.04 and requires every case to
 pass. That file has the full list of names. [Testing](../testing.md#run-the-regression-tests)
 has the commands. After a build, `ctest --test-dir build/regression -N` lists every case.
 
@@ -17,8 +17,8 @@ has the commands. After a build, `ctest --test-dir build/regression -N` lists ev
 | descriptor | 38 | `descriptor_assertions.c` | Descriptors, listings, searches and open, also without memory |
 | negotiation | 26 | `negotiation_assertions.c` | Formats, rates, probe sizes, payload sizes and still image sizes |
 | transfer | 3 | `transfer_assertions.c` | Which transfers are sent again |
-| frame | 83 | `frame_assertions.c` | Frame delivery, loss reports, start, stop and polls |
-| whole_picture | 23 | `whole_picture_assertions.c` | Cameras that send more than they state, and cameras that don't: every delivered frame is compared with what the camera sent |
+| frame | 84 | `frame_assertions.c` | Frame delivery, loss reports, start, stop and polls |
+| whole_picture | 28 | `whole_picture_assertions.c` | Cameras that send more than they state, and cameras that don't: every delivered frame is compared with what the camera sent |
 | mjpeg | 8 | `mjpeg_assertions.c` | The MJPEG decoder |
 | control | 2 | `control_assertions.c` | Power mode and short answers |
 | status | 2 | `status_assertions.c` | Status reports |
@@ -32,10 +32,10 @@ The same suite runs with these changes:
 
 | Build | Cases |
 |---|---|
-| `LIBUVC_REATTACH_GUARD=OFF` | 204 |
-| `DISABLE_JPEG=ON` | 211 |
-| AddressSanitizer with leak detection | 220, with `libuvc.sanitizer.leak_is_reported` |
-| UndefinedBehaviorSanitizer | 219 |
+| `LIBUVC_REATTACH_GUARD=OFF` | 210 |
+| `DISABLE_JPEG=ON` | 217 |
+| AddressSanitizer with leak detection | 226, with `libuvc.sanitizer.leak_is_reported` |
+| UndefinedBehaviorSanitizer | 225 |
 | ThreadSanitizer | Selected cases: the `teardown`, `race`, `reattach` and `event_thread` groups, and `frame.resize_poll`, `frame.mode_poll`, `frame.current_ctrl` and `whole_picture.callback_gets_both` |
 
 Upstream's GoogleTest suite in `test/` runs with Clang and two sanitizers. That job also

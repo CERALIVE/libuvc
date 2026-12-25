@@ -444,6 +444,12 @@ static int stream_has_transfers(uvc_stream_handle_t *strmh) {
   return i != LIBUVC_NUM_TRANSFER_BUFS;
 }
 
+/* Forgets which headers this camera has used. */
+static void forget_headers(uvc_stream_handle_t *strmh) {
+  memset(strmh->header_lengths, 0, sizeof(strmh->header_lengths));
+  strmh->odd_flags = strmh->maybe_length = 0;
+}
+
 /** @brief Reconfigure stream with a new stream format.
  * @ingroup streaming
  *
@@ -498,14 +504,13 @@ uvc_error_t uvc_stream_ctrl(uvc_stream_handle_t *strmh, uvc_stream_ctrl_t *ctrl)
   strmh->hold_bytes = strmh->meta_hold_bytes = 0;
   strmh->hold_seq = strmh->last_polled_seq = 0;
   strmh->queued.used = 0;
-  /* What this camera does with full payloads: unknown again in a new mode. One
-   * that states the same size for a payload and a picture sends each picture as
-   * one payload, so it can't mean that size as a place to split them. */
-  strmh->payload_limit = ctrl->dwMaxPayloadTransferSize == size ?
-      UVC_LIMIT_EXCEEDED : UVC_LIMIT_UNKNOWN;
-  strmh->exact_fits = 0;
+  /* What this camera does is unknown again in a new mode. One that states the same
+   * size for a payload and a picture sends each picture as one payload, so it can't
+   * mean that size as a place to split them. */
+  forget_headers(strmh);
+  strmh->open_length = strmh->fid_toggles = strmh->splits = strmh->split_signs = 0;
   strmh->open_flags = UVC_STREAM_EOH; /* As in every valid header. */
-  memset(strmh->header_lengths, 0, sizeof(strmh->header_lengths));
+  strmh->overruns = ctrl->dwMaxPayloadTransferSize == size;
   strmh->cur_ctrl = *ctrl;
   pthread_mutex_unlock(&strmh->cb_mutex);
   return UVC_SUCCESS;
@@ -956,15 +961,13 @@ static int is_compressed(const uvc_stream_handle_t *strmh) {
 /* One bulk request can finish two pictures: it shows that the one before it was
  * whole, and ends the next. The client had no chance to read the first, so the
  * second waits behind it. Later requests replace both, as they always did.
- * Returns 0 if the second has to replace the first, as it does for a camera that
- * ends its payloads at the stated size: nothing of it waits for a next request.
- * Called under cb_mutex. */
+ * Returns 0 if the second has to replace the first. Called under cb_mutex. */
 static int queue_picture(uvc_stream_handle_t *strmh) {
   struct uvc_queued_picture *queued = &strmh->queued;
   uint8_t *image = queued->image, *meta = queued->meta;
   size_t image_size = queued->image_size;
 
-  if (!strmh->queues || strmh->hold_request != strmh->requests || strmh->hold_taken ||
+  if (!strmh->requests || strmh->hold_request != strmh->requests || strmh->hold_taken ||
       !is_compressed(strmh))
     return 0;
   /* It becomes outbuf, which must hold a picture of the stated size. */
@@ -1435,19 +1438,28 @@ static int usual_length(const uvc_stream_handle_t *strmh, const uint8_t *p) {
   return p[0] == 2 + header_fields(p[1]) || strmh->header_lengths[p[0] / 8] >> p[0] % 8 & 1;
 }
 
-static void remember_length(uvc_stream_handle_t *strmh, const uint8_t *p) {
+/* Flags that are the same in every header of a camera that follows the standard. */
+#define UVC_STEADY_FLAGS (UVC_STREAM_EOH | UVC_STREAM_RES | UVC_STREAM_STI)
+
+/* The camera uses this header: its length and the flags that differ from the last. */
+static void remember_header(uvc_stream_handle_t *strmh, const uint8_t *p) {
   strmh->header_lengths[p[0] / 8] |= 1 << p[0] % 8;
+  if (strmh->open_length)
+    strmh->odd_flags |= (p[1] ^ strmh->open_flags) & UVC_STEADY_FLAGS;
 }
 
-/* Whether the data after a readable header begins a compressed picture: with
+/* Whether the data after a header of this length begins a compressed picture: with
  * FF D8 and the next marker's FF for MJPEG, else with a start code. -1 if it is
  * too short to tell: a start code of four bytes and the byte after it need five. */
-static int begins_picture(const uvc_stream_handle_t *strmh, const uint8_t *p, size_t len) {
-  size_t n = len - p[0], zeros = 0;
+static int begins_picture(const uvc_stream_handle_t *strmh, const uint8_t *p, size_t len,
+                          size_t header) {
+  size_t n = len > header ? len - header : 0, zeros = 0;
 
-  p += p[0];
+  if (n < 3)
+    return -1;
+  p += header;
   if (strmh->frame_format == UVC_FRAME_FORMAT_MJPEG) {
-    if (n >= 3 && p[0] == 0xff && p[1] == 0xd8 && p[2] == 0xff)
+    if (p[0] == 0xff && p[1] == 0xd8 && p[2] == 0xff)
       return 1;
   } else {
     while (zeros < n && !p[zeros])
@@ -1458,43 +1470,97 @@ static int begins_picture(const uvc_stream_handle_t *strmh, const uint8_t *p, si
   return n < 5 ? -1 : 0;
 }
 
+/* A payload begins with this header, which is readable. Pictures can be missing right
+ * after a loss, so then the same frame ID again says nothing. */
+static void begin_payload(uvc_stream_handle_t *strmh, const uint8_t *p, size_t len, int after_loss) {
+  uint8_t changed = p[1] ^ strmh->open_flags;
+
+  remember_header(strmh, p);
+  if (strmh->open_length && (changed & UVC_STREAM_FID))
+    strmh->fid_toggles = 1;
+  else if ((strmh->open_flags & UVC_STREAM_EOF) && !after_loss &&
+           begins_picture(strmh, p, len, p[0]) == 1)
+    strmh->fid_toggles = 0;
+  if (len > p[0]) {
+    strmh->open_length = p[0];
+    strmh->open_flags = p[1];
+  } else if (!after_loss || p[0] == strmh->open_length) {
+    /* A header alone can be a shorter one. After a loss that may be a payload's rest. */
+    strmh->open_flags ^= changed & (UVC_STREAM_FID | UVC_STREAM_EOF);
+  }
+}
+
+/* The flags that differ from the last header's and shouldn't: all but the frame ID,
+ * the EOF and those this camera has changed before. */
+static uint8_t odd_changes(const uvc_stream_handle_t *strmh, const uint8_t *p) {
+  return (p[1] ^ strmh->open_flags) & ~(UVC_STREAM_FID | UVC_STREAM_EOF | strmh->odd_flags);
+}
+
+/* A readable header of a usual length, with no steady flag that never changed before. */
+static int usual_header(const uvc_stream_handle_t *strmh, const uint8_t *p) {
+  return usual_length(strmh, p) && !(odd_changes(strmh, p) & UVC_STEADY_FLAGS);
+}
+
+/* Whether this can be the payload after the open one's EOF or in the next picture:
+ * a new picture's, with the other frame ID unless this camera doesn't change it, or
+ * one that is only a header. The rest of a payload can look like either by chance,
+ * but not once in the lifetime of a camera. */
+static int next_payload(const uvc_stream_handle_t *strmh, const uint8_t *p, size_t len) {
+  if (!readable_header(p, len) || !usual_length(strmh, p))
+    return 0;
+  if (len == p[0])
+    return !odd_changes(strmh, p);
+  return begins_picture(strmh, p, len, p[0]) == 1 &&
+      (((p[1] ^ strmh->open_flags) & UVC_STREAM_FID) || !strmh->fid_toggles);
+}
+
 enum boundary { PAYLOAD_ENDED, PAYLOAD_GOES_ON, PAYLOAD_UNCLEAR };
 
 /* After a full request: what the next completed one shows. The rest of a payload
- * has no header, but its first bytes can look like one by chance.
+ * has no header, but its first bytes can look like one by chance. So the payload has
+ * ended only if everything fits, and if only a part does, that is unclear.
  *
  * After an EOF or with the other frame ID only a new picture can follow, and that
- * shows its first bytes, whatever the camera. Without them a request that has all
- * the looks of a header is unclear, and any other is the rest.
- *
- * With the same frame ID the picture goes on in a payload of its own, and only the
- * header can show that. A camera that states different sizes gets the benefit of
- * the doubt for a header of a usual length, but not once it went past its size. */
+ * shows its first bytes, whatever the camera. With the same frame ID the picture goes
+ * on in a payload of its own, and only the header can show that. A camera that states
+ * different sizes gets the benefit of the doubt for it, but not once it went past its
+ * size. An unusual header is accepted when it comes for the second time. */
 static enum boundary find_boundary(const uvc_stream_handle_t *strmh, const uint8_t *p, size_t len) {
   if (!len)
     return PAYLOAD_ENDED;
 
-  int trusting = strmh->payload_limit != UVC_LIMIT_EXCEEDED;
-  uint8_t changed = len > 1 ? p[1] ^ strmh->open_flags : 0xff;
-  uint8_t odd = changed & ~(UVC_STREAM_FID | UVC_STREAM_EOF); /* not what the next header changes */
-  if (!readable_header(p, len)) /* The same flags may be those of a broken header. */
-    return trusting && !(odd & ~UVC_STREAM_ERR) ? PAYLOAD_UNCLEAR : PAYLOAD_GOES_ON;
+  uint8_t odd = len > 1 ? odd_changes(strmh, p) : 0xff;
+  if (!readable_header(p, len)) /* A camera can also send a broken header. */
+    return begins_picture(strmh, p, len, strmh->open_length) == 1 ||
+        (!strmh->overruns && !(odd & UVC_STEADY_FLAGS)) ? PAYLOAD_UNCLEAR : PAYLOAD_GOES_ON;
 
-  int other_fid = (changed & UVC_STREAM_FID) != 0;
-  int alike = !(changed & (UVC_STREAM_EOH | UVC_STREAM_RES));
-  int likely = alike && usual_length(strmh, p);
-  int begins = begins_picture(strmh, p, len);
+  int other_fid = (p[1] ^ strmh->open_flags) & UVC_STREAM_FID;
+  int usual = usual_header(strmh, p);
+  int steady = !(odd & UVC_STEADY_FLAGS);
+  int begins = begins_picture(strmh, p, len, p[0]);
 
   if (other_fid || (strmh->open_flags & UVC_STREAM_EOF)) {
-    if (begins == 1)
-      return alike && (other_fid || trusting) ? PAYLOAD_ENDED : PAYLOAD_UNCLEAR;
-    if (begins && likely && trusting)
+    if (usual && (next_payload(strmh, p, len) || (begins < 0 && !strmh->overruns)))
       return PAYLOAD_ENDED;
-    return likely && other_fid && !odd ? PAYLOAD_UNCLEAR : PAYLOAD_GOES_ON;
+    if (begins == 1 || (begins < 0 && steady))
+      return PAYLOAD_UNCLEAR;
+    return usual && !odd && (other_fid || !strmh->fid_toggles) ? PAYLOAD_UNCLEAR : PAYLOAD_GOES_ON;
   }
-  if (likely && !(changed & UVC_STREAM_STI))
-    return trusting ? PAYLOAD_ENDED : PAYLOAD_UNCLEAR;
-  return begins == 1 || (alike && trusting) ? PAYLOAD_UNCLEAR : PAYLOAD_GOES_ON;
+  if (strmh->overruns)
+    return begins == 1 || usual ? PAYLOAD_UNCLEAR : PAYLOAD_GOES_ON;
+  if (usual || (steady && strmh->splits) ||
+      (p[0] == strmh->maybe_length && (p[1] & UVC_STEADY_FLAGS) == strmh->maybe_flags))
+    return PAYLOAD_ENDED;
+  return begins == 1 || steady || usual_length(strmh, p) ? PAYLOAD_UNCLEAR : PAYLOAD_GOES_ON;
+}
+
+/* A camera can leave out the empty packet after a payload of whole packets. Then the
+ * next payload follows in the same request, and nothing but its header shows it. */
+static int holds_next_payload(const uvc_stream_handle_t *strmh, const uint8_t *p, size_t len) {
+  for (size_t at = strmh->packet_size; at && at < len; at += strmh->packet_size)
+    if (next_payload(strmh, p + at, len - at))
+      return 1;
+  return 0;
 }
 
 /* The open payload has ended, and with it a picture that had its EOF. */
@@ -1513,37 +1579,54 @@ static void lose_payload(uvc_stream_handle_t *strmh) {
   lose_position(strmh);
 }
 
+/* A payload with this header goes on with the picture of the last one. */
+static int same_picture(const uvc_stream_handle_t *strmh, const uint8_t *p) {
+  return !(strmh->open_flags & UVC_STREAM_EOF) && !((p[1] ^ strmh->open_flags) & UVC_STREAM_FID);
+}
+
+/* This request may hold the start of another payload, and what of it belongs to which
+ * picture can't be told: the open one fails. After the next short request a picture
+ * has to show its start. */
+static void leave_payload(uvc_stream_handle_t *strmh, int filled) {
+  strmh->frame_had_errors |= strmh->payload_open == UVC_PAYLOAD_OPEN;
+  end_payload(strmh);
+  strmh->bulk_unaligned = filled;
+  strmh->unproven_starts = 1;
+}
+
 /* The last request was full. Takes this one if it belongs to the same payload,
  * or shows only that it has ended. Otherwise it begins a payload. */
 static int continue_payload(uvc_stream_handle_t *strmh, struct libusb_transfer *transfer) {
   const uint8_t *p = transfer->buffer;
   size_t len = transfer->actual_length;
   int filled = transfer->actual_length >= transfer->length;
-  int completed = transfer->status == LIBUSB_TRANSFER_COMPLETED;
+  enum boundary boundary;
 
-  if (strmh->payload_open == UVC_PAYLOAD_TRUSTED) {
-    strmh->payload_open = UVC_PAYLOAD_CLOSED;
-    /* Not even a broken header: the last payload went on after all. */
-    if (completed && len > 1 &&
-        ((p[1] ^ strmh->open_flags) & (UVC_STREAM_EOH | UVC_STREAM_RES))) {
-      strmh->payload_limit = UVC_LIMIT_UNKNOWN;
-      strmh->exact_fits = 0;
-    }
-    return 0;
-  }
-  if (!completed) {
+  if (transfer->status != LIBUSB_TRANSFER_COMPLETED) {
     if (transfer->status == LIBUSB_TRANSFER_CANCELLED && !len)
       return 1; /* A stop. The next start looks for the rest. */
-    lose_payload(strmh); /* Without bytes too, see doubt_start(). */
+    lose_payload(strmh); /* Without bytes too, see receive_bulk(). */
     count_silence(strmh, transfer->status == LIBUSB_TRANSFER_OVERFLOW ?
                   (size_t)transfer->length : len);
     return 1;
   }
 
-  switch (find_boundary(strmh, p, len)) {
+  boundary = find_boundary(strmh, p, len);
+  switch (boundary) {
   case PAYLOAD_GOES_ON:
-    strmh->payload_limit = UVC_LIMIT_EXCEEDED;
-    strmh->exact_fits = 0;
+    if (strmh->splits) {
+      /* It had a header at the last such place. One of the two was no header. */
+      strmh->splits = 0;
+      break;
+    }
+    if (strmh->payload_open == UVC_PAYLOAD_OPEN) { /* A failed one may have been none. */
+      if (!strmh->overruns) /* What looked like a header before may have been none too. */
+        forget_headers(strmh);
+      strmh->overruns = 1;
+      strmh->split_signs = 0;
+    }
+    if (holds_next_payload(strmh, p, len))
+      break;
     if (strmh->payload_open == UVC_PAYLOAD_OPEN) {
       if (!strmh->join_logged) {
         strmh->join_logged = 1;
@@ -1560,56 +1643,64 @@ static int continue_payload(uvc_stream_handle_t *strmh, struct libusb_transfer *
     return 1;
 
   case PAYLOAD_UNCLEAR:
-    /* Asking for more proof each time would lose every picture of a camera that
-     * does split them here, so accept the same header next time. After an EOF the
-     * proof is a picture's first bytes, which no camera leaves out. */
-    if (readable_header(p, len)) {
-      if (usual_length(strmh, p) && !(strmh->open_flags & UVC_STREAM_EOF))
-        strmh->payload_limit = UVC_LIMIT_UNKNOWN;
-      remember_length(strmh, p);
+    /* Asking for more proof each time would lose every picture of a camera that does
+     * split them here. So look out for the same header next time. If the camera went
+     * past its size, forget that after four pictures in a row that looked split. Where
+     * a new picture has to begin, its own header proves nothing about itself. */
+    if (!readable_header(p, len) || !same_picture(strmh, p))
+      break;
+    if (!strmh->overruns) {
+      strmh->maybe_length = p[0];
+      strmh->maybe_flags = p[1] & UVC_STEADY_FLAGS;
+    } else if (usual_header(strmh, p) && ++strmh->split_signs == 4) {
+      strmh->overruns = strmh->split_signs = 0;
     }
-    strmh->exact_fits = 0;
-    lose_payload(strmh);
-    strmh->bulk_unaligned = filled;
-    count_silence(strmh, len);
-    return 1;
+    break;
 
   case PAYLOAD_ENDED:
-    break;
+    strmh->splits |= len && strmh->payload_open == UVC_PAYLOAD_OPEN && same_picture(strmh, p);
+    end_payload(strmh);
+    return !len;
   }
-  if (!len)
-    strmh->exact_fits = 0; /* An empty packet had to end it. */
-  else if (strmh->payload_open == UVC_PAYLOAD_OPEN && ((strmh->open_flags & UVC_STREAM_EOF) ?
-           ++strmh->exact_fits == 2 : !((p[1] ^ strmh->open_flags) & UVC_STREAM_FID)))
-    strmh->payload_limit = UVC_LIMIT_KEPT;
-  end_payload(strmh);
-  return !len;
+  leave_payload(strmh, filled);
+  count_silence(strmh, len);
+  return 1;
 }
 
 /* A camera may first send the rest of a payload that the last stop, or a program
  * that died, cut off. Its first bytes can look like a header, so after a start
  * a payload must also begin a picture. Data too short to tell counts as such behind
- * the declared fields and at most one byte more.
+ * the declared fields and at most one byte more, with the flags of the last payload.
  *
  * If it doesn't begin one, it is that rest or the start came in the middle of a
  * picture. It is dropped, returning 0, up to the next short request, and with it a
- * picture that was open. If the payload after that doesn't begin a picture either,
- * the picture it names fails, and no more proof is asked. A camera that ends its
- * payloads at the stated size leaves a rest only if a request had bytes, and then
- * the position is known to be lost, so its payload names a picture at once. */
+ * picture that was open. The payload after that can be the end of the same picture,
+ * so it must show a picture's first bytes. If it doesn't, the picture it names
+ * fails, and no more proof is asked. */
 static int prove_start(uvc_stream_handle_t *strmh, const struct libusb_transfer *transfer,
                        enum unit_arrival *arrival) {
   const uint8_t *p = transfer->buffer;
   size_t len = transfer->actual_length;
   int readable = readable_header(p, len);
-  int begins = readable ? begins_picture(strmh, p, len) : 0;
-  int trusted = strmh->payload_limit == UVC_LIMIT_KEPT;
+  int begins = readable ? begins_picture(strmh, p, len, p[0]) : 0;
   int asked = strmh->unproven_starts;
 
   strmh->unproven_starts = 0;
-  if (begins == 1 || (begins && (trusted || p[0] <= 3 + header_fields(p[1]))))
+  if (begins == 1 || (begins && asked == 2 && p[0] <= 3 + header_fields(p[1]) &&
+                      (len == p[0] || !strmh->open_length || !odd_changes(strmh, p)))) {
+    /* A new picture with the frame ID of the last one: whole ones between them are
+     * gone, or the end of the last one if that is still open. */
+    if (begins == 1 && !((p[1] ^ strmh->open_flags) & UVC_STREAM_FID)) {
+      if (strmh->got_bytes && same_picture(strmh, p))
+        strmh->frame_had_errors = 1;
+      else if (strmh->fid_toggles && !strmh->restarted && !strmh->got_bytes)
+        ++strmh->seq;
+    }
+    if (len == p[0] && p[0] != strmh->open_length)
+      strmh->unproven_starts = 2; /* An unusual header alone settles nothing. */
     return 1;
-  if (trusted || asked == 1) {
+  }
+  if (asked == 1) {
     if (readable)
       *arrival = UNIT_CUT;
     return 1;
@@ -1625,11 +1716,9 @@ static int prove_start(uvc_stream_handle_t *strmh, const struct libusb_transfer 
   return 0;
 }
 
-/* A request failed on a payload start and reported no bytes. A host controller may
- * not count those of a packet that it was still receiving, so the next request has
- * to show a start, unless this camera's payloads never needed more than one. */
+/* The next payload has to show a start, unless even stronger proof is due. */
 static void doubt_start(uvc_stream_handle_t *strmh) {
-  if (strmh->payload_limit != UVC_LIMIT_KEPT)
+  if (!strmh->unproven_starts)
     strmh->unproven_starts = 2;
 }
 
@@ -1645,8 +1734,16 @@ static void doubt_start(uvc_stream_handle_t *strmh) {
  *
  * A full request leaves a question, because some cameras send more in one payload
  * than they state. For compressed pictures the payload stays open until the next
- * request answers it, unless the camera has shown that it ends its payloads at
- * the stated size. Raw pictures have a known size, and keep to that size. */
+ * request answers it, every time: what a camera did before proves nothing about
+ * the payload that is open. Raw pictures have a known size, and keep to that size.
+ *
+ * A request that failed on a payload start and reported no bytes leaves one too. A
+ * host controller may not count those of a packet that it was still receiving, so
+ * the next request has to show a start.
+ *
+ * And a camera whose payloads all fill their requests never ends one short. With
+ * compressed pictures, the header it last used with a picture's first bytes behind it
+ * also shows a payload start. Any other header may be one by chance. */
 static void receive_bulk(uvc_stream_handle_t *strmh, struct libusb_transfer *transfer) {
   size_t len = transfer->actual_length;
   int filled = transfer->actual_length >= transfer->length;
@@ -1655,6 +1752,12 @@ static void receive_bulk(uvc_stream_handle_t *strmh, struct libusb_transfer *tra
   int cut = transfer->status == LIBUSB_TRANSFER_TIMED_OUT ||
             transfer->status == LIBUSB_TRANSFER_CANCELLED;
   enum unit_arrival arrival = cut ? UNIT_CUT : UNIT_COMPLETE;
+
+  if (strmh->bulk_unaligned && completed && filled && is_compressed(strmh) &&
+      readable_header(transfer->buffer, len) && transfer->buffer[0] == strmh->open_length &&
+      !odd_changes(strmh, transfer->buffer) &&
+      begins_picture(strmh, transfer->buffer, len, transfer->buffer[0]) == 1)
+    strmh->bulk_unaligned = 0;
 
   if (strmh->bulk_unaligned) {
     if (completed && !filled)
@@ -1666,21 +1769,22 @@ static void receive_bulk(uvc_stream_handle_t *strmh, struct libusb_transfer *tra
     if (len && is_compressed(strmh)) {
       const uint8_t *p = transfer->buffer;
       int readable = readable_header(p, len);
+      int after_loss = strmh->unproven_starts || strmh->fail_next;
 
       if (strmh->unproven_starts && !cut && !prove_start(strmh, transfer, &arrival))
         return;
-      if (readable) {
-        strmh->open_flags = p[1];
-        remember_length(strmh, p);
+      /* One that had to show a start and didn't may be the rest of an old one. A cut one
+       * matters only if it filled the request. */
+      if (readable && (cut ? filled : arrival == UNIT_COMPLETE))
+        begin_payload(strmh, p, len, after_loss);
+      if (completed && holds_next_payload(strmh, p, len)) {
+        receive_unit(strmh, transfer->buffer, len, UNIT_CUT);
+        leave_payload(strmh, filled);
+        return;
       }
-      if (!filled)
-        strmh->exact_fits = 0;
-      else if (strmh->payload_limit == UVC_LIMIT_KEPT)
-        strmh->payload_open = readable ? UVC_PAYLOAD_TRUSTED : UVC_PAYLOAD_CLOSED;
-      else if (readable && arrival == UNIT_COMPLETE && !(p[1] & UVC_STREAM_ERR))
-        strmh->payload_open = UVC_PAYLOAD_OPEN;
-      else
-        strmh->payload_open = UVC_PAYLOAD_SKIPPED;
+      if (filled)
+        strmh->payload_open = readable && arrival == UNIT_COMPLETE && !(p[1] & UVC_STREAM_ERR) ?
+            UVC_PAYLOAD_OPEN : UVC_PAYLOAD_SKIPPED;
     }
     receive_unit(strmh, transfer->buffer, len, arrival);
     if (cut && len && !filled)
@@ -1799,7 +1903,6 @@ void LIBUSB_CALL _uvc_stream_callback(struct libusb_transfer *transfer) {
       UVC_DEBUG("retrying transfer, status = %d", transfer->status);
     if (transfer->num_iso_packets == 0) {
       ++strmh->requests;
-      strmh->queues = strmh->payload_limit != UVC_LIMIT_KEPT;
       receive_bulk(strmh, transfer);
     } else
       receive_iso(strmh, transfer);
@@ -2278,7 +2381,7 @@ uvc_error_t uvc_stream_start(
 
     if (is_compressed(strmh)) {
       /* A payload that goes on overflows a request that ends inside a packet. */
-      size_t packet = bulk->endpoint[i].wMaxPacketSize & 0x07ff;
+      size_t packet = strmh->packet_size = bulk->endpoint[i].wMaxPacketSize & 0x07ff;
       size_t past = packet ? total_transfer_size % packet : 0;
       if (past && total_transfer_size <= INT_MAX - (packet - past))
         total_transfer_size += packet - past;
@@ -2287,10 +2390,12 @@ uvc_error_t uvc_stream_start(
        * payloads, and what a cancelled request had received can be lost. */
       timeout_ms = 0;
     }
+    if (strmh->payload_open)
+      strmh->unproven_starts = 3; /* Its rest may come first. */
     strmh->payload_open = UVC_PAYLOAD_CLOSED;
-    strmh->exact_fits = 0;
     /* A position known to be lost is found again in its own way. */
-    strmh->unproven_starts = strmh->bulk_unaligned ? 0 : 2;
+    if (!strmh->bulk_unaligned)
+      doubt_start(strmh);
   }
 
   ret = UVC_ERROR_NO_MEM;

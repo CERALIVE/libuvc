@@ -397,7 +397,7 @@ if(BUILD_TESTING)
       delayed_callback damage_poll damage_delayed damage_stop retry_regressions
       bulk_timeouts iso_timeouts restart late_completion bulk_rest spec_bulk spec_iso
       bulk_sync header_fields stream_lost restart_inside header_warning live_bulk live_iso
-      live_unproven live_model cost_bulk cost_iso stream_interface endpoint_budget
+      live_compressed live_model cost_bulk cost_compressed cost_iso stream_interface endpoint_budget
       interface_lookup claim_numbers transfers_gone_bulk transfers_gone_iso
       frame_source empty_frame refused_growth duplicate_metadata duplicate_refused
       odd_size_start resize_poll mode_poll current_ctrl
@@ -413,11 +413,12 @@ if(BUILD_TESTING)
   # cost_bulk replays 231,336 single losses, each through a stream open, start,
   # stop and close. That takes about a second of CPU in a Debug build, and a
   # slow shared runner needed more than 5 s. Bound it for a hang, not the work.
-  set_tests_properties(libuvc.frame.cost_bulk PROPERTIES TIMEOUT 60)
-  # Real picture sizes, for every camera and format: bound a hang, not the work.
-  foreach(case_name all_whole exact_empty exact_no_empty padded no_eof eof_if_it_fits
+  set_tests_properties(libuvc.frame.cost_bulk libuvc.frame.cost_compressed PROPERTIES TIMEOUT 60)
+  # Real picture sizes, for every camera, format and seed: bound a hang, not the work.
+  foreach(case_name all_whole all_whole_noise exact_empty exact_no_empty padded no_eof eof_if_it_fits
       error_flag faults restart_inside restart_fresh leftover_at_start lookalikes
-      ceiling endless unplugged storm split_pictures changing_headers requests
+      other_header_length nothing_earns_trust
+      ceiling endless unplugged storm split_pictures changing_headers mode_change wire requests
       raw_unchanged iso_unchanged callback_gets_both hard_ceiling)
     add_test(NAME libuvc.whole_picture.${case_name}
       COMMAND uvc_whole_picture_assertions --case ${case_name})

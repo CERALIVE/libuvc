@@ -301,17 +301,9 @@ typedef struct uvc_device_info {
 /* What is known about a full bulk request on a compressed stream, see
  * receive_bulk(). */
 enum uvc_open_payload {
-  UVC_PAYLOAD_CLOSED,  /* The next request begins a payload. */
-  UVC_PAYLOAD_OPEN,    /* It may go on in the next request, and its picture waits. */
-  UVC_PAYLOAD_SKIPPED, /* The same, but its picture has failed. */
-  UVC_PAYLOAD_TRUSTED  /* It ended at the stated size: this camera has shown that it does. */
-};
-
-/* Whether the camera ends its payloads at dwMaxPayloadTransferSize. */
-enum uvc_payload_limit {
-  UVC_LIMIT_UNKNOWN,
-  UVC_LIMIT_EXCEEDED, /* It went past, or it states one size for a payload and a picture. */
-  UVC_LIMIT_KEPT      /* It split a picture there, or filled two payloads in a row exactly. */
+  UVC_PAYLOAD_CLOSED, /* The next request begins a payload. */
+  UVC_PAYLOAD_OPEN,   /* It may go on in the next request, and its picture waits. */
+  UVC_PAYLOAD_SKIPPED /* The same, but its picture has failed. */
 };
 
 /* A finished picture that waits behind the held one. */
@@ -361,13 +353,19 @@ struct uvc_stream_handle {
   size_t picture_ceiling; /* No compressed picture of this stream grows past it. */
   struct uvc_queued_picture queued; /* Only one bulk request can fill it; under cb_mutex. */
   uint32_t requests, hold_request; /* Bulk requests, and the one that held the picture. */
-  uint8_t queues; /* The current one can end two pictures that waited for it. */
   uint8_t hold_taken; /* The client has read the held picture; under cb_mutex. */
+  uint16_t packet_size; /* Of the bulk endpoint. */
   uint8_t payload_open; /* enum uvc_open_payload */
-  uint8_t payload_limit; /* enum uvc_payload_limit */
-  uint8_t open_flags; /* bmHeaderInfo of the last payload that had a readable header. */
-  uint8_t exact_fits; /* Payloads in a row that ended a picture at the stated size. */
-  uint8_t unproven_starts; /* Payloads after a start that still have to show a picture's first bytes. */
+  uint8_t open_length, open_flags; /* Of the last readable header; length 0 before the first. */
+  uint8_t overruns; /* A payload went past the stated size, or that is a whole picture's size. */
+  uint8_t splits; /* The last picture that went on after a full payload had a header there. */
+  uint8_t split_signs; /* The same, in a row, while overruns is set. */
+  uint8_t fid_toggles; /* The last picture had another frame ID than the one before it. */
+  uint8_t odd_flags; /* Header flags that should never change, but do on this camera. */
+  uint8_t maybe_length, maybe_flags; /* The last unusual header that may have been one. */
+  uint8_t unproven_starts; /* 3: the next payload has to show a picture's first bytes, else it is
+                            * dropped. 2: the same, if it is long enough to tell. 1: one was
+                            * dropped, and the next has to show them, else its picture fails. */
   uint8_t header_lengths[32]; /* One bit for each header length seen in this mode. */
   uint8_t join_logged;
   pthread_mutex_t cb_mutex;

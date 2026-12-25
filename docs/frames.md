@@ -70,16 +70,26 @@ never ends. A frame above it is dropped as a whole.
 
 A completely full transfer doesn't show whether the payload is over. The library waits for the next
 transfer and looks for a new header and, after the end of a frame, for the first bytes that every
-compressed frame has. If it can't tell, it drops the frame. This has three effects:
+compressed frame has. If it can't tell, it drops the frame. It does this every time, whatever the camera did
+before. This has some effects:
 
-- A frame that fills its transfer exactly and has no empty packet after it arrives together with the next
-  frame. Your program gets both, one after the other.
-- That wait ends for a camera that has shown that it keeps to its stated payload size. It does so by
-  splitting a frame at that size, or by filling two payloads in a row exactly.
-- One case can't be told apart. A camera that states two different sizes and sets no end-of-frame flag
-  can send a large frame whose second part happens to look exactly like a header. Until the library has
-  joined a payload of that stream, such a frame can still come out damaged. That is rare: one frame did in
-  600 runs of our simulated cameras without that flag, each with other random data.
+- A frame that fills its transfer exactly and has no empty packet after it comes out with the next
+  transfer. For a camera that fills every transfer, each frame arrives one frame later.
+- One transfer can complete two frames. Your program gets both, one after the other.
+- A camera whose header flags change in the middle of a frame can lose the first large frame after a mode is
+  set. From then on the library knows its headers.
+- If a camera leaves out the empty packet, two frames can share a transfer. The library drops both.
+
+What the library can't tell apart:
+
+- **A part that looks exactly like a header.** This concerns only cameras that state two different sizes and
+  set no end-of-frame flag on a large frame. The next part of such a frame can look by chance like the
+  header of a camera that splits its frames. If that happens before the library has joined a
+  payload of that stream, one frame can come out damaged. The chance is about 1 in 4,000 for each part.
+- **Wrong flags.** If a camera sends a wrong frame ID or leaves out an end-of-frame flag, two frames can
+  come out as one.
+- **A tiny rest.** Right after a stream was opened, the last four bytes or less of an old frame can come
+  out as a frame of that size.
 
 Raw video is not joined. Isochronous payloads are not joined either, because each packet has a header of
 its own.
