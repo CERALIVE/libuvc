@@ -277,6 +277,7 @@ jobs:
               "libuvc.whole_picture.other_header_length",
               "libuvc.whole_picture.other_header_inside",
               "libuvc.whole_picture.shared_request",
+              "libuvc.whole_picture.changed_header",
               "libuvc.whole_picture.bare_header",
               "libuvc.whole_picture.one_look_alike",
               "libuvc.whole_picture.rests_name_nothing",
@@ -339,7 +340,7 @@ jobs:
           ctest --test-dir "$result_dir/build" --show-only=json-v1 \
             > "$result_dir/inventory.json"
           jq -e --argjson expected "$REGRESSION_TESTS" '
-            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 230)
+            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 231)
           ' "$result_dir/inventory.json" \
             2>&1 | tee "$result_dir/inventory-check.log"
 
@@ -391,7 +392,7 @@ jobs:
           inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
           ctest --test-dir build-noguard --show-only=json-v1 \
             | jq -e --slurpfile full "$inventory" '
-                     (.tests | length == 215)
+                     (.tests | length == 216)
                      and (([.tests[].name] | sort) ==
                           ([$full[0].tests[].name | select(
                             (startswith("libuvc.reattach.") or
@@ -420,7 +421,7 @@ jobs:
           inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
           ctest --test-dir build-nojpeg --show-only=json-v1 \
             | jq -e --slurpfile full "$inventory" '
-                     (.tests | length == 222)
+                     (.tests | length == 223)
                      and (([.tests[].name] | sort) ==
                           ([$full[0].tests[].name
                             | select(startswith("libuvc.mjpeg.") | not)] | sort))'
@@ -576,7 +577,7 @@ jobs:
           ctest --test-dir build/asan --show-only=json-v1 \
             | jq -er --argjson regression "$REGRESSION_TESTS" '
                 ($regression + ["libuvc.sanitizer.leak_is_reported"] | sort) as $expected
-                | if (.tests | length == 231) and ([.tests[].name] | sort) == $expected
+                | if (.tests | length == 232) and ([.tests[].name] | sort) == $expected
                   then $expected[]
                   else error("Unexpected ASan test inventory") end
               ' > build/asan/expected.txt

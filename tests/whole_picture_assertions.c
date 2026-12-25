@@ -833,59 +833,93 @@ static void other_header_length(void) {
   }
 }
 
-/* The same inside a request, where a packet begins: the flags fit, but the camera has never
- * used a header with these fields. Or the length fits, but the camera never changed its EOH.
- * Neither is a next payload that shares the request, and neither costs the picture. */
+/* The same inside a request, where a packet begins. A header without EOH, which this camera
+ * always sets, and one that is longer than its flags declare are neither used by this camera
+ * nor standard. So they are no next payload and don't cost the picture.
+ *
+ * A standard header does cost it, even one with fields that the camera has never sent. A
+ * camera that leaves out the empty packet and begins to send time stamps puts the same bytes
+ * there, and then going on would make one picture of two. */
 static void other_header_inside(void) {
   small_pictures(3);
-  for (int i = 0; i < 40; ++i) {
+  for (int i = 0; i < 60; ++i) {
+    static const struct { uint8_t length, changes; int standard; } headers[] = {
+      {2, EOH, 0}, {14, UVC_STREAM_PTS | UVC_STREAM_SCR, 0}, {12, UVC_STREAM_PTS | UVC_STREAM_SCR, 1}
+    };
     size_t packet = endpoint.wMaxPacketSize;
     uint8_t *b = payload(packet + 100, EOF_), *next = b + packet;
-    next[0] = i & 1 ? 12 : 2;
-    next[1] = b[1] ^ (UVC_STREAM_FID | (i & 1 ? UVC_STREAM_PTS | UVC_STREAM_SCR : EOH));
+    int had = delivered, standard = headers[i % 3].standard;
+    next[0] = headers[i % 3].length;
+    next[1] = b[1] ^ (UVC_STREAM_FID | headers[i % 3].changes);
     memcpy(next + next[0], mjpeg ? "\xff\xd8\xff\xdb\x44" : "\0\0\0\1\x65", 5);
     memcpy(sent[pictures - 1].image + packet - 2, next, 50);
+    if (standard)
+      sent[pictures - 1].n = 0;
     send_rest(b, 0, packet + 102, 1);
     free(b);
-    CHECK(delivered == pictures);
+    CHECK(delivered == had + !standard);
+    small_pictures(1);
+    CHECK(newest == pictures - 1);
   }
 }
 
-/* A camera leaves out the empty packet, and its first payload past the stated size ends
- * with a whole packet. So the next picture follows in the same request. Only the header
- * shows it, and what the library forgets about headers at this moment must not include that
- * one. The two can't be told apart for sure: both go, and never as one. */
-static void shared_request(void) {
+/* A new stream of a camera that leaves out the empty packet. Its first payload ends with a
+ * whole packet, so the next picture follows in the same request, and only its header shows
+ * it. The two can't be told apart for sure: both go, and never as one. The first payload
+ * has a header of h bytes and these flags, the next one of h2 bytes and flags2. */
+static void share_request(int again, int past_size, size_t h, uint8_t flags, size_t h2, uint8_t flags2) {
   static uint8_t shared[4096];
-  for (int i = 0; i < 20; ++i) {
-    if (i) {
-      close_camera();
-      open_camera(shape->frame, shape->payload);
-      start(NULL);
-    }
-    /* A length that its flags don't declare, or time stamps from the first payload on. */
-    size_t q = request(), packet = endpoint.wMaxPacketSize, h = i & 1 ? 14 : 12, n = 100 + rnd(300);
-    uint8_t flags = i & 1 ? 0 : UVC_STREAM_PTS | UVC_STREAM_SCR, *b = payload(q + packet - h, EOF_ | flags);
-    uint8_t *full = calloc(1, q + packet), *next;
-    CHECK(full && packet + h + n < q);
-    full[0] = h;
-    full[1] = b[1];
-    memcpy(full + h, b + 2, q + packet - h);
-    next = payload(n, EOF_ | flags);
-    memcpy(shared, full + q, packet);
-    memcpy(shared + packet, full, h);
-    shared[packet + 1] = next[1];
-    memcpy(shared + packet + h, next + 2, n);
-    sent[0].n = sent[1].n = 0;
-    complete(DONE, full, q);
-    complete(DONE, shared, packet + h + n);
-    CHECK(!delivered);
-    free(full);
-    free(b);
-    free(next);
-    small_pictures(3);
-    CHECK(delivered >= 2 && newest == pictures - 1);
+  if (again) {
+    close_camera();
+    open_camera(shape->frame, shape->payload);
+    start(NULL);
   }
+  size_t packet = endpoint.wMaxPacketSize, q = past_size ? request() : 0, n = 100 + rnd(300);
+  uint8_t *b = payload(q + packet - h, EOF_ | flags), *full = calloc(1, q + packet), *next;
+  CHECK(full && packet + h2 + n < request());
+  full[0] = h;
+  full[1] = b[1];
+  memcpy(full + h, b + 2, q + packet - h);
+  next = payload(n, EOF_ | flags2);
+  memcpy(shared, full + q, packet);
+  memset(shared + packet, 0, h2);
+  shared[packet] = h2;
+  shared[packet + 1] = next[1];
+  memcpy(shared + packet + h2, next + 2, n);
+  sent[0].n = sent[1].n = 0;
+  if (past_size)
+    complete(DONE, full, q);
+  complete(DONE, shared, packet + h2 + n);
+  CHECK(!delivered);
+  free(full);
+  free(b);
+  free(next);
+  small_pictures(3);
+  CHECK(delivered >= 2 && newest == pictures - 1);
+}
+
+/* The first payload also goes past the stated size. What the library forgets about headers
+ * at this moment must not include that one: a length that its flags don't declare, or time
+ * stamps from the first payload on. */
+static void shared_request(void) {
+  for (int i = 0; i < 20; ++i) {
+    size_t h = i & 1 ? 14 : 12;
+    uint8_t flags = i & 1 ? 0 : UVC_STREAM_PTS | UVC_STREAM_SCR;
+    share_request(i, 1, h, flags, h, flags);
+  }
+}
+
+/* The second picture has another header than any before it, but a standard one. */
+static void changed_header(void) {
+  static const struct { uint8_t h, flags, h2, flags2; } changes[] = {
+    {2, 0, 12, UVC_STREAM_PTS | UVC_STREAM_SCR}, {12, UVC_STREAM_PTS | UVC_STREAM_SCR, 2, 0},
+    {12, UVC_STREAM_PTS | UVC_STREAM_SCR, 6, UVC_STREAM_PTS}, {2, 0, 8, UVC_STREAM_SCR},
+    {2, 0, 2, UVC_STREAM_STI}, {14, 0, 2, 0}
+  };
+  int count = sizeof(changes) / sizeof(changes[0]);
+  for (int i = 0; i < 2 * count; ++i)
+    share_request(i, i >= count, changes[i % count].h, changes[i % count].flags,
+                  changes[i % count].h2, changes[i % count].flags2);
 }
 
 /* A request that is only a header, after a full one. A camera that has kept to its size may
@@ -1379,6 +1413,7 @@ static const struct {
   {"other_header_length", other_header_length, NULL, 0},
   {"other_header_inside", other_header_inside, NULL, 0},
   {"shared_request", shared_request, NULL, 0},
+  {"changed_header", changed_header, NULL, 0},
   {"bare_header", bare_header, NULL, 0},
   {"one_look_alike", one_look_alike, NULL, 0},
   {"rests_name_nothing", rests_name_nothing, NULL, 0},

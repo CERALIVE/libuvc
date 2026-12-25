@@ -282,8 +282,9 @@ Boichat (@drinkcat) the size check and the tests that ours follow (upstream #323
     dropped. This can cost one frame after a mode is set.
     `docs/frames.md` lists what can't be told apart.
   - If a camera leaves out the empty packet and two frames share a request, both are dropped.
-    They were published as one before. That can still happen if the camera has never used a
-    header with the length and flags of the second frame.
+    They were published as one before. That can still happen if the header of the second frame
+    isn't standard, for example longer than its flags declare, and the camera has never used
+    one like it.
   - If one request ends two frames, the client gets both.
   - After a loss, a camera that fills every request is found again at the start of a frame. The
     library waited for a request that ends short before, which such a camera never sends.

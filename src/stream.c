@@ -1567,15 +1567,21 @@ static enum boundary find_boundary(const uvc_stream_handle_t *strmh, const uint8
 /* A camera can leave out the empty packet after a payload of whole packets. Then the
  * next payload follows in the same request, and nothing but its header shows it: a new
  * picture's, or one that is only a header. A picture has many packets, and some hold a
- * start code near their beginning. So only a header that this camera uses counts. */
+ * start code near their beginning. So only a header that this camera uses counts, or one
+ * just as the standard has it: a camera may change to that at any time. */
 static int holds_next_payload(const uvc_stream_handle_t *strmh, const uint8_t *p, size_t len) {
   for (size_t at = strmh->packet_size; at && at < len; at += strmh->packet_size) {
     const uint8_t *next = p + at;
     size_t left = len - at;
 
-    if (readable_header(next, left) && used_length(strmh, next) &&
-        (left == next[0] ? !odd_changes(strmh, next) :
-         !(odd_changes(strmh, next) & UVC_STEADY_FLAGS) && next_picture(strmh, next, left)))
+    if (!readable_header(next, left))
+      continue;
+
+    uint8_t odd = odd_changes(strmh, next);
+    int used = used_length(strmh, next) && !(odd & UVC_STEADY_FLAGS);
+    int standard = next[0] == 2 + header_fields(next[1]) &&
+        (next[1] & (UVC_STREAM_EOH | UVC_STREAM_RES | UVC_STREAM_ERR)) == UVC_STREAM_EOH;
+    if (left == next[0] ? used && !odd : (used || standard) && next_picture(strmh, next, left))
       return 1;
   }
   return 0;

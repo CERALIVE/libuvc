@@ -417,7 +417,7 @@ if(BUILD_TESTING)
   # Real picture sizes, for every camera, format and seed: bound a hang, not the work.
   foreach(case_name all_whole all_whole_noise exact_empty exact_no_empty padded no_eof eof_if_it_fits
       error_flag faults restart_inside restart_fresh leftover_at_start lookalikes
-      other_header_length other_header_inside shared_request bare_header
+      other_header_length other_header_inside shared_request changed_header bare_header
       one_look_alike rests_name_nothing nothing_earns_trust
       ceiling endless unplugged storm split_pictures changing_headers mode_change wire requests
       raw_unchanged iso_unchanged callback_gets_both hard_ceiling)

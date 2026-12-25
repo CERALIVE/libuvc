@@ -81,8 +81,8 @@ before. This has some effects:
 - A camera that splits its frames at the stated payload size can lose one frame after a mode is set: the first
   one that is split, if it has just two payloads and no time stamp in its headers. One header could be a
   look-alike, so the library waits for a second one.
-- If a camera leaves out the empty packet, two frames can share a transfer. The library drops both if the
-  camera has already used a header like the one of the second frame.
+- If a camera leaves out the empty packet, two frames can share a transfer. The library drops both. The
+  exception is a header that it doesn't know, see below.
 
 What the library can't tell apart:
 
@@ -93,9 +93,11 @@ What the library can't tell apart:
   the library has seen the camera go past its stated size, a header with less than five bytes behind it is
   enough too, and then the last bytes of the frame are missing. For random data each of these is less
   likely than one in a million.
-- **A new header inside a transfer.** If a camera leaves out the empty packet and changes the length or the
-  flags of its headers between two frames, the library may not know the second header yet. Then the two frames
-  can come out as one. We know of no camera that does this.
+- **A header that the library doesn't know.** If a camera leaves out the empty packet, only the header shows
+  that a new frame begins inside a transfer. The library knows standard headers and those that the camera has
+  used before. The first header that is longer than its flags declare, has the reserved flag set or lacks the
+  end-of-header flag can make two frames come out as one. A first header of a new kind with nothing behind it
+  can end up at the end of the frame before it. We know of no camera that does this.
 - **Wrong flags.** If a camera sends a wrong frame ID or leaves out an end-of-frame flag, two frames can
   come out as one.
 - **A short rest.** Right after a stream was opened, the camera may first send the rest of an old frame. If
