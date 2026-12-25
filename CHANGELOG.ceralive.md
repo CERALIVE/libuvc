@@ -126,18 +126,23 @@ pictures, and compressed ones are checked as well:
 
 ### Cameras still unqualified
 
-All of them. One camera had one short test: a DJI Osmo Pocket 3 on a ROCK 5B+ board, sending
-H.264 at 1920x1080 and 30 frames per second. It ran for 10 minutes without stalling, survived
-restarts, and its picture came back after being unplugged and plugged into the same port.
+All of them. One camera has been tried: a DJI Osmo Pocket 3 on a ROCK 5B+ board, sending H.264.
+On 25 December 2026, filming noise or a video on a screen:
 
-Not tested: other cameras, other modes and other boards, two cameras at once, and killing the
-program.
+- All 13 of its picture sizes and frame rates streamed.
+- At 1280x720 and 25 frames per second, pictures larger than the camera states arrived whole.
+  Pictures clearly above the stated size were not seen in the other modes.
+- It was started and stopped 20 times with flat memory use. That was with a memory setting of the
+  program that isn't the one it ships with.
+- After being unplugged and plugged in again, its picture came back.
+- While switching sizes, one still picture, the last before Stop, was damaged at the bottom. An
+  older version of the library shows the same cut at the end.
 
-Not tested live yet: a picture larger than the camera states. The change was tested with simulated USB
-and with 27 recordings from the DJI Osmo Pocket 3, replayed by a program that isn't part of this
-repository. Seven pictures in four of the recordings are larger than the camera's stated maximum. Six
-of them come from runs that asked the camera for a larger size. No recording has a USB 3 link, 4K
-video or another camera.
+An earlier test at 1920x1080 and 30 frames per second ran for 10 minutes without stalling.
+
+Not tested: other cameras and boards, two cameras at once, and killing the program. A Sony FX30
+was to be tested, but the board did not see it at that time. The fixes for a larger payload with
+an exact frame rate and for closing with your own libusb context have not been run on a camera.
 
 Points to check on each one: the UVC version and the answer to a 48-byte request, the
 largest compressed picture and payload against the stated sizes, payload headers that are too short

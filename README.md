@@ -41,11 +41,10 @@ what the CeraLive plugin uses today.
 
 ## Status
 
-**No physical camera has been qualified with this version yet.** One DJI Osmo Pocket 3 had
-a short test on one board, in H.264 at 1920x1080 and 30 frames per second. The automated
-tests simulate USB. Try your own camera before you depend on it. The
-[changelog](CHANGELOG.ceralive.md#cameras-still-unqualified) says what was tested and what
-to check.
+**No physical camera has been qualified with this version yet.** One DJI Osmo Pocket 3 has been
+tried on one board, in H.264. The automated tests simulate USB. Try your own camera before you
+depend on it. The [changelog](CHANGELOG.ceralive.md#cameras-still-unqualified) says what was
+tested and what to check.
 
 We build and test on Linux.
 
