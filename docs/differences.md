@@ -78,10 +78,9 @@ and no physical camera has been qualified with this version yet
 ### Payload limit that you set
 
 - **Upstream:** accepts a camera's answer that is larger than the payload size you asked for.
-- **This fork:** `uvc_probe_stream_ctrl()` refuses it if the size you asked for isn't 0. The exact frame
-  rate function refuses an answer above the maximum that the camera itself gave, if that isn't 0. A 0
-  means that the limit is unknown, and these functions then don't refuse an answer for its size. Normal
-  mode selection accepts a larger answer. Starting the stream can still fail if there isn't enough USB
+- **This fork:** `uvc_probe_stream_ctrl()` refuses it if the size you asked for isn't 0. A 0 means that the
+  limit is unknown, and the answer is then not refused for its size. The functions that choose a mode by
+  size and frame rate accept a larger answer. Starting the stream can still fail if there isn't enough USB
   bandwidth.
 - **For live streaming:** you can limit the payload with `uvc_probe_stream_ctrl()` to save USB bandwidth,
   for example with several cameras on one USB controller. If the camera answers with more, you get an

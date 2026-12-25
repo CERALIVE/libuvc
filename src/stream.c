@@ -730,7 +730,7 @@ static int _uvc_same_stream(const uvc_frame_desc_t *a, const uvc_frame_desc_t *b
  * @param[in] interval_100ns Desired frame interval, in the descriptors' 100 ns units
  * @return UVC_ERROR_INVALID_PARAM for an interval of 0 or 1.
  *   UVC_ERROR_INVALID_MODE if no stream or more than one offers the interval, or
- *   if the camera answers with another format or frame or a larger payload.
+ *   if the camera answers with another format or frame.
  *   Otherwise the result of the interface claim or of the probe transfers.
  */
 uvc_error_t uvc_get_stream_ctrl_format_size_interval(
@@ -772,7 +772,6 @@ uvc_error_t uvc_get_stream_ctrl_format_size_interval(
   if (result != UVC_SUCCESS)
     return result;
 
-  /* Only a complete GET_MAX sets a ceiling for an exact request. */
   _uvc_get_stream_max(devh, ctrl);
 
   ctrl->bmHint = (1 << 0); /* don't negotiate interval */
@@ -843,7 +842,8 @@ uvc_error_t uvc_get_still_ctrl_format_size(
  *
  * @param[in] devh UVC device
  * @param[in,out] ctrl Control block
- * @param[in] policy Only automatic selection treats GET_MAX as a proposal.
+ * @param[in] policy PROBE_EXPLICIT refuses a payload above the caller's. The
+ *   others start from GET_MAX, which may describe the mode that was set before.
  */
 static uvc_error_t _uvc_probe_exchange(
     uvc_device_handle_t *devh,
@@ -864,7 +864,7 @@ static uvc_error_t _uvc_probe_exchange(
 
   if (required_ctrl.bFormatIndex != ctrl->bFormatIndex ||
       required_ctrl.bFrameIndex != ctrl->bFrameIndex ||
-      (policy != PROBE_AUTOMATIC && required_ctrl.dwMaxPayloadTransferSize &&
+      (policy == PROBE_EXPLICIT && required_ctrl.dwMaxPayloadTransferSize &&
        ctrl->dwMaxPayloadTransferSize > required_ctrl.dwMaxPayloadTransferSize)) {
     UVC_DEBUG("Unable to negotiate streaming format");
     return UVC_ERROR_INVALID_MODE;

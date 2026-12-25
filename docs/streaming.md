@@ -80,8 +80,10 @@ camera and the library agree on the largest payload before the stream starts.
 
 - `uvc_get_stream_ctrl_format_size()` accepts a larger payload than the camera first
   offered, as long as the format and size match.
-- `uvc_probe_stream_ctrl()` and `uvc_get_stream_ctrl_format_size_interval()` treat a payload
-  size that isn't 0 as a limit, and refuse a larger answer.
+- `uvc_get_stream_ctrl_format_size_interval()` does the same. The camera's first offer can still
+  belong to a smaller mode that was set before.
+- `uvc_probe_stream_ctrl()` treats a payload size that isn't 0 as a limit, and refuses a larger
+  answer.
 - A camera that gives no payload size at all can't be started.
 
 The length of the setup request depends on the camera's UVC version: 26 bytes before 1.1,
