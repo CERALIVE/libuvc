@@ -37,8 +37,9 @@ parts are a summary, and the details follow from "Merged upstream v0.0.10" on.
 - **A compressed camera that marks neither the end of a picture nor the start of the next
   one delivers nothing.** Its stream is reported lost once enough data has gone by.
 - **A stop now also clears the halt state of a bulk camera's video endpoint,** as Linux and
-  Windows do. It is meant for the Sony FX30, which gave no picture after a stop. Not yet proven
-  on the camera.
+  Windows do. On a ROCK 5B+ with a Sony FX30, 4 of 4 starts after a stop gave no picture before
+  this change, and 24 of 24 gave a picture with it. A DJI Osmo Pocket 3 restarted 20 of 20 times
+  with and without it.
 - **A refused start can name its cause,** for example unplugged, busy or not permitted. A
   running stream that keeps losing data, keeps stalling or has lost its last transfer is
   reported as lost. A camera that just sends nothing is not.
@@ -129,8 +130,10 @@ pictures, and compressed ones are checked as well:
 
 ### Cameras still unqualified
 
-All of them. One camera has been tried: a DJI Osmo Pocket 3 on a ROCK 5B+ board, sending H.264.
-On 25 December 2026, filming noise or a video on a screen:
+All of them. Two cameras have been tried on a ROCK 5B+ board: a DJI Osmo Pocket 3, sending H.264,
+and a Sony FX30, sending MJPEG and NV12.
+
+The Pocket 3, on 25 December 2026, filming noise or a video on a screen:
 
 - All 13 of its picture sizes and frame rates streamed.
 - At 1280x720 and 25 frames per second, pictures larger than the camera states arrived whole.
@@ -143,9 +146,16 @@ On 25 December 2026, filming noise or a video on a screen:
 
 An earlier test at 1920x1080 and 30 frames per second ran for 10 minutes without stalling.
 
-Not tested: other cameras and boards, two cameras at once, and killing the program. A Sony FX30
-was to be tested, but the board did not see it at that time. The fixes for a larger payload with
-an exact frame rate and for closing with your own libusb context have not been run on a camera.
+The FX30 was connected through a powered hub and tried with a small test program, not with the
+capture plugin:
+
+- MJPEG lost a few pictures in a one-minute run.
+- The first NV12 pictures after a start were broken.
+- Its starts after a stop are described [above](#what-changes-for-camera-users).
+
+Not tested: other cameras and boards, two cameras at once, and killing the program. The fixes for
+a larger payload with an exact frame rate and for closing with your own libusb context have not
+been run on a camera.
 
 Points to check on each one: the UVC version and the answer to a 48-byte request, the
 largest compressed picture and payload against the stated sizes, payload headers that are too short
