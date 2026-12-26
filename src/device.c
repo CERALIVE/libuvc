@@ -1125,13 +1125,6 @@ void uvc_unref_device(uvc_device_t *dev) {
 }
 
 /** @internal
- * Claim a UVC interface, detaching the kernel driver if necessary.
- * @ingroup device
- *
- * @param devh UVC device handle
- * @param idx UVC interface index
- */
-/** @internal
  * @brief Put an interface under the out-of-process reattach backstop.
  *
  * Armed BEFORE the detach, not after the claim. Whether a driver was there to
@@ -1175,6 +1168,13 @@ static int uvc_claim_has_bit(const uvc_device_handle_t *devh, int idx) {
   return idx >= 0 && idx < (int) (8 * sizeof(devh->claimed));
 }
 
+/** @internal
+ * Claim a UVC interface, detaching the kernel driver if necessary.
+ * @ingroup device
+ *
+ * @param devh UVC device handle
+ * @param idx UVC interface index
+ */
 uvc_error_t uvc_claim_if(uvc_device_handle_t *devh, int idx) {
   int ret = UVC_SUCCESS;
   int reattach;
