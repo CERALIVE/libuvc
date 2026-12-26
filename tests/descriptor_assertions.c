@@ -147,8 +147,11 @@ uint8_t __wrap_libusb_get_device_address(libusb_device *device) {
   return 0;
 }
 
+static int names_read;
+
 int __wrap_libusb_get_string_descriptor_ascii(libusb_device_handle *handle,
     uint8_t index, unsigned char *data, int length) {
+  ++names_read;
   if (refuse(LIBUSBS))
     return LIBUSB_ERROR_NO_MEM;
   return snprintf((char *) data, (size_t) length, "string %d of %d", index,
@@ -1203,10 +1206,60 @@ static int check_sweep_open(enum owner owner, int wrapped) {
     CHECK(check_nothing_left(before) == EXIT_SUCCESS);
   }
   printf("wrapped=%d libusb=%d: refused %d requests, guard=%d\n", wrapped, owner, count, guarded);
-  /* Ours: the handle, the device's strings, and one or more for each descriptor.
-   * libusb's: its handle, the configuration, the strings, the status transfer and
-   * its submission. */
-  CHECK(count - guarded >= (owner == LIBUSBS ? 7 : wrapped ? 24 : 23));
+  /* Ours: the handle, and one or more for each descriptor. libusb's: its handle, the
+   * configuration, the status transfer and its submission. */
+  CHECK(count - guarded >= (owner == LIBUSBS ? 4 : wrapped ? 20 : 19));
+  return EXIT_SUCCESS;
+}
+
+/* The system keeps a camera's descriptors in memory, but reading a name asks the camera,
+ * and one that answers nothing would hold the open up for each. The numbers are enough
+ * to know the cameras of The Imaging Source that don't mark their control interface as
+ * video. */
+static int check_open_reads_no_names(void) {
+  static const struct { uint16_t vendor, product; uint8_t control_class; int opens; } cameras[] = {
+    {0x1234, 0x5678, 14, 1}, {0x1234, 0x5678, 255, 0}, {0x199e, 0x8101, 255, 1},
+    {0x199e, 0x8102, 255, 1}, {0x199e, 0x8103, 255, 0}, {0x1234, 0x8101, 255, 0}
+  };
+  uvc_context_t context = {0};
+  uvc_device_t device = {.ctx = &context, .ref = 1, .usb_dev = (libusb_device *) usb_devices};
+  static struct libusb_device_descriptor descriptor;
+  static struct libusb_interface_descriptor control;
+  static struct libusb_interface interfaces[2];
+  static struct libusb_config_descriptor config;
+  int before = live_blocks, wrapped;
+  size_t i;
+
+  plug_in(1);
+  descriptor = *bus_descriptor;
+  bus_descriptor = &descriptor;
+  config = *bus_config;
+  control = config.interface[0].altsetting[0];
+  interfaces[0] = (struct libusb_interface) {&control, 1};
+  interfaces[1] = config.interface[1];
+  config.interface = interfaces;
+  bus_config = &config;
+
+  for (i = 0; i < sizeof(cameras) / sizeof(cameras[0]); ++i) {
+    descriptor.idVendor = cameras[i].vendor;
+    descriptor.idProduct = cameras[i].product;
+    control.bInterfaceClass = cameras[i].control_class;
+    for (wrapped = 0; wrapped < 2; ++wrapped) {
+      uvc_device_handle_t *handle = NULL;
+      uvc_error_t result = wrapped ? uvc_wrap(0, &context, &handle) : uvc_open(&device, &handle);
+
+      printf("%04x:%04x, control class %d, wrapped=%d: result=%d names read=%d\n",
+             cameras[i].vendor, cameras[i].product, cameras[i].control_class, wrapped,
+             result, names_read);
+      CHECK(result == (cameras[i].opens ? UVC_SUCCESS : UVC_ERROR_INVALID_DEVICE));
+      CHECK(names_read == 0);
+      if (handle) {
+        CHECK(check_whole_camera(handle->info) == EXIT_SUCCESS);
+        uvc_close(handle);
+      }
+      CHECK(device.ref == 1 && check_nothing_left(before) == EXIT_SUCCESS);
+    }
+  }
   return EXIT_SUCCESS;
 }
 
@@ -1352,6 +1405,8 @@ int main(int argc, char **argv) {
     return check_sweep_open(OURS, 0);
   if (strcmp(argv[2], "alloc_sweep_wrap") == 0)
     return check_sweep_open(OURS, 1);
+  if (strcmp(argv[2], "open_reads_no_names") == 0)
+    return check_open_reads_no_names();
   if (strcmp(argv[2], "alloc_sweep_list") == 0)
     return check_sweep_list(OURS, LIST_ALL);
   if (strcmp(argv[2], "alloc_sweep_find") == 0)

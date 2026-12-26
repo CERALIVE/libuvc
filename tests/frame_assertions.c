@@ -295,11 +295,6 @@ int __wrap_libusb_get_device_descriptor(libusb_device *d, struct libusb_device_d
   memset(desc, 0, sizeof(*desc));
   return LIBUSB_SUCCESS;
 }
-int __wrap_libusb_get_string_descriptor_ascii(libusb_device_handle *h, uint8_t index,
-                                              unsigned char *data, int length) {
-  (void)h, (void)index, (void)data, (void)length;
-  return LIBUSB_ERROR_NOT_SUPPORTED;
-}
 /* No device has these, so a guard left armed by a failed test finds nothing. */
 uint8_t __wrap_libusb_get_bus_number(libusb_device *d) { (void)d; return 0; }
 uint8_t __wrap_libusb_get_device_address(libusb_device *d) { (void)d; return 0; }
@@ -471,10 +466,11 @@ static int asked;       /* whether it answers at all */
 static int ask_halt(libusb_device_handle *h, uint16_t value, uint16_t endpoint,
                     uint16_t length, unsigned int timeout);
 
-/* Harmless for any camera, and every USB device has to answer it. */
-static int ask_status(libusb_device_handle *h, uint16_t value, uint16_t index,
-                      unsigned char *data, uint16_t length, unsigned int timeout) {
-  CHECK(h == dev.usb_devh && !value && !index && length == 2 && timeout);
+/* Harmless for any camera, which answers or refuses it. */
+static int ask_error_code(libusb_device_handle *h, uint8_t type, uint16_t index,
+                          unsigned char *data, uint16_t length, unsigned int timeout) {
+  CHECK(h == dev.usb_devh && type == 0xA1 && length == 1 && timeout);
+  CHECK(index == dev.info->ctrl_if.bInterfaceNumber);
   ++asked;
   if (unanswered == EVERYTHING) {
     waited += timeout;
@@ -489,8 +485,8 @@ int __wrap_libusb_control_transfer(libusb_device_handle *h, uint8_t type,
     uint16_t length, unsigned int timeout) {
   if (type == LIBUSB_RECIPIENT_ENDPOINT && request == LIBUSB_REQUEST_CLEAR_FEATURE)
     return ask_halt(h, value, index, length, timeout);
-  if (type == LIBUSB_ENDPOINT_IN && request == LIBUSB_REQUEST_GET_STATUS)
-    return ask_status(h, value, index, data, length, timeout);
+  if (request == UVC_GET_CUR && value == UVC_VC_REQUEST_ERROR_CODE_CONTROL << 8)
+    return ask_error_code(h, type, index, data, length, timeout);
   if (probing && value == (UVC_VS_PROBE_CONTROL << 8)) {
     static uint8_t chosen[2]; /* format and frame */
     CHECK(index == ctrl.bInterfaceNumber && length == 26);

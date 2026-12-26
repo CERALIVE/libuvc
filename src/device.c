@@ -666,48 +666,6 @@ static uvc_error_t get_device_strings(
   return UVC_SUCCESS;
 }
 
-static uvc_error_t get_device_descriptor(
-        uvc_device_handle_t *devh,
-        uvc_device_descriptor_t **desc) {
-  uvc_device_descriptor_t *desc_internal;
-  struct libusb_device_descriptor usb_desc;
-  uvc_error_t ret;
-
-  UVC_ENTER();
-
-  if (devh == NULL) {
-    UVC_EXIT(UVC_ERROR_INVALID_PARAM);
-    return UVC_ERROR_INVALID_PARAM;
-  }
-
-  ret = libusb_get_device_descriptor(devh->dev->usb_dev, &usb_desc);
-
-  if (ret != UVC_SUCCESS) {
-    UVC_EXIT(ret);
-    return ret;
-  }
-
-  desc_internal = calloc(1, sizeof(*desc_internal));
-  if (desc_internal == NULL) {
-    UVC_EXIT(UVC_ERROR_NO_MEM);
-    return UVC_ERROR_NO_MEM;
-  }
-  desc_internal->idVendor = usb_desc.idVendor;
-  desc_internal->idProduct = usb_desc.idProduct;
-
-  ret = get_device_strings(devh->usb_devh, &usb_desc, desc_internal);
-  if (ret != UVC_SUCCESS) {
-    uvc_free_device_descriptor(desc_internal);
-    UVC_EXIT(ret);
-    return ret;
-  }
-
-  *desc = desc_internal;
-
-  UVC_EXIT(ret);
-  return ret;
-}
-
 /**
  * @brief Get a descriptor that contains the general information about
  * a device
@@ -1268,21 +1226,53 @@ uvc_error_t uvc_claim_if(uvc_device_handle_t *devh, int idx) {
 }
 
 /** @internal
- * Whether the camera is plugged in but answers nothing.
+ * Ask the camera for the error code of its last video request. That changes nothing in
+ * it, and one without this control refuses. Not a request that every USB device has to
+ * answer: a camera whose video part hangs can still answer those. Returns what libusb
+ * does. One that is unplugged costs no time.
+ */
+static int get_error_code(uvc_device_handle_t *devh, unsigned int timeout_ms) {
+  unsigned char code;
+
+  return libusb_control_transfer(devh->usb_devh, 0xA1, UVC_GET_CUR,
+      UVC_VC_REQUEST_ERROR_CODE_CONTROL << 8, devh->info->ctrl_if.bInterfaceNumber,
+      &code, sizeof(code), timeout_ms);
+}
+
+/** @brief Ask the camera whether it answers video requests
+ * @ingroup device
+ *
+ * Finds a camera that is plugged in but hangs, before your program sends it requests
+ * that wait longer. The question changes nothing in the camera. After
+ * UVC_ERROR_TIMEOUT, uvc_close() asks once more and leaves out the requests that would
+ * wait five seconds each if there is still no answer.
+ *
+ * Don't call it while another thread sets up, starts, stops or closes this camera.
+ *
+ * @param devh UVC device handle
+ * @param timeout_ms Longest wait for the answer in milliseconds, or 0 for no limit
+ * @return UVC_SUCCESS if the camera answered, whatever it said or if it refused.
+ *   UVC_ERROR_TIMEOUT if it didn't answer in time. Any other error of the request, such
+ *   as UVC_ERROR_NO_DEVICE for a camera that was unplugged.
+ */
+uvc_error_t uvc_check_response(uvc_device_handle_t *devh, unsigned int timeout_ms) {
+  int ret = get_error_code(devh, timeout_ms);
+
+  devh->unanswered = ret == LIBUSB_ERROR_TIMEOUT;
+  if (ret >= 0 || ret == LIBUSB_ERROR_PIPE || ret == LIBUSB_ERROR_OVERFLOW)
+    return UVC_SUCCESS;
+  return ret;
+}
+
+/** @internal
+ * Whether the camera is plugged in but answers no video request.
  *
  * Asked only after a request that got no answer, because a camera can ignore just that
- * one and answer every other. GET_STATUS changes nothing, and every USB device has
- * to answer it (USB 2.0, 9.4.5). A refusal is an answer too, and one that is unplugged
- * costs no time.
+ * one and answer every other. A refusal is an answer too.
  */
 int uvc_camera_is_silent(uvc_device_handle_t *devh) {
-  unsigned char status[2];
-
   return devh->unanswered
-      && libusb_control_transfer(devh->usb_devh,
-          LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_STANDARD | LIBUSB_RECIPIENT_DEVICE,
-          LIBUSB_REQUEST_GET_STATUS, 0, 0, status, sizeof(status),
-          LIBUVC_ANSWER_TIMEOUT_MS) == LIBUSB_ERROR_TIMEOUT;
+      && get_error_code(devh, LIBUVC_ANSWER_TIMEOUT_MS) == LIBUSB_ERROR_TIMEOUT;
 }
 
 /** @internal
@@ -1376,7 +1366,7 @@ uvc_error_t uvc_release_if(uvc_device_handle_t *devh, int idx) {
  */
 uvc_error_t uvc_scan_control(uvc_device_handle_t *devh, uvc_device_info_t *info) {
   const struct libusb_interface_descriptor *if_desc;
-  uvc_error_t parse_ret, ret;
+  uvc_error_t parse_ret, ret = UVC_SUCCESS;
   int interface_idx;
   const unsigned char *buffer;
   size_t buffer_left, block_size;
@@ -1385,21 +1375,13 @@ uvc_error_t uvc_scan_control(uvc_device_handle_t *devh, uvc_device_info_t *info)
 
   if_desc = NULL;
 
-  uvc_device_descriptor_t* dev_desc;
-  int haveTISCamera = 0;
-  ret = get_device_descriptor ( devh, &dev_desc );
-  if ( ret == UVC_ERROR_NO_MEM ) {
-    UVC_EXIT(ret);
-    return ret;
-  }
-  if ( ret == UVC_SUCCESS ) {
-    if ( 0x199e == dev_desc->idVendor && ( 0x8101 == dev_desc->idProduct ||
-        0x8102 == dev_desc->idProduct )) {
-      haveTISCamera = 1;
-    }
-    uvc_free_device_descriptor ( dev_desc );
-  }
-  ret = UVC_SUCCESS; /* A descriptor that cannot be read only hides that quirk. */
+  /* The system has this in memory. The names that uvc_get_device_descriptor() adds come
+   * from the camera, and one that answers nothing takes a second for each. */
+  struct libusb_device_descriptor dev_desc;
+  int haveTISCamera = devh != NULL
+      && libusb_get_device_descriptor(devh->dev->usb_dev, &dev_desc) == LIBUSB_SUCCESS
+      && dev_desc.idVendor == 0x199e
+      && ( dev_desc.idProduct == 0x8101 || dev_desc.idProduct == 0x8102 );
 
   for (interface_idx = 0; interface_idx < info->config->bNumInterfaces; ++interface_idx) {
     if (info->config->interface[interface_idx].num_altsetting < 1)

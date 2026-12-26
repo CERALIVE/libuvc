@@ -70,13 +70,25 @@ static int cancel_returns_not_found;
 /* The camera is plugged in but answers nothing. Linux waits 5 s for each request
  * that has no limit of its own. */
 static int silent;
+/* It hangs too, but still answers what every USB device has to. */
+static int no_video;
+/* It answers, but refuses the question. That is normal for a camera. */
+static int refuses;
 static unsigned waited; /* in milliseconds */
+static int asked; /* whether it answers at all */
+static uint8_t control_interface;
 /* A camera from uvc_wrap(): libusb attaches the driver within the release. */
 static int auto_detach;
 
 static void wait_for_camera(unsigned limit) {
   if (silent)
     waited += limit;
+}
+
+/* The driver that gets the camera back sends video requests. */
+static void wait_for_driver(void) {
+  if (silent || no_video)
+    waited += 5000; /* At least: it sends more than one. */
 }
 
 /* What the helper process did, in memory that it shares with this one. */
@@ -220,15 +232,23 @@ int __wrap_libusb_control_transfer(libusb_device_handle *devh, uint8_t type,
                                    uint8_t request, uint16_t value,
                                    uint16_t index, unsigned char *data,
                                    uint16_t length, unsigned int timeout) {
+  int video = type == 0xA1;
+
   (void) devh;
-  if (type != LIBUSB_ENDPOINT_IN || request != LIBUSB_REQUEST_GET_STATUS
-      || value != 0 || index != 0 || length != 2 || timeout == 0) {
+  if (video ? request != UVC_GET_CUR || value != UVC_VC_REQUEST_ERROR_CODE_CONTROL << 8
+              || index != control_interface || length != 1 || timeout == 0
+            : type != LIBUSB_ENDPOINT_IN || request != LIBUSB_REQUEST_GET_STATUS
+              || value != 0 || index != 0 || length != 2 || timeout == 0) {
     fprintf(stderr, "unexpected request %02x %02x, limit %u ms\n", type, request, timeout);
     abort();
   }
-  wait_for_camera(timeout);
-  if (silent)
+  ++asked;
+  if (silent || (video && no_video)) {
+    waited += timeout;
     return LIBUSB_ERROR_TIMEOUT;
+  }
+  if (video && refuses)
+    return LIBUSB_ERROR_PIPE;
   memset(data, 0, length);
   return length;
 }
@@ -238,7 +258,7 @@ int __wrap_libusb_release_interface(libusb_device_handle *devh,
   (void) devh;
   record(OP_RELEASE, interface_number);
   if (auto_detach)
-    wait_for_camera(5000);
+    wait_for_driver();
   pump_event_thread();
   return LIBUSB_SUCCESS;
 }
@@ -254,7 +274,7 @@ int __wrap_libusb_attach_kernel_driver(libusb_device_handle *devh,
                                        int interface_number) {
   (void) devh;
   record(OP_ATTACH, interface_number);
-  wait_for_camera(5000); /* At least: the driver sends more than one request. */
+  wait_for_driver();
   pump_event_thread();
   return LIBUSB_SUCCESS;
 }
@@ -303,6 +323,7 @@ static uvc_device_handle_t *make_handle_on(uint32_t claimed, uint8_t ctrl_endpoi
   devh->dev = &dev;
   devh->info = info;
   devh->claimed = claimed;
+  control_interface = ctrl_iface;
 
   op_count = 0;
   urb_in_flight = 0;
@@ -643,17 +664,39 @@ static const uvc_reattach_backend_t recording_backend = {
   recording_close_device
 };
 
+static int share_handover(void) {
+  handover = mmap(NULL, sizeof(*handover), PROT_READ | PROT_WRITE,
+                  MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  CHECK(handover != MAP_FAILED && sem_init(&handover->done, 1, 0) == 0);
+  return EXIT_SUCCESS;
+}
+
+static int arm_recording(uvc_device_handle_t *devh) {
+  handover->closed = handover->too_early = 0;
+  handover->interfaces = 0;
+  return arm_with(devh, &recording_backend);
+}
+
+/* The helper gave exactly these interfaces back, once the handle was closed. */
+static int check_handed_over(uint32_t interfaces) {
+  struct timespec limit;
+
+  CHECK(clock_gettime(CLOCK_REALTIME, &limit) == 0);
+  limit.tv_sec += 20; /* For a hang only: the helper takes milliseconds. */
+  while (sem_timedwait(&handover->done, &limit) != 0)
+    CHECK(errno == EINTR);
+  CHECK(handover->interfaces == interfaces && !handover->too_early);
+  return EXIT_SUCCESS;
+}
+
 /* Closes a camera that didn't answer the last request of its stop. */
 static int close_unanswered(int answers_nothing, int with_helper) {
   const uint32_t claimed = (1u << 3) | (1u << 5);
   uvc_device_handle_t *devh = make_handle_on(claimed, 0x83, 3);
 
   CHECK(devh != NULL && link_stream(devh, 5) != NULL);
-  if (with_helper) {
-    handover->closed = handover->too_early = 0;
-    handover->interfaces = 0;
-    CHECK(arm_with(devh, &recording_backend) == EXIT_SUCCESS);
-  }
+  if (with_helper)
+    CHECK(arm_recording(devh) == EXIT_SUCCESS);
   devh->unanswered = 1;
   silent = answers_nothing;
   auto_detach = 1;
@@ -676,10 +719,7 @@ static int close_unanswered(int answers_nothing, int with_helper) {
 static int check_silent_camera_closes_in_time(void) {
   int with_helper;
 
-  handover = mmap(NULL, sizeof(*handover), PROT_READ | PROT_WRITE,
-                  MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-  CHECK(handover != MAP_FAILED && sem_init(&handover->done, 1, 0) == 0);
-
+  CHECK(share_handover() == EXIT_SUCCESS);
   for (with_helper = 0; with_helper <= LIBUVC_REATTACH_GUARD; ++with_helper) {
     /* It ignored one request only, so it gets the whole cleanup. */
     CHECK(close_unanswered(0, with_helper) == EXIT_SUCCESS);
@@ -689,18 +729,77 @@ static int check_silent_camera_closes_in_time(void) {
     CHECK(close_unanswered(1, with_helper) == EXIT_SUCCESS);
     CHECK(count_of(OP_SETALT) == 0);
     if (with_helper) {
-      struct timespec limit;
-
       CHECK(count_of(OP_ATTACH) == 0 && waited > 0 && waited <= 1500);
-      CHECK(clock_gettime(CLOCK_REALTIME, &limit) == 0);
-      limit.tv_sec += 20; /* For a hang only: the helper takes milliseconds. */
-      while (sem_timedwait(&handover->done, &limit) != 0)
-        CHECK(errno == EINTR);
-      CHECK(handover->interfaces == ((1u << 3) | (1u << 5)) && !handover->too_early);
+      CHECK(check_handed_over((1u << 3) | (1u << 5)) == EXIT_SUCCESS);
     } else {
       /* Nobody else would bring the driver back, so the close still does. */
       CHECK(count_of(OP_ATTACH) == 2);
       CHECK(index_of_first(OP_ATTACH, 3) > index_of_first(OP_RELEASE, 3));
+    }
+  }
+  return EXIT_SUCCESS;
+}
+
+enum hang { NONE, REFUSES, WHOLE, VIDEO };
+
+/* Returns whether the camera leaves the question without any answer. */
+static int hang(enum hang how) {
+  silent = how == WHOLE;
+  no_video = how == VIDEO;
+  refuses = how == REFUSES;
+  waited = 0;
+  return silent || no_video;
+}
+
+static int check_question(uvc_device_handle_t *devh, enum hang how) {
+  int hung = hang(how);
+
+  CHECK(uvc_check_response(devh, 2000) == (hung ? UVC_ERROR_TIMEOUT : UVC_SUCCESS));
+  CHECK(waited == (hung ? 2000 : 0));
+  return EXIT_SUCCESS;
+}
+
+/* A program asks an open camera twice whether it answers, before it sets anything up,
+ * and closes it. The last answer counts: only after silence does the close ask once
+ * more, and only if there is still no answer is it shorter. A refusal is an answer, at
+ * the close as well. It makes no difference whether the camera hangs as a whole or only
+ * its video part does. */
+static int check_question_decides_close(void) {
+  static const struct { enum hang first, last, at_close; } hangs[] = {
+    {NONE, NONE, NONE}, {WHOLE, NONE, NONE}, {NONE, WHOLE, NONE}, {NONE, WHOLE, WHOLE},
+    {VIDEO, NONE, NONE}, {NONE, VIDEO, NONE}, {NONE, VIDEO, VIDEO},
+    {WHOLE, REFUSES, REFUSES}, {NONE, WHOLE, REFUSES}
+  };
+  int with_helper;
+  size_t i;
+
+  CHECK(share_handover() == EXIT_SUCCESS);
+  for (with_helper = 0; with_helper <= LIBUVC_REATTACH_GUARD; ++with_helper) {
+    for (i = 0; i < sizeof(hangs) / sizeof(hangs[0]); ++i) {
+      uvc_device_handle_t *devh = make_handle_on(1u << 3, 0x83, 3);
+      int hung;
+
+      CHECK(devh != NULL);
+      if (with_helper)
+        CHECK(arm_recording(devh) == EXIT_SUCCESS);
+      auto_detach = 1;
+      CHECK(check_question(devh, hangs[i].first) == EXIT_SUCCESS);
+      CHECK(check_question(devh, hangs[i].last) == EXIT_SUCCESS);
+
+      asked = 0;
+      hung = hang(hangs[i].at_close);
+      close_and_forget(devh);
+      printf("hangs first=%d, last=%d, at close=%d, %s helper: asked %d more, closed after %u ms\n",
+             hangs[i].first, hangs[i].last, hangs[i].at_close, with_helper ? "with" : "without",
+             asked, waited);
+      CHECK(asked == (hangs[i].last == WHOLE || hangs[i].last == VIDEO));
+      CHECK(count_of(OP_RELEASE) == 1 && index_of_last(OP_CLOSE) == op_count - 1);
+      CHECK(count_of(OP_SETALT) == !hung);
+      CHECK(count_of(OP_ATTACH) == !(hung && with_helper));
+      if (!hung)
+        CHECK(waited == 0);
+      else if (with_helper)
+        CHECK(waited > 0 && waited <= 500 && check_handed_over(1u << 3) == EXIT_SUCCESS);
     }
   }
   return EXIT_SUCCESS;
@@ -797,6 +896,8 @@ int main(int argc, char **argv) {
     return check_linked_stream_released_after_status();
   if (strcmp(argv[2], "silent_camera_closes_in_time") == 0)
     return check_silent_camera_closes_in_time();
+  if (strcmp(argv[2], "question_decides_close") == 0)
+    return check_question_decides_close();
   if (strcmp(argv[2], "quarantined_status_keeps_linked_stream") == 0)
     return check_quarantined_status_keeps_linked_stream();
   if (strcmp(argv[2], "quarantined_stream_keeps_other_stream") == 0)

@@ -51,6 +51,7 @@ enum mock_mode {
   MOCK_SET_ERROR,
   MOCK_GET_ERROR,
   MOCK_IGNORES_MAX,
+  MOCK_NO_VIDEO, /* hangs, but answers what every USB device has to */
   MOCK_STILL_CAMERA_SIZES,
   MOCK_STILL_HOST_SIZES
 };
@@ -110,11 +111,16 @@ int __wrap_libusb_attach_kernel_driver(libusb_device_handle *h, int i) {
 int __wrap_libusb_control_transfer(libusb_device_handle *device_handle,
     uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
     unsigned char *data, uint16_t length, unsigned int timeout) {
+  int basic = request_type == LIBUSB_ENDPOINT_IN && request == LIBUSB_REQUEST_GET_STATUS;
+
   (void) device_handle;
-  if (request_type == LIBUSB_ENDPOINT_IN && request == LIBUSB_REQUEST_GET_STATUS) {
-    unexpected_call |= value || index || length != 2 || !timeout || timeout > 500;
+  /* Interface 0 is the one for control. On the stream's, this would be the commit. */
+  if (basic || (index == 0 && value == UVC_VC_REQUEST_ERROR_CODE_CONTROL << 8)) {
+    unexpected_call |= basic ? value || index || length != 2
+                             : request_type != 0xA1 || request != UVC_GET_CUR || length != 1;
+    unexpected_call |= !timeout || timeout > 500;
     ++asked;
-    if (answer_ms != NEVER)
+    if (answer_ms != NEVER && (basic || mode != MOCK_NO_VIDEO))
       return length;
     waited_ms += timeout;
     return LIBUSB_ERROR_TIMEOUT;
@@ -127,7 +133,7 @@ int __wrap_libusb_control_transfer(libusb_device_handle *device_handle,
     return LIBUSB_ERROR_INVALID_PARAM;
   }
   unlimited += !timeout;
-  if (answer_ms == NEVER || (timeout && answer_ms >= timeout)
+  if (answer_ms == NEVER || (timeout && answer_ms >= timeout) || mode == MOCK_NO_VIDEO
       || (mode == MOCK_IGNORES_MAX && request == UVC_GET_MAX)) {
     waited_ms += timeout;
     return LIBUSB_ERROR_TIMEOUT;
@@ -391,6 +397,29 @@ static int check_answer_time(void) {
     CHECK(!unexpected_call && !unlimited && call_count == 3 && asked == 1);
     CHECK(waited_ms == 5000 && !devh.unanswered);
     CHECK(ctrl.bFormatIndex == 4 && ctrl.dwMaxPayloadTransferSize == 3072);
+  }
+
+  /* One whose video part hangs is as silent as one that answers nothing. */
+  for (way = 0; way < 2; ++way) {
+    uvc_device_handle_t devh;
+    uvc_device_info_t info;
+    uvc_streaming_interface_t stream_if;
+    uvc_format_desc_t formats[2];
+    uvc_frame_desc_t frames[2];
+    uvc_stream_ctrl_t ctrl = {0};
+    uvc_error_t result;
+
+    reset_mock(MOCK_NO_VIDEO);
+    make_graph(&devh, &info, &stream_if, formats, frames);
+    result = way ? uvc_get_stream_ctrl_format_size_interval(&devh, &ctrl,
+                       UVC_FRAME_FORMAT_H264, 1920, 1080, 333333)
+                 : uvc_get_stream_ctrl_format_size(&devh, &ctrl, UVC_FRAME_FORMAT_H264,
+                                                   1920, 1080, 30);
+    printf("%s, answers no video request: result=%d requests=%d waited=%u ms\n", ways[way],
+           result, call_count, waited_ms);
+    CHECK(!unexpected_call && !unlimited && result == UVC_ERROR_TIMEOUT);
+    CHECK(call_count == silent[way].calls && asked == silent[way].asked);
+    CHECK(waited_ms == silent[way].waited_ms && devh.unanswered);
   }
   return EXIT_SUCCESS;
 }

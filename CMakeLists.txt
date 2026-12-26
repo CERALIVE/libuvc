@@ -300,7 +300,7 @@ if(BUILD_TESTING)
       libusb_release_interface libusb_attach_kernel_driver libusb_set_interface_alt_setting
       libusb_clear_halt libusb_init libusb_exit libusb_open libusb_close libusb_ref_device libusb_unref_device
       libusb_get_config_descriptor libusb_free_config_descriptor
-      libusb_get_device_descriptor libusb_get_string_descriptor_ascii
+      libusb_get_device_descriptor
       libusb_get_bus_number libusb_get_device_address
       libusb_handle_events_timeout_completed libusb_interrupt_event_handler
       libusb_get_ss_endpoint_companion_descriptor uvc_reattach_guard_destroy)
@@ -369,7 +369,8 @@ if(BUILD_TESTING)
       alloc_sweep_find
       libusb_no_mem_open
       libusb_no_mem_list
-      libusb_no_mem_find)
+      libusb_no_mem_find
+      open_reads_no_names)
     add_test(NAME libuvc.descriptor.${case_name}
       COMMAND uvc_descriptor_assertions --case ${case_name})
   endforeach()
@@ -435,7 +436,8 @@ if(BUILD_TESTING)
       cancel_not_found_still_drains
       undeliverable_status_xfer_quarantines
       linked_stream_released_after_status
-      silent_camera_closes_in_time)
+      silent_camera_closes_in_time
+      question_decides_close)
     add_test(NAME libuvc.teardown.${case_name}
       COMMAND uvc_teardown_assertions --case ${case_name})
   endforeach()
@@ -512,7 +514,7 @@ if(BUILD_TESTING)
     endforeach()
   endif()
 
-  foreach(case_name power_mode short_transfer answer_time)
+  foreach(case_name power_mode short_transfer answer_time response)
     add_test(NAME libuvc.control.${case_name}
       COMMAND uvc_control_assertions --case ${case_name})
   endforeach()

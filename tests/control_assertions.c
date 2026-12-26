@@ -23,6 +23,8 @@ static int transferred; /* what the transfer returns: a byte count or an error *
 #define NEVER 0xffffffffu
 static unsigned answer_ms, waited_ms;
 static int unlimited; /* requests that would wait for good */
+/* A camera can hang and still answer what every USB device has to, at once. */
+static int no_video;
 
 int __wrap_libusb_control_transfer(libusb_device_handle *handle, uint8_t type,
     uint8_t request, uint16_t value, uint16_t index, unsigned char *data,
@@ -31,7 +33,8 @@ int __wrap_libusb_control_transfer(libusb_device_handle *handle, uint8_t type,
   (void) index;
   ++calls;
   unlimited += !timeout;
-  if (answer_ms == NEVER || (timeout && answer_ms >= timeout)) {
+  if (no_video ? type & LIBUSB_REQUEST_TYPE_CLASS
+               : answer_ms == NEVER || (timeout && answer_ms >= timeout)) {
     waited_ms = timeout;
     return LIBUSB_ERROR_TIMEOUT;
   }
@@ -157,6 +160,44 @@ static int check_answer_time(void) {
   return EXIT_SUCCESS;
 }
 
+/* A program asks once whether the camera answers video requests, for as long as it
+ * wants to wait. A refusal is an answer too, and so is one that is empty, too long, or
+ * late but in time. */
+static int check_response(void) {
+  static const struct {
+    unsigned answer_ms, limit;
+    int transferred;
+    uvc_error_t result;
+    int no_video;
+  } rows[] = {
+    {0, 2000, 1, UVC_SUCCESS, 0}, {0, 2000, 0, UVC_SUCCESS, 0},
+    {1999, 2000, 1, UVC_SUCCESS, 0}, {1999, 500, 1, UVC_ERROR_TIMEOUT, 0},
+    {NEVER, 2000, 1, UVC_ERROR_TIMEOUT, 0}, {4900, 0, 1, UVC_SUCCESS, 0},
+    {0, 2000, 1, UVC_ERROR_TIMEOUT, 1},
+    {0, 2000, LIBUSB_ERROR_PIPE, UVC_SUCCESS, 0}, {0, 2000, LIBUSB_ERROR_OVERFLOW, UVC_SUCCESS, 0},
+    {0, 2000, LIBUSB_ERROR_NO_DEVICE, UVC_ERROR_NO_DEVICE, 0},
+    {0, 2000, LIBUSB_ERROR_IO, UVC_ERROR_IO, 0}
+  };
+  size_t i;
+
+  for (i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+    uvc_error_t result;
+
+    calls = unlimited = 0;
+    waited_ms = 0;
+    answer_ms = rows[i].answer_ms;
+    transferred = rows[i].transferred;
+    no_video = rows[i].no_video;
+    result = uvc_check_response(&handle, rows[i].limit);
+    printf("answer %d after %u ms%s, limit %u ms: result=%d\n", transferred, answer_ms,
+           no_video ? ", but none to video requests" : "", rows[i].limit, result);
+    CHECK(result == rows[i].result && calls == 1 && unlimited == !rows[i].limit);
+    CHECK(waited_ms == (result == UVC_ERROR_TIMEOUT ? rows[i].limit : 0));
+    CHECK(handle.unanswered == (result == UVC_ERROR_TIMEOUT)); /* only silence is */
+  }
+  return EXIT_SUCCESS;
+}
+
 int main(int argc, char **argv) {
   CHECK(argc == 3 && strcmp(argv[1], "--case") == 0);
   if (strcmp(argv[2], "power_mode") == 0)
@@ -165,6 +206,8 @@ int main(int argc, char **argv) {
     return check_short_transfer();
   if (strcmp(argv[2], "answer_time") == 0)
     return check_answer_time();
+  if (strcmp(argv[2], "response") == 0)
+    return check_response();
   fprintf(stderr, "unknown case: %s\n", argv[2]);
   return EXIT_FAILURE;
 }
