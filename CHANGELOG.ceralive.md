@@ -84,8 +84,7 @@ parts are a summary, and the details follow from "Merged upstream v0.0.10" on.
 - **Damaged pictures are left out.** If the library sees that part of a picture was lost,
   it does not deliver that picture.
 - **Compressed pictures arrive whole even if the camera states its sizes too low.** This works
-  for any camera, without a list of models. The cut-off seen in a test recording was caused by
-  the recorder, not the camera. If the library can't tell whether a picture is
+  for any camera, without a list of models. If the library can't tell whether a picture is
   whole, it drops it. A picture above a safety limit of four bytes per pixel is dropped too.
 - **A compressed camera that marks neither the end of a picture nor the start of the next
   one delivers nothing.** Its stream is reported lost once enough data has gone by.
@@ -194,8 +193,9 @@ The Pocket 3, on 25 December 2026, filming noise or a video on a screen:
 - It was started and stopped 20 times with flat memory use. That was with a memory setting of the
   program that isn't the one it ships with.
 - After being unplugged and plugged in again, its picture came back.
-- The last picture before a size change or Stop is often cut off at the bottom. An older version
-  of the library shows the same.
+- In the recordings, the last picture before a size change or Stop was often cut off at the
+  bottom. The test recorder did that, because it drops the last two seconds. In a later test
+  with simulated cameras, the library did not cut it.
 
 An earlier test at 1920x1080 and 30 frames per second ran for 10 minutes without stalling.
 
