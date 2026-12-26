@@ -84,7 +84,8 @@ parts are a summary, and the details follow from "Merged upstream v0.0.10" on.
 - **Damaged pictures are left out.** If the library sees that part of a picture was lost,
   it does not deliver that picture.
 - **Compressed pictures arrive whole even if the camera states its sizes too low.** This works
-  for any camera, without a list of models. If the library can't tell whether a picture is
+  for any camera, without a list of models. The cut-off seen in a test recording was caused by
+  the recorder, not the camera. If the library can't tell whether a picture is
   whole, it drops it. A picture above a safety limit of four bytes per pixel is dropped too.
 - **A compressed camera that marks neither the end of a picture nor the start of the next
   one delivers nothing.** Its stream is reported lost once enough data has gone by.
