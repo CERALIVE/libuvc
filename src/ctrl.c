@@ -53,7 +53,8 @@ static const int REQ_TYPE_GET = 0xa1;
  * @param unit Unit or Terminal ID; obtain this from the uvc_extension_unit_t describing the extension unit
  * @param ctrl Vendor-specific control number to query
  * @return On success, the length of the control as reported by the device. Otherwise,
- *   a uvc_error_t error describing the error encountered.
+ *   a uvc_error_t error describing the error encountered. UVC_ERROR_TIMEOUT after 5 s
+ *   without an answer.
  * @ingroup ctrl
  */
 int uvc_get_ctrl_len(uvc_device_handle_t *devh, uint8_t unit, uint8_t ctrl) {
@@ -66,7 +67,7 @@ int uvc_get_ctrl_len(uvc_device_handle_t *devh, uint8_t unit, uint8_t ctrl) {
     unit << 8 | devh->info->ctrl_if.bInterfaceNumber,		// XXX saki
     buf,
     2,
-    0 /* timeout */);
+    LIBUVC_SETUP_TIMEOUT_MS);
 
   if (ret < 0)
     return ret;
@@ -86,7 +87,8 @@ int uvc_get_ctrl_len(uvc_device_handle_t *devh, uint8_t unit, uint8_t ctrl) {
  * @param len Size of data buffer
  * @param req_code GET_* request to execute
  * @return On success, the number of bytes actually transferred. Otherwise,
- *   a uvc_error_t error describing the error encountered.
+ *   a uvc_error_t error describing the error encountered. UVC_ERROR_TIMEOUT after 5 s
+ *   without an answer.
  * @ingroup ctrl
  */
 int uvc_get_ctrl(uvc_device_handle_t *devh, uint8_t unit, uint8_t ctrl, void *data, int len, enum uvc_req_code req_code) {
@@ -97,7 +99,7 @@ int uvc_get_ctrl(uvc_device_handle_t *devh, uint8_t unit, uint8_t ctrl, void *da
     unit << 8 | devh->info->ctrl_if.bInterfaceNumber,		// XXX saki
     data,
     len,
-    0 /* timeout */);
+    LIBUVC_SETUP_TIMEOUT_MS);
 }
 
 /**

@@ -22,11 +22,15 @@ uvc_error_t res = uvc_get_stream_ctrl_format_size(
 | `UVC_SUCCESS` | The library saw no disagreement. `mode` holds the camera's answer, or your request if the answer was empty |
 | `UVC_ERROR_INVALID_MODE` | No mode matches, or the camera answered with a different format or size |
 | `UVC_ERROR_INVALID_PARAM` | The camera describes its rates in a way that can't serve this one |
+| `UVC_ERROR_TIMEOUT` | The camera is plugged in but didn't answer in time |
 | Another error, such as `UVC_ERROR_BUSY` | The camera couldn't be claimed, for example because another program holds it, or a USB request failed |
 
 Success isn't a confirmation from the camera. If the camera sends an empty answer, the library keeps
 what it proposed. It also asks for the camera's maximum values first, but that is optional, and a
-failure there is ignored.
+failure there is ignored, unless the camera answers nothing at all.
+
+Each of these requests waits five seconds at most, as on Linux. A camera that is slower than that can't be
+set up.
 
 A rate of 0 takes the first rate in the camera's list. If the camera gives a range of rates
 instead of a list, 0 doesn't match it.
@@ -118,7 +122,8 @@ odd width or height with NV12, NV21, I420 or P010.
 
 If you start a stopped bulk stream again without closing it, the library first sends the camera its
 settings again. If that fails, the start returns the same error as `uvc_stream_ctrl()` would, for
-example `UVC_ERROR_PIPE` if the camera refuses them. The next start tries again.
+example `UVC_ERROR_PIPE` if the camera refuses them, or `UVC_ERROR_TIMEOUT` if it doesn't answer within
+five seconds. The next start tries again.
 
 Treat every negative value as a failure.
 

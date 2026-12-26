@@ -228,6 +228,21 @@ enum uvc_frame_format uvc_frame_format_for_guid(uint8_t guid[16]) {
 }
 
 /** @internal
+ * Send one request that sets up a stream or a still picture. A camera that doesn't
+ * answer in time is asked by its release whether it answers at all.
+ *
+ * @return Number of bytes moved, or a libusb error
+ */
+static int _uvc_setup_transfer(uvc_device_handle_t *devh, enum uvc_req_code req,
+    int selector, uint8_t interface_number, uint8_t *data, size_t len) {
+  int ret = libusb_control_transfer(devh->usb_devh, req == UVC_SET_CUR ? 0x21 : 0xA1,
+      req, selector << 8, interface_number, data, len, LIBUVC_SETUP_TIMEOUT_MS);
+
+  devh->unanswered = ret == LIBUSB_ERROR_TIMEOUT;
+  return ret;
+}
+
+/** @internal
  * Run a streaming control query
  * @param[in] devh UVC device
  * @param[in,out] ctrl Control block
@@ -275,14 +290,9 @@ uvc_error_t uvc_query_stream_ctrl(
   }
 
   /* do the transfer */
-  transferred = libusb_control_transfer(
-      devh->usb_devh,
-      req == UVC_SET_CUR ? 0x21 : 0xA1,
-      req,
-      probe ? (UVC_VS_PROBE_CONTROL << 8) : (UVC_VS_COMMIT_CONTROL << 8),
-      ctrl->bInterfaceNumber,
-      buf, len, 0
-  );
+  transferred = _uvc_setup_transfer(devh, req,
+      probe ? UVC_VS_PROBE_CONTROL : UVC_VS_COMMIT_CONTROL,
+      ctrl->bInterfaceNumber, buf, len);
 
   if (transferred <= 0)
     return transferred;
@@ -330,10 +340,12 @@ uvc_error_t uvc_query_stream_ctrl(
   return UVC_SUCCESS;
 }
 
-/* GET_MAX is optional. Never resend an earlier attempt's payload. */
-static void _uvc_get_stream_max(uvc_device_handle_t *devh, uvc_stream_ctrl_t *ctrl) {
+/* GET_MAX is optional. Never resend an earlier attempt's payload. A camera that answers
+ * nothing at all fails here, so that it doesn't get the time for another request. */
+static uvc_error_t _uvc_get_stream_max(uvc_device_handle_t *devh, uvc_stream_ctrl_t *ctrl) {
   *ctrl = (uvc_stream_ctrl_t){.bInterfaceNumber = ctrl->bInterfaceNumber};
   uvc_query_stream_ctrl(devh, ctrl, 1, UVC_GET_MAX);
+  return uvc_camera_is_silent(devh) ? UVC_ERROR_TIMEOUT : UVC_SUCCESS;
 }
 
 /** @internal
@@ -365,14 +377,9 @@ uvc_error_t uvc_query_still_ctrl(
   }
 
   /* do the transfer */
-  err = libusb_control_transfer(
-      devh->usb_devh,
-      req == UVC_SET_CUR ? 0x21 : 0xA1,
-      req,
-      probe ? (UVC_VS_STILL_PROBE_CONTROL << 8) : (UVC_VS_STILL_COMMIT_CONTROL << 8),
-      still_ctrl->bInterfaceNumber,
-      buf, len, 0
-  );
+  err = _uvc_setup_transfer(devh, req,
+      probe ? UVC_VS_STILL_PROBE_CONTROL : UVC_VS_STILL_COMMIT_CONTROL,
+      still_ctrl->bInterfaceNumber, buf, len);
 
   if (err <= 0) {
     return err;
@@ -642,10 +649,11 @@ uvc_error_t uvc_get_stream_ctrl_format_size(
 
         ctrl->bInterfaceNumber = stream_if->bInterfaceNumber;
         UVC_DEBUG("claiming streaming interface %d", stream_if->bInterfaceNumber );
-        uvc_error_t claimed = uvc_claim_if(devh, ctrl->bInterfaceNumber);
-        if (claimed != UVC_SUCCESS)
-          return claimed;
-        _uvc_get_stream_max(devh, ctrl);
+        uvc_error_t ready = uvc_claim_if(devh, ctrl->bInterfaceNumber);
+        if (ready == UVC_SUCCESS)
+          ready = _uvc_get_stream_max(devh, ctrl);
+        if (ready != UVC_SUCCESS)
+          return ready;
 
         if (frame->intervals) {
           for (interval = frame->intervals; *interval; ++interval) {
@@ -785,10 +793,10 @@ uvc_error_t uvc_get_stream_ctrl_format_size_interval(
 
   ctrl->bInterfaceNumber = found->parent->parent->bInterfaceNumber;
   result = uvc_claim_if(devh, ctrl->bInterfaceNumber);
+  if (result == UVC_SUCCESS)
+    result = _uvc_get_stream_max(devh, ctrl);
   if (result != UVC_SUCCESS)
     return result;
-
-  _uvc_get_stream_max(devh, ctrl);
 
   ctrl->bmHint = (1 << 0); /* don't negotiate interval */
   ctrl->bFormatIndex = found->parent->bFormatIndex;

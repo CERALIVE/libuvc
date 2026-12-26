@@ -509,7 +509,11 @@ int __wrap_libusb_control_transfer(libusb_device_handle *h, uint8_t type,
   }
   CHECK(request == UVC_SET_CUR && value == (UVC_VS_COMMIT_CONTROL << 8));
   CHECK(h == dev.usb_devh && type == 0x21 && index == ctrl.bInterfaceNumber);
-  CHECK(length == 26 && data[2] == ctrl.bFormatIndex && !timeout);
+  CHECK(length == 26 && data[2] == ctrl.bFormatIndex && timeout == 5000);
+  if (unanswered == EVERYTHING) {
+    waited += timeout;
+    return LIBUSB_ERROR_TIMEOUT;
+  }
   if (track_resize && dev.streams) {
     CHECK(live == 6 && (uint32_t)DW_TO_UINT32(data + 18) == 2 * ctrl.dwMaxVideoFrameSize);
     ++resize_attempts;
@@ -5943,9 +5947,9 @@ static void stop_request(int iso) {
    * An isochronous stop asks nothing, so its release can't know. */
   for (int ignored = CLEAR; ignored <= (iso ? CLEAR : EVERYTHING); ++ignored) {
     int released = releases;
+    s = start_stream(iso);
     unanswered = ignored;
     waited = 0;
-    s = start_stream(iso);
     stop_as_cancelled(s);
     printf("%s stop waited %u ms for a camera that ignores %s\n", iso ? "ISO" : "bulk",
            waited, ignored == CLEAR ? "the clear" : "everything");
@@ -6015,6 +6019,34 @@ static void restart_commit(int iso) {
   CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_SUCCESS && submits == 2);
   CHECK(commits == expected);
   close_stream(s);
+  if (iso)
+    return;
+
+  /* One that answers nothing any more fails the start after 5 s, and the close that
+   * follows doesn't wait another 5 s for its interface. */
+  halt_result = 0;
+  s = start_stream(iso);
+  stop_as_cancelled(s);
+  unanswered = EVERYTHING;
+  waited = 0;
+  alt = -1;
+  CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_ERROR_TIMEOUT && waited == 5000);
+  CHECK(!s->running && !submits && !transfers);
+  uvc_stream_close(s);
+  printf("start and close waited %u ms for a camera that ignores everything\n", waited);
+  CHECK(waited <= 6000 && alt == -1);
+  CHECK(!dev.streams && !dev.claimed && !buffers);
+
+  /* If it takes settings again after a stop that it ignored, it is released as usual. */
+  unanswered = NOTHING;
+  s = start_stream(iso);
+  unanswered = EVERYTHING;
+  stop_as_cancelled(s);
+  unanswered = NOTHING;
+  CHECK(uvc_stream_ctrl(s, &ctrl) == UVC_SUCCESS);
+  asked = 0;
+  close_stream(s);
+  CHECK(!asked);
 }
 
 /* Loses streams on purpose, allocated through the same wraps as in every other

@@ -19,14 +19,22 @@ static uint16_t sent_value;
 static unsigned char sent; /* the first byte of a request that sets */
 static unsigned char answer; /* every byte of the camera's reply */
 static int transferred; /* what the transfer returns: a byte count or an error */
+/* How long the camera takes to answer. */
+#define NEVER 0xffffffffu
+static unsigned answer_ms, waited_ms;
+static int unlimited; /* requests that would wait for good */
 
 int __wrap_libusb_control_transfer(libusb_device_handle *handle, uint8_t type,
     uint8_t request, uint16_t value, uint16_t index, unsigned char *data,
     uint16_t length, unsigned int timeout) {
   (void) handle;
   (void) index;
-  (void) timeout;
   ++calls;
+  unlimited += !timeout;
+  if (answer_ms == NEVER || (timeout && answer_ms >= timeout)) {
+    waited_ms = timeout;
+    return LIBUSB_ERROR_TIMEOUT;
+  }
   sent_request = request;
   sent_value = value;
   if (type == 0x21)
@@ -120,12 +128,43 @@ static int check_short_transfer(void) {
   return EXIT_SUCCESS;
 }
 
+/* A program may ask for the range of a control before it starts a camera. One that
+ * never answers must not hold it up for good. A slow one gets the 5 s that Linux
+ * gives it. */
+static int check_answer_time(void) {
+  static const unsigned times[] = {0, 4900, NEVER};
+  size_t i;
+
+  answer = 1;
+  transferred = 2;
+  unlimited = 0;
+  for (i = 0; i < sizeof(times) / sizeof(times[0]); ++i) {
+    unsigned char data[2] = {7, 7};
+    int length, read;
+
+    answer_ms = times[i];
+    length = uvc_get_ctrl_len(&handle, 1, UVC_CT_ZOOM_ABSOLUTE_CONTROL);
+    read = uvc_get_ctrl(&handle, 1, UVC_CT_ZOOM_ABSOLUTE_CONTROL, data, 2, UVC_GET_MIN);
+    printf("answer after %u ms: length=%d read=%d\n", answer_ms, length, read);
+    CHECK(!unlimited);
+    if (answer_ms == NEVER) {
+      CHECK(length == UVC_ERROR_TIMEOUT && read == UVC_ERROR_TIMEOUT);
+      CHECK(waited_ms == 5000 && data[0] == 7 && data[1] == 7);
+    } else {
+      CHECK(length == 0x0101 && read == 2 && data[0] == 1 && data[1] == 1);
+    }
+  }
+  return EXIT_SUCCESS;
+}
+
 int main(int argc, char **argv) {
   CHECK(argc == 3 && strcmp(argv[1], "--case") == 0);
   if (strcmp(argv[2], "power_mode") == 0)
     return check_power_mode();
   if (strcmp(argv[2], "short_transfer") == 0)
     return check_short_transfer();
+  if (strcmp(argv[2], "answer_time") == 0)
+    return check_answer_time();
   fprintf(stderr, "unknown case: %s\n", argv[2]);
   return EXIT_FAILURE;
 }

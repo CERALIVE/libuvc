@@ -1270,12 +1270,12 @@ uvc_error_t uvc_claim_if(uvc_device_handle_t *devh, int idx) {
 /** @internal
  * Whether the camera is plugged in but answers nothing.
  *
- * Asked only after a stop that got no answer, because a camera can ignore just that
- * request and answer every other. GET_STATUS changes nothing, and every USB device has
+ * Asked only after a request that got no answer, because a camera can ignore just that
+ * one and answer every other. GET_STATUS changes nothing, and every USB device has
  * to answer it (USB 2.0, 9.4.5). A refusal is an answer too, and one that is unplugged
  * costs no time.
  */
-static int uvc_camera_is_silent(uvc_device_handle_t *devh) {
+int uvc_camera_is_silent(uvc_device_handle_t *devh) {
   unsigned char status[2];
 
   return devh->unanswered

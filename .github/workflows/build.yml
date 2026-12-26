@@ -166,6 +166,7 @@ jobs:
               "libuvc.negotiation.format_ids",
               "libuvc.negotiation.still_interface",
               "libuvc.negotiation.still_interface_host_sizes",
+              "libuvc.negotiation.answer_time",
               "libuvc.transfer.retry_failure",
               "libuvc.transfer.retry_success",
               "libuvc.transfer.terminal_statuses",
@@ -330,6 +331,7 @@ jobs:
               "libuvc.generated.missing_marker",
               "libuvc.control.power_mode",
               "libuvc.control.short_transfer",
+              "libuvc.control.answer_time",
               "libuvc.status.short_error_packet",
               "libuvc.status.reserved_attribute",
               "libuvc.race.close_races_status_callback",
@@ -345,7 +347,7 @@ jobs:
           ctest --test-dir "$result_dir/build" --show-only=json-v1 \
             > "$result_dir/inventory.json"
           jq -e --argjson expected "$REGRESSION_TESTS" '
-            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 236)
+            ([.tests[].name] | sort) == ($expected | sort) and (.tests | length == 238)
           ' "$result_dir/inventory.json" \
             2>&1 | tee "$result_dir/inventory-check.log"
 
@@ -397,7 +399,7 @@ jobs:
           inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
           ctest --test-dir build-noguard --show-only=json-v1 \
             | jq -e --slurpfile full "$inventory" '
-                     (.tests | length == 220)
+                     (.tests | length == 222)
                      and (([.tests[].name] | sort) ==
                           ([$full[0].tests[].name | select(
                             (startswith("libuvc.reattach.") or
@@ -426,7 +428,7 @@ jobs:
           inventory="test-results/libuvc-regression-${{ matrix.os }}/inventory.json"
           ctest --test-dir build-nojpeg --show-only=json-v1 \
             | jq -e --slurpfile full "$inventory" '
-                     (.tests | length == 228)
+                     (.tests | length == 230)
                      and (([.tests[].name] | sort) ==
                           ([$full[0].tests[].name
                             | select(startswith("libuvc.mjpeg.") | not)] | sort))'
@@ -582,7 +584,7 @@ jobs:
           ctest --test-dir build/asan --show-only=json-v1 \
             | jq -er --argjson regression "$REGRESSION_TESTS" '
                 ($regression + ["libuvc.sanitizer.leak_is_reported"] | sort) as $expected
-                | if (.tests | length == 237) and ([.tests[].name] | sort) == $expected
+                | if (.tests | length == 239) and ([.tests[].name] | sort) == $expected
                   then $expected[]
                   else error("Unexpected ASan test inventory") end
               ' > build/asan/expected.txt

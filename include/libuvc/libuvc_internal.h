@@ -281,12 +281,20 @@ typedef struct uvc_device_info {
 #endif
 
 /* Bound the wait for an answer to two small requests. The same stop asks a bulk
- * camera to clear its endpoint's halt. If no answer comes, a release asks whether the
- * camera answers at all. USB 2.0 (9.2.6.4) gives a device 50 ms for the first request
- * and 500 ms to begin its answer to the second.
+ * camera to clear its endpoint's halt. After a request that got no answer, another asks
+ * whether the camera answers at all. USB 2.0 (9.2.6.4) gives a device 50 ms for the
+ * first request and 500 ms to begin its answer to the second.
  */
 #ifndef LIBUVC_ANSWER_TIMEOUT_MS
 #define LIBUVC_ANSWER_TIMEOUT_MS 500
+#endif
+
+/* Bound each request that sets up a stream or a still picture, and each that
+ * uvc_get_ctrl() or uvc_get_ctrl_len() sends. A camera may be slow with these. Linux's
+ * uvcvideo gives it the same time.
+ */
+#ifndef LIBUVC_SETUP_TIMEOUT_MS
+#define LIBUVC_SETUP_TIMEOUT_MS 5000
 #endif
 
 /* Bound uvc_close()'s wait for the VideoControl status interrupt transfer to come
@@ -438,8 +446,9 @@ struct uvc_device_handle {
    * back: it detached the driver, or a release could not reattach it. Not read
    * from the reattach guard, which can be compiled out or fail to start. */
   uint32_t driver_owed;
-  /** The last stop of a bulk stream got no answer in time. uvc_release_if() then
-   * finds out whether the camera ignored that request only or answers nothing. */
+  /** The last request of a stream's setup, or of a bulk stream's stop, got no answer
+   * in time. uvc_camera_is_silent() then finds out whether the camera ignored that
+   * request only or answers nothing. */
   uint8_t unanswered;
   /** Requested number of USB transfer buffers for the NEXT stream start.
    * 0 = use the library default (LIBUVC_NUM_TRANSFER_BUFS). A non-zero value is
@@ -554,6 +563,7 @@ struct uvc_context {
   uint8_t has_quarantined_device;
 };
 
+int uvc_camera_is_silent(uvc_device_handle_t *devh);
 uvc_error_t uvc_query_stream_ctrl(
     uvc_device_handle_t *devh,
     uvc_stream_ctrl_t *ctrl,
