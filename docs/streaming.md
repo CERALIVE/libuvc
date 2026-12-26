@@ -8,8 +8,8 @@ arrives in between.
 
 ## Check that the camera answers
 
-A camera can be plugged in and still hang, so that it answers nothing. Opening it works, but each
-request that sets up a stream then waits five seconds. This step is optional, and finds such a camera
+A camera can be plugged in and still hang, so that it answers no video request. Opening it works, but
+each request that sets up a stream then waits five seconds. This step is optional, and finds such a camera
 sooner:
 
 ```c
@@ -19,10 +19,14 @@ if (res == UVC_ERROR_TIMEOUT) {
 }
 ```
 
-- Call it right after `uvc_open()`. It asks the camera one question that changes nothing in it.
+- Call it right after `uvc_open()`. It asks the camera for its last error code, which changes nothing in
+  it. This is a video request on purpose: a camera whose video part hangs can still answer the requests
+  that every USB device knows.
 - You choose how long to wait. USB gives a device half a second to begin this answer, but a camera that
   is slower can still work, so leave it more. 0 waits without a limit.
-- A camera that refuses the question has answered, so the result is `UVC_SUCCESS`.
+- A camera that refuses the question has answered, so the result is `UVC_SUCCESS`. Only silence is
+  `UVC_ERROR_TIMEOUT`. A camera that ignores just this request, instead of refusing it, would look
+  silent too. None is known.
 - If no answer came, `uvc_close()` asks once more, for half a second at most. If there is still none, it
   leaves out the requests that would wait five seconds each. See
   [USB recovery](usb-recovery.md#it-answers-nothing-but-its-transfers-end).

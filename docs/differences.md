@@ -84,8 +84,8 @@ and no physical camera has been qualified with this version yet
 - **Upstream:** reads the camera's names while it opens it. A camera that is plugged in but hangs
   costs a second for each name, usually three seconds.
 - **This fork:** doesn't read them, because opening a camera doesn't need them.
-  `uvc_check_response()` asks an open camera whether it answers at all, with a limit that you choose.
-  See [Check that the camera answers](streaming.md#check-that-the-camera-answers).
+  `uvc_check_response()` asks an open camera whether it answers video requests, with a limit that you
+  choose. See [Check that the camera answers](streaming.md#check-that-the-camera-answers).
 - **For live streaming:** your program can give up on a camera that hangs after a second or two, before
   it asks anything that waits longer.
 

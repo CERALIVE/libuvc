@@ -282,8 +282,8 @@ typedef struct uvc_device_info {
 
 /* Bound the wait for an answer to two small requests. The same stop asks a bulk
  * camera to clear its endpoint's halt. After a request that got no answer, another asks
- * whether the camera answers at all. USB 2.0 (9.2.6.4) gives a device 50 ms for the
- * first request and 500 ms to begin its answer to the second.
+ * whether the camera answers at all. USB 2.0 (9.2.6.4, 9.2.6.5) gives a device 50 ms for
+ * the first request and 500 ms to begin its answer to the second.
  */
 #ifndef LIBUVC_ANSWER_TIMEOUT_MS
 #define LIBUVC_ANSWER_TIMEOUT_MS 500
@@ -448,7 +448,7 @@ struct uvc_device_handle {
   uint32_t driver_owed;
   /** The last request of a stream's setup, of a bulk stream's stop or of
    * uvc_check_response() got no answer in time. uvc_camera_is_silent() then finds out
-   * whether the camera ignored that request only or answers nothing. */
+   * whether the camera ignored that request only or answers no video request. */
   uint8_t unanswered;
   /** Requested number of USB transfer buffers for the NEXT stream start.
    * 0 = use the library default (LIBUVC_NUM_TRANSFER_BUFS). A non-zero value is

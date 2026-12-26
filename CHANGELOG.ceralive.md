@@ -44,10 +44,13 @@ upstream change behaves differently here. For the upstream history, see
 - Functions for a single camera control, such as `uvc_set_zoom_abs()`, still wait without a limit.
 - **Opening a camera no longer reads its names.** `uvc_open()` and `uvc_wrap()` didn't use them, and a
   camera that is plugged in but answers nothing held them up for a second with each name.
-- **New: `uvc_check_response()` asks an open camera whether it answers at all.** Your program chooses how
-  long to wait, and can give up before it sends anything that waits longer. Closing a camera that didn't
-  answer then takes half a second. If no helper process is running, it takes as long as the system's
-  driver needs.
+- **New: `uvc_check_response()` asks an open camera whether it answers video requests.** Your program
+  chooses how long to wait, and can give up before it sends anything that waits longer. Closing a camera
+  that didn't answer then takes half a second. If no helper process is running, it takes as long as the
+  system's driver needs.
+- The question asks for the camera's last error code, which a camera can also refuse. A camera that hangs
+  but still answers basic USB requests counts as silent too. The library asks the same question itself
+  when a request of a setup or a stop got no answer.
 - All of this was tested with simulated cameras only.
 
 ## ceralive-v0.0.10.2

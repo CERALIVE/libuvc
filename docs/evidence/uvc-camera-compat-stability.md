@@ -20,7 +20,7 @@ has the commands. After a build, `ctest --test-dir build/regression -N` lists ev
 | frame | 86 | `frame_assertions.c` | Frame delivery, loss reports, start, stop and polls |
 | whole_picture | 34 | `whole_picture_assertions.c` | Cameras that send more than they state, and cameras that don't: every delivered frame is compared with what the camera sent |
 | mjpeg | 8 | `mjpeg_assertions.c` | The MJPEG decoder |
-| control | 4 | `control_assertions.c` | Power mode, short answers, cameras that are slow or don't answer, and the question whether one answers |
+| control | 4 | `control_assertions.c` | Power mode, short answers, cameras that are slow or don't answer, and the question whether one answers video requests |
 | status | 2 | `status_assertions.c` | Status reports |
 | teardown | 13 | `teardown_assertions.c` | The order of a close, how long it waits for a camera that answers nothing, and handles that must be kept |
 | claim | 3 | `reattach_guard_assertions.c` | A driver that is still owed after a failed claim, or after the release of a camera that answers nothing |

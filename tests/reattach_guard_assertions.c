@@ -605,6 +605,7 @@ static const uvc_reattach_backend_t inert_backend = {
 /* Enough of a handle for uvc_claim_if()/uvc_release_if(): every libusb entry
  * point they reach is --wrapped above, so none of this has to be real. */
 static uvc_device_handle_t *make_devh(uvc_context_t *ctx, uvc_device_t *dev) {
+  static uvc_device_info_t info; /* a silent camera is asked on its control interface */
   uvc_device_handle_t *devh = calloc(1, sizeof(*devh));
 
   if (devh == NULL)
@@ -615,6 +616,7 @@ static uvc_device_handle_t *make_devh(uvc_context_t *ctx, uvc_device_t *dev) {
   dev->ctx = ctx;
   dev->usb_dev = (libusb_device *) dev;
   devh->dev = dev;
+  devh->info = &info;
 
   reset_claim_recording();
   observed_devh = devh;

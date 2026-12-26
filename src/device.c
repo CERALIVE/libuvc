@@ -1226,19 +1226,20 @@ uvc_error_t uvc_claim_if(uvc_device_handle_t *devh, int idx) {
 }
 
 /** @internal
- * Ask the camera something harmless: GET_STATUS changes nothing, and every USB device
- * has to answer it (USB 2.0, 9.4.5). Returns what libusb does. One that is unplugged
- * costs no time.
+ * Ask the camera for the error code of its last video request. That changes nothing in
+ * it, and one without this control refuses. Not a request that every USB device has to
+ * answer: a camera whose video part hangs can still answer those. Returns what libusb
+ * does. One that is unplugged costs no time.
  */
-static int get_usb_status(uvc_device_handle_t *devh, unsigned int timeout_ms) {
-  unsigned char status[2];
+static int get_error_code(uvc_device_handle_t *devh, unsigned int timeout_ms) {
+  unsigned char code;
 
-  return libusb_control_transfer(devh->usb_devh,
-      LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_STANDARD | LIBUSB_RECIPIENT_DEVICE,
-      LIBUSB_REQUEST_GET_STATUS, 0, 0, status, sizeof(status), timeout_ms);
+  return libusb_control_transfer(devh->usb_devh, 0xA1, UVC_GET_CUR,
+      UVC_VC_REQUEST_ERROR_CODE_CONTROL << 8, devh->info->ctrl_if.bInterfaceNumber,
+      &code, sizeof(code), timeout_ms);
 }
 
-/** @brief Ask the camera whether it answers at all
+/** @brief Ask the camera whether it answers video requests
  * @ingroup device
  *
  * Finds a camera that is plugged in but hangs, before your program sends it requests
@@ -1250,26 +1251,28 @@ static int get_usb_status(uvc_device_handle_t *devh, unsigned int timeout_ms) {
  *
  * @param devh UVC device handle
  * @param timeout_ms Longest wait for the answer in milliseconds, or 0 for no limit
- * @return UVC_SUCCESS if the camera answered, even if it refused the question.
+ * @return UVC_SUCCESS if the camera answered, whatever it said or if it refused.
  *   UVC_ERROR_TIMEOUT if it didn't answer in time. Any other error of the request, such
  *   as UVC_ERROR_NO_DEVICE for a camera that was unplugged.
  */
 uvc_error_t uvc_check_response(uvc_device_handle_t *devh, unsigned int timeout_ms) {
-  int ret = get_usb_status(devh, timeout_ms);
+  int ret = get_error_code(devh, timeout_ms);
 
   devh->unanswered = ret == LIBUSB_ERROR_TIMEOUT;
-  return ret >= 0 || ret == LIBUSB_ERROR_PIPE ? UVC_SUCCESS : ret;
+  if (ret >= 0 || ret == LIBUSB_ERROR_PIPE || ret == LIBUSB_ERROR_OVERFLOW)
+    return UVC_SUCCESS;
+  return ret;
 }
 
 /** @internal
- * Whether the camera is plugged in but answers nothing.
+ * Whether the camera is plugged in but answers no video request.
  *
  * Asked only after a request that got no answer, because a camera can ignore just that
  * one and answer every other. A refusal is an answer too.
  */
 int uvc_camera_is_silent(uvc_device_handle_t *devh) {
   return devh->unanswered
-      && get_usb_status(devh, LIBUVC_ANSWER_TIMEOUT_MS) == LIBUSB_ERROR_TIMEOUT;
+      && get_error_code(devh, LIBUVC_ANSWER_TIMEOUT_MS) == LIBUSB_ERROR_TIMEOUT;
 }
 
 /** @internal

@@ -70,14 +70,23 @@ static int cancel_returns_not_found;
 /* The camera is plugged in but answers nothing. Linux waits 5 s for each request
  * that has no limit of its own. */
 static int silent;
+/* It hangs too, but still answers what every USB device has to. */
+static int no_video;
 static unsigned waited; /* in milliseconds */
 static int asked; /* whether it answers at all */
+static uint8_t control_interface;
 /* A camera from uvc_wrap(): libusb attaches the driver within the release. */
 static int auto_detach;
 
 static void wait_for_camera(unsigned limit) {
   if (silent)
     waited += limit;
+}
+
+/* The driver that gets the camera back sends video requests. */
+static void wait_for_driver(void) {
+  if (silent || no_video)
+    waited += 5000; /* At least: it sends more than one. */
 }
 
 /* What the helper process did, in memory that it shares with this one. */
@@ -221,16 +230,21 @@ int __wrap_libusb_control_transfer(libusb_device_handle *devh, uint8_t type,
                                    uint8_t request, uint16_t value,
                                    uint16_t index, unsigned char *data,
                                    uint16_t length, unsigned int timeout) {
+  int video = type == 0xA1;
+
   (void) devh;
-  if (type != LIBUSB_ENDPOINT_IN || request != LIBUSB_REQUEST_GET_STATUS
-      || value != 0 || index != 0 || length != 2 || timeout == 0) {
+  if (video ? request != UVC_GET_CUR || value != UVC_VC_REQUEST_ERROR_CODE_CONTROL << 8
+              || index != control_interface || length != 1 || timeout == 0
+            : type != LIBUSB_ENDPOINT_IN || request != LIBUSB_REQUEST_GET_STATUS
+              || value != 0 || index != 0 || length != 2 || timeout == 0) {
     fprintf(stderr, "unexpected request %02x %02x, limit %u ms\n", type, request, timeout);
     abort();
   }
   ++asked;
-  wait_for_camera(timeout);
-  if (silent)
+  if (silent || (video && no_video)) {
+    waited += timeout;
     return LIBUSB_ERROR_TIMEOUT;
+  }
   memset(data, 0, length);
   return length;
 }
@@ -240,7 +254,7 @@ int __wrap_libusb_release_interface(libusb_device_handle *devh,
   (void) devh;
   record(OP_RELEASE, interface_number);
   if (auto_detach)
-    wait_for_camera(5000);
+    wait_for_driver();
   pump_event_thread();
   return LIBUSB_SUCCESS;
 }
@@ -256,7 +270,7 @@ int __wrap_libusb_attach_kernel_driver(libusb_device_handle *devh,
                                        int interface_number) {
   (void) devh;
   record(OP_ATTACH, interface_number);
-  wait_for_camera(5000); /* At least: the driver sends more than one request. */
+  wait_for_driver();
   pump_event_thread();
   return LIBUSB_SUCCESS;
 }
@@ -305,6 +319,7 @@ static uvc_device_handle_t *make_handle_on(uint32_t claimed, uint8_t ctrl_endpoi
   devh->dev = &dev;
   devh->info = info;
   devh->claimed = claimed;
+  control_interface = ctrl_iface;
 
   op_count = 0;
   urb_in_flight = 0;
@@ -721,48 +736,57 @@ static int check_silent_camera_closes_in_time(void) {
   return EXIT_SUCCESS;
 }
 
-static int check_question(uvc_device_handle_t *devh, int answers_nothing) {
-  silent = answers_nothing;
+enum hang { NONE, WHOLE, VIDEO };
+
+static void hang(enum hang how) {
+  silent = how == WHOLE;
+  no_video = how == VIDEO;
   waited = 0;
-  CHECK(uvc_check_response(devh, 2000) == (silent ? UVC_ERROR_TIMEOUT : UVC_SUCCESS));
-  CHECK(waited == (silent ? 2000 : 0));
+}
+
+static int check_question(uvc_device_handle_t *devh, enum hang how) {
+  hang(how);
+  CHECK(uvc_check_response(devh, 2000) == (how ? UVC_ERROR_TIMEOUT : UVC_SUCCESS));
+  CHECK(waited == (how ? 2000 : 0));
   return EXIT_SUCCESS;
 }
 
 /* A program asks an open camera twice whether it answers, before it sets anything up,
  * and closes it. The last answer counts: only after silence does the close ask once
- * more, and only if there is still no answer is it shorter. */
+ * more, and only if there is still no answer is it shorter. It makes no difference
+ * whether the camera hangs as a whole or only its video part does. */
 static int check_question_decides_close(void) {
-  static const struct { int first, last, at_close; } silence[] = {
-    {0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 1, 1}
+  static const struct { enum hang first, last, at_close; } hangs[] = {
+    {NONE, NONE, NONE}, {WHOLE, NONE, NONE}, {NONE, WHOLE, NONE}, {NONE, WHOLE, WHOLE},
+    {VIDEO, NONE, NONE}, {NONE, VIDEO, NONE}, {NONE, VIDEO, VIDEO}
   };
   int with_helper;
   size_t i;
 
   CHECK(share_handover() == EXIT_SUCCESS);
   for (with_helper = 0; with_helper <= LIBUVC_REATTACH_GUARD; ++with_helper) {
-    for (i = 0; i < sizeof(silence) / sizeof(silence[0]); ++i) {
+    for (i = 0; i < sizeof(hangs) / sizeof(hangs[0]); ++i) {
       uvc_device_handle_t *devh = make_handle_on(1u << 3, 0x83, 3);
+      int hung = hangs[i].at_close != NONE;
 
       CHECK(devh != NULL);
       if (with_helper)
         CHECK(arm_recording(devh) == EXIT_SUCCESS);
       auto_detach = 1;
-      CHECK(check_question(devh, silence[i].first) == EXIT_SUCCESS);
-      CHECK(check_question(devh, silence[i].last) == EXIT_SUCCESS);
+      CHECK(check_question(devh, hangs[i].first) == EXIT_SUCCESS);
+      CHECK(check_question(devh, hangs[i].last) == EXIT_SUCCESS);
 
-      waited = 0;
       asked = 0;
-      silent = silence[i].at_close;
+      hang(hangs[i].at_close);
       close_and_forget(devh);
-      printf("silent first=%d, last=%d, at close=%d, %s helper: asked %d more, closed after %u ms\n",
-             silence[i].first, silence[i].last, silent, with_helper ? "with" : "without", asked,
-             waited);
-      CHECK(asked == silence[i].last);
+      printf("hangs first=%d, last=%d, at close=%d, %s helper: asked %d more, closed after %u ms\n",
+             hangs[i].first, hangs[i].last, hangs[i].at_close, with_helper ? "with" : "without",
+             asked, waited);
+      CHECK(asked == (hangs[i].last != NONE));
       CHECK(count_of(OP_RELEASE) == 1 && index_of_last(OP_CLOSE) == op_count - 1);
-      CHECK(count_of(OP_SETALT) == !silent);
-      CHECK(count_of(OP_ATTACH) == !(silent && with_helper));
-      if (!silent)
+      CHECK(count_of(OP_SETALT) == !hung);
+      CHECK(count_of(OP_ATTACH) == !(hung && with_helper));
+      if (!hung)
         CHECK(waited == 0);
       else if (with_helper)
         CHECK(waited > 0 && waited <= 500 && check_handed_over(1u << 3) == EXIT_SUCCESS);

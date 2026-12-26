@@ -81,6 +81,9 @@ If no answer comes, it releases the camera without the requests that would wait 
 the same if a camera of any kind didn't answer the last request of its setup, or the question of
 [`uvc_check_response()`](streaming.md#check-that-the-camera-answers).
 
+The question asks for the camera's last error code, which is a video request. So a camera that hangs, but
+still answers the requests that every USB device knows, counts as silent too.
+
 The kernel driver asks the camera several things when it gets it back, and it waits for each answer too.
 The helper does that part, so your program doesn't wait for it. The [limits of the helper](#limits) apply
 here too, although your program is still running.
