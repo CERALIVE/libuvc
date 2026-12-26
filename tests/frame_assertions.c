@@ -295,11 +295,6 @@ int __wrap_libusb_get_device_descriptor(libusb_device *d, struct libusb_device_d
   memset(desc, 0, sizeof(*desc));
   return LIBUSB_SUCCESS;
 }
-int __wrap_libusb_get_string_descriptor_ascii(libusb_device_handle *h, uint8_t index,
-                                              unsigned char *data, int length) {
-  (void)h, (void)index, (void)data, (void)length;
-  return LIBUSB_ERROR_NOT_SUPPORTED;
-}
 /* No device has these, so a guard left armed by a failed test finds nothing. */
 uint8_t __wrap_libusb_get_bus_number(libusb_device *d) { (void)d; return 0; }
 uint8_t __wrap_libusb_get_device_address(libusb_device *d) { (void)d; return 0; }

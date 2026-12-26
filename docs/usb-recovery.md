@@ -78,7 +78,8 @@ The library still tries to give the camera back after a normal close and after a
 If a bulk camera doesn't answer the last
 request of a stop, `uvc_close()` asks it once more for each part of the camera, for half a second at most.
 If no answer comes, it releases the camera without the requests that would wait five seconds each. It does
-the same if a camera of any kind didn't answer the last request of its setup.
+the same if a camera of any kind didn't answer the last request of its setup, or the question of
+[`uvc_check_response()`](streaming.md#check-that-the-camera-answers).
 
 The kernel driver asks the camera several things when it gets it back, and it waits for each answer too.
 The helper does that part, so your program doesn't wait for it. The [limits of the helper](#limits) apply

@@ -446,9 +446,9 @@ struct uvc_device_handle {
    * back: it detached the driver, or a release could not reattach it. Not read
    * from the reattach guard, which can be compiled out or fail to start. */
   uint32_t driver_owed;
-  /** The last request of a stream's setup, or of a bulk stream's stop, got no answer
-   * in time. uvc_camera_is_silent() then finds out whether the camera ignored that
-   * request only or answers nothing. */
+  /** The last request of a stream's setup, of a bulk stream's stop or of
+   * uvc_check_response() got no answer in time. uvc_camera_is_silent() then finds out
+   * whether the camera ignored that request only or answers nothing. */
   uint8_t unanswered;
   /** Requested number of USB transfer buffers for the NEXT stream start.
    * 0 = use the library default (LIBUVC_NUM_TRANSFER_BUFS). A non-zero value is

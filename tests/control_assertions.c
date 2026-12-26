@@ -157,6 +157,37 @@ static int check_answer_time(void) {
   return EXIT_SUCCESS;
 }
 
+/* A program asks once whether the camera answers at all, for as long as it wants to
+ * wait. A refusal is an answer too, and so is one that comes late but in time. */
+static int check_response(void) {
+  static const struct {
+    unsigned answer_ms, limit;
+    int transferred;
+    uvc_error_t result;
+  } rows[] = {
+    {0, 2000, 2, UVC_SUCCESS}, {1999, 2000, 2, UVC_SUCCESS}, {1999, 500, 2, UVC_ERROR_TIMEOUT},
+    {NEVER, 2000, 2, UVC_ERROR_TIMEOUT}, {4900, 0, 2, UVC_SUCCESS},
+    {0, 2000, LIBUSB_ERROR_PIPE, UVC_SUCCESS}, {0, 2000, LIBUSB_ERROR_NO_DEVICE, UVC_ERROR_NO_DEVICE},
+    {0, 2000, LIBUSB_ERROR_IO, UVC_ERROR_IO}
+  };
+  size_t i;
+
+  for (i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
+    uvc_error_t result;
+
+    calls = unlimited = 0;
+    waited_ms = 0;
+    answer_ms = rows[i].answer_ms;
+    transferred = rows[i].transferred;
+    result = uvc_check_response(&handle, rows[i].limit);
+    printf("answer %d after %u ms, limit %u ms: result=%d\n", transferred, answer_ms,
+           rows[i].limit, result);
+    CHECK(result == rows[i].result && calls == 1 && unlimited == !rows[i].limit);
+    CHECK(waited_ms == (result == UVC_ERROR_TIMEOUT ? rows[i].limit : 0));
+  }
+  return EXIT_SUCCESS;
+}
+
 int main(int argc, char **argv) {
   CHECK(argc == 3 && strcmp(argv[1], "--case") == 0);
   if (strcmp(argv[2], "power_mode") == 0)
@@ -165,6 +196,8 @@ int main(int argc, char **argv) {
     return check_short_transfer();
   if (strcmp(argv[2], "answer_time") == 0)
     return check_answer_time();
+  if (strcmp(argv[2], "response") == 0)
+    return check_response();
   fprintf(stderr, "unknown case: %s\n", argv[2]);
   return EXIT_FAILURE;
 }

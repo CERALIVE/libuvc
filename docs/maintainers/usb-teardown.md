@@ -72,8 +72,8 @@ Rules 1 to 4 need a program that is still alive. A killed program runs none of t
   wait for every request of the driver. libusb can attach it during the release as well, so that is
   turned off first. If no helper is running, `uvc_release_if()` attaches the driver itself. An interface
   stays registered when the helper is gone, so `uvc_reattach_guard_will_rebind()` checks the process too.
-- A camera counts as answering nothing only if it ignored the last request of its setup or stop
-  **and** the question that follows. One that ignores a single request still needs its interfaces reset.
+- A camera counts as answering nothing only if it ignored the last request of its setup, its stop or
+  `uvc_check_response()` **and** the question that follows. One that ignores a single request still needs its interfaces reset.
 - `uvc_reattach_guard_destroy()` runs from `uvc_free_devh()`, the one place where the camera's
   handle is really freed.
 
