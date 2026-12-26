@@ -1321,7 +1321,7 @@ uvc_error_t uvc_release_if(uvc_device_handle_t *devh, int idx) {
    * as soon as the handle is closed, so leave it to that. libusb would do it during
    * the release for a camera from uvc_wrap(). Without a helper nobody else would. */
   left_to_helper = silent
-      && (uvc_reattach_guard_armed_mask(devh->reattach_guard) & ( 1u << idx ));
+      && uvc_reattach_guard_will_rebind(devh->reattach_guard, idx);
   if (left_to_helper)
     libusb_set_auto_detach_kernel_driver(devh->usb_devh, 0);
   ret = libusb_release_interface(devh->usb_devh, idx);

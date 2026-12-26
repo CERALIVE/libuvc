@@ -25,12 +25,16 @@
 #include <errno.h>
 #include <linux/usbdevice_fs.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -871,8 +875,6 @@ static int check_owed_after_missing_driver(uvc_device_handle_t *devh) {
   return EXIT_SUCCESS;
 }
 
-/* The helper can be compiled out or fail to start, and what is owed does not depend
- * on it. So these cases exist in both builds and run without it as well. */
 /* The release of a camera that answers nothing leaves its driver to the helper. The
  * driver is owed until then, so a claim that fails in between hands it back. Without
  * a helper the release does that itself, and nothing is owed. */
@@ -884,9 +886,21 @@ static int check_owed_after_silent_release(uvc_device_handle_t *devh) {
   CHECK(uvc_release_if(devh, 4) == UVC_SUCCESS && devh->claimed == 0);
   CHECK(attach_calls == (helper ? 0 : 1) && helper_covers(devh, 1u << 4));
   CHECK(devh->driver_owed == (helper ? 1u << 4 : 0));
-  return helper ? check_handed_back(devh, 4) : EXIT_SUCCESS;
+  if (helper)
+    CHECK(check_handed_back(devh, 4) == EXIT_SUCCESS);
+
+  /* The helper rebinds only what is registered with it. */
+  forced_claim_result = LIBUSB_SUCCESS;
+  CHECK(uvc_claim_if(devh, 5) == UVC_SUCCESS);
+  uvc_reattach_guard_disarm(devh->reattach_guard, 5);
+  attach_calls = 0;
+  CHECK(uvc_release_if(devh, 5) == UVC_SUCCESS);
+  CHECK(attach_calls == 1 && last_attached_interface == 5 && devh->driver_owed == 0);
+  return EXIT_SUCCESS;
 }
 
+/* The helper can be compiled out or fail to start, and what is owed does not depend
+ * on it. So these cases exist in both builds and run without it as well. */
 static int check_with_and_without_helper(int (*check)(uvc_device_handle_t *devh)) {
   static uvc_context_t ctx;
   static uvc_device_t dev;
@@ -963,6 +977,92 @@ static int check_detach_failure_leaves_nothing_armed(void) {
   return EXIT_SUCCESS;
 }
 
+/* Filled by the helper before it starts to wait, in memory that it shares with us. */
+static struct helper_process {
+  sem_t started;
+  pid_t pid;
+} *helper_process;
+
+pid_t __real_setsid(void);
+pid_t __wrap_setsid(void);
+
+pid_t __wrap_setsid(void) {
+  if (helper_process != NULL) {
+    helper_process->pid = getpid();
+    sem_post(&helper_process->started);
+  }
+  return __real_setsid();
+}
+
+/* The process that forks the helper, if its fork is to fail. */
+static pid_t only_forker;
+
+long __real_syscall(long number, ...);
+long __wrap_syscall(long number, ...);
+
+long __wrap_syscall(long number, ...) {
+  long arguments[5];
+  va_list list;
+  int i;
+
+  va_start(list, number);
+  for (i = 0; i < 5; ++i)
+    arguments[i] = va_arg(list, long);
+  va_end(list);
+  if (only_forker && number == SYS_clone && getpid() != only_forker) {
+    errno = EAGAIN;
+    return -1;
+  }
+  return __real_syscall(number, arguments[0], arguments[1], arguments[2],
+                        arguments[3], arguments[4]);
+}
+
+/* An interface stays armed when the helper is gone: it was killed, or its own fork
+ * failed, which the library can't see. Nobody would rebind it then. So the release of
+ * a camera that answers nothing has to hand the driver back itself. */
+static int check_dead_helper_is_not_relied_on(void) {
+  static uvc_context_t ctx;
+  static uvc_device_t dev;
+  int killed;
+
+  uvc_reattach_guard_set_backend(&inert_backend);
+  helper_process = mmap(NULL, sizeof(*helper_process), PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  CHECK(helper_process != MAP_FAILED);
+  CHECK(sem_init(&helper_process->started, 1, 0) == 0);
+  /* The helper becomes our child, so that we can wait for its death. */
+  CHECK(prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0);
+
+  for (killed = 0; killed < 2; ++killed) {
+    uvc_device_handle_t *devh = make_devh(&ctx, &dev);
+
+    CHECK(devh != NULL);
+    only_forker = killed ? 0 : getpid();
+    CHECK(uvc_claim_if(devh, 3) == UVC_SUCCESS && uvc_claim_if(devh, 5) == UVC_SUCCESS);
+    only_forker = 0;
+    if (killed) {
+      while (sem_wait(&helper_process->started) != 0)
+        CHECK(errno == EINTR);
+      CHECK(kill(helper_process->pid, SIGKILL) == 0);
+      CHECK(waitpid(helper_process->pid, NULL, 0) == helper_process->pid);
+    }
+    CHECK(devh->reattach_guard != NULL);
+    CHECK(uvc_reattach_guard_armed_mask(devh->reattach_guard) == ((1u << 3) | (1u << 5)));
+
+    devh->unanswered = 1;
+    CHECK(uvc_release_if(devh, 5) == UVC_SUCCESS && uvc_release_if(devh, 3) == UVC_SUCCESS);
+    printf("helper %s: %u of 2 drivers handed back by the release\n",
+           killed ? "killed" : "never forked", attach_calls);
+    CHECK(attach_calls == 2 && last_attached_interface == 3);
+    CHECK(devh->claimed == 0 && devh->driver_owed == 0);
+    CHECK(uvc_reattach_guard_armed_mask(devh->reattach_guard) == 0);
+    uvc_reattach_guard_destroy(devh->reattach_guard);
+    observed_devh = NULL;
+    free(devh);
+  }
+  return EXIT_SUCCESS;
+}
+
 int main(int argc, char **argv) {
   CHECK(argc == 3 && strcmp(argv[1], "--case") == 0);
   if (strcmp(argv[2], "rebinds_after_sigkill") == 0)
@@ -995,6 +1095,8 @@ int main(int argc, char **argv) {
     return check_failed_reattach_after_failed_claim_stays_armed();
   if (strcmp(argv[2], "detach_failure_leaves_nothing_armed") == 0)
     return check_detach_failure_leaves_nothing_armed();
+  if (strcmp(argv[2], "dead_helper_is_not_relied_on") == 0)
+    return check_dead_helper_is_not_relied_on();
   fprintf(stderr, "unknown case: %s\n", argv[2]);
   return EXIT_FAILURE;
 }

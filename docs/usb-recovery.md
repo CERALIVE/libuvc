@@ -83,8 +83,9 @@ The kernel driver asks the camera several things when it gets it back, and it wa
 The helper does that part, so your program doesn't wait for it. If you open the same camera again
 right away, that can wait until the driver is done.
 
-Without a helper, the library attaches the driver itself, and the close takes as long as the driver
-does. A camera that sends isochronous video isn't asked, so closing it can still take longer.
+If no helper is running, for example because it was killed, the library attaches the driver itself. The
+close then takes as long as the driver does. A camera that sends isochronous video isn't asked, so
+closing it can still take longer.
 
 ### Its transfers don't end
 
