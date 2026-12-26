@@ -37,8 +37,11 @@ upstream change behaves differently here. For the upstream history, see
   request that sets up a stream or a still picture waits five seconds at most, as on Linux. So do
   `uvc_get_ctrl()` and `uvc_get_ctrl_len()`. The error is `UVC_ERROR_TIMEOUT`. Closing the camera
   after a failed setup is as short as after a stop.
-- The first request of a stream's setup is optional. If it gets no answer in time, the library asks the
-  camera whether it answers at all, and gives up at once if not.
+- The first request of a stream's setup, `GET_MAX`, is optional. If it gets no answer in time, the
+  library asks the camera whether it answers at all, and gives up at once if not.
+- **A camera that ignores both `GET_MAX` and that question can't be set up,** even if it answers
+  everything else. The error is `UVC_ERROR_TIMEOUT`, after five and a half seconds. None is known. A
+  camera that ignores only one of the two, or refuses them, can still be set up.
 - A camera that needs more than five seconds for one of these answers can't be set up any more. None is
   known.
 - Functions for a single camera control, such as `uvc_set_zoom_abs()`, still wait without a limit.

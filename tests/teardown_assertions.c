@@ -72,6 +72,8 @@ static int cancel_returns_not_found;
 static int silent;
 /* It hangs too, but still answers what every USB device has to. */
 static int no_video;
+/* It answers, but refuses the question. That is normal for a camera. */
+static int refuses;
 static unsigned waited; /* in milliseconds */
 static int asked; /* whether it answers at all */
 static uint8_t control_interface;
@@ -245,6 +247,8 @@ int __wrap_libusb_control_transfer(libusb_device_handle *devh, uint8_t type,
     waited += timeout;
     return LIBUSB_ERROR_TIMEOUT;
   }
+  if (video && refuses)
+    return LIBUSB_ERROR_PIPE;
   memset(data, 0, length);
   return length;
 }
@@ -736,29 +740,35 @@ static int check_silent_camera_closes_in_time(void) {
   return EXIT_SUCCESS;
 }
 
-enum hang { NONE, WHOLE, VIDEO };
+enum hang { NONE, REFUSES, WHOLE, VIDEO };
 
-static void hang(enum hang how) {
+/* Returns whether the camera leaves the question without any answer. */
+static int hang(enum hang how) {
   silent = how == WHOLE;
   no_video = how == VIDEO;
+  refuses = how == REFUSES;
   waited = 0;
+  return silent || no_video;
 }
 
 static int check_question(uvc_device_handle_t *devh, enum hang how) {
-  hang(how);
-  CHECK(uvc_check_response(devh, 2000) == (how ? UVC_ERROR_TIMEOUT : UVC_SUCCESS));
-  CHECK(waited == (how ? 2000 : 0));
+  int hung = hang(how);
+
+  CHECK(uvc_check_response(devh, 2000) == (hung ? UVC_ERROR_TIMEOUT : UVC_SUCCESS));
+  CHECK(waited == (hung ? 2000 : 0));
   return EXIT_SUCCESS;
 }
 
 /* A program asks an open camera twice whether it answers, before it sets anything up,
  * and closes it. The last answer counts: only after silence does the close ask once
- * more, and only if there is still no answer is it shorter. It makes no difference
- * whether the camera hangs as a whole or only its video part does. */
+ * more, and only if there is still no answer is it shorter. A refusal is an answer, at
+ * the close as well. It makes no difference whether the camera hangs as a whole or only
+ * its video part does. */
 static int check_question_decides_close(void) {
   static const struct { enum hang first, last, at_close; } hangs[] = {
     {NONE, NONE, NONE}, {WHOLE, NONE, NONE}, {NONE, WHOLE, NONE}, {NONE, WHOLE, WHOLE},
-    {VIDEO, NONE, NONE}, {NONE, VIDEO, NONE}, {NONE, VIDEO, VIDEO}
+    {VIDEO, NONE, NONE}, {NONE, VIDEO, NONE}, {NONE, VIDEO, VIDEO},
+    {WHOLE, REFUSES, REFUSES}, {NONE, WHOLE, REFUSES}
   };
   int with_helper;
   size_t i;
@@ -767,7 +777,7 @@ static int check_question_decides_close(void) {
   for (with_helper = 0; with_helper <= LIBUVC_REATTACH_GUARD; ++with_helper) {
     for (i = 0; i < sizeof(hangs) / sizeof(hangs[0]); ++i) {
       uvc_device_handle_t *devh = make_handle_on(1u << 3, 0x83, 3);
-      int hung = hangs[i].at_close != NONE;
+      int hung;
 
       CHECK(devh != NULL);
       if (with_helper)
@@ -777,12 +787,12 @@ static int check_question_decides_close(void) {
       CHECK(check_question(devh, hangs[i].last) == EXIT_SUCCESS);
 
       asked = 0;
-      hang(hangs[i].at_close);
+      hung = hang(hangs[i].at_close);
       close_and_forget(devh);
       printf("hangs first=%d, last=%d, at close=%d, %s helper: asked %d more, closed after %u ms\n",
              hangs[i].first, hangs[i].last, hangs[i].at_close, with_helper ? "with" : "without",
              asked, waited);
-      CHECK(asked == (hangs[i].last != NONE));
+      CHECK(asked == (hangs[i].last == WHOLE || hangs[i].last == VIDEO));
       CHECK(count_of(OP_RELEASE) == 1 && index_of_last(OP_CLOSE) == op_count - 1);
       CHECK(count_of(OP_SETALT) == !hung);
       CHECK(count_of(OP_ATTACH) == !(hung && with_helper));
