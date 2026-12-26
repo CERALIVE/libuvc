@@ -24,9 +24,13 @@
 #include "libuvc/libuvc.h"
 #include "libuvc/libuvc_internal.h"
 
+#include <errno.h>
+#include <semaphore.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <time.h>
 
 void LIBUSB_CALL _uvc_status_callback(struct libusb_transfer *transfer);
 
@@ -63,6 +67,25 @@ static int cancel_requested;
 static int deliver_callbacks;
 static int no_event_thread;
 static int cancel_returns_not_found;
+/* The camera is plugged in but answers nothing. Linux waits 5 s for each request
+ * that has no limit of its own. */
+static int silent;
+static unsigned waited; /* in milliseconds */
+/* A camera from uvc_wrap(): libusb attaches the driver within the release. */
+static int auto_detach;
+
+static void wait_for_camera(unsigned limit) {
+  if (silent)
+    waited += limit;
+}
+
+/* What the helper process did, in memory that it shares with this one. */
+static struct handover {
+  sem_t done;
+  int closed; /* our handle, before any of it */
+  int too_early;
+  uint32_t interfaces;
+} *handover;
 
 static const char *op_name(op_kind kind) {
   switch (kind) {
@@ -187,15 +210,43 @@ int __wrap_libusb_set_interface_alt_setting(libusb_device_handle *devh,
   (void) devh;
   (void) alternate_setting;
   record(OP_SETALT, interface_number);
+  wait_for_camera(5000);
   pump_event_thread();
-  return LIBUSB_SUCCESS;
+  return silent ? LIBUSB_ERROR_OTHER : LIBUSB_SUCCESS;
+}
+
+/* The only request a close makes with a limit. */
+int __wrap_libusb_control_transfer(libusb_device_handle *devh, uint8_t type,
+                                   uint8_t request, uint16_t value,
+                                   uint16_t index, unsigned char *data,
+                                   uint16_t length, unsigned int timeout) {
+  (void) devh;
+  if (type != LIBUSB_ENDPOINT_IN || request != LIBUSB_REQUEST_GET_STATUS
+      || value != 0 || index != 0 || length != 2 || timeout == 0) {
+    fprintf(stderr, "unexpected request %02x %02x, limit %u ms\n", type, request, timeout);
+    abort();
+  }
+  wait_for_camera(timeout);
+  if (silent)
+    return LIBUSB_ERROR_TIMEOUT;
+  memset(data, 0, length);
+  return length;
 }
 
 int __wrap_libusb_release_interface(libusb_device_handle *devh,
                                     int interface_number) {
   (void) devh;
   record(OP_RELEASE, interface_number);
+  if (auto_detach)
+    wait_for_camera(5000);
   pump_event_thread();
+  return LIBUSB_SUCCESS;
+}
+
+int __wrap_libusb_set_auto_detach_kernel_driver(libusb_device_handle *devh,
+                                                int enable) {
+  (void) devh;
+  auto_detach = enable;
   return LIBUSB_SUCCESS;
 }
 
@@ -203,6 +254,7 @@ int __wrap_libusb_attach_kernel_driver(libusb_device_handle *devh,
                                        int interface_number) {
   (void) devh;
   record(OP_ATTACH, interface_number);
+  wait_for_camera(5000); /* At least: the driver sends more than one request. */
   pump_event_thread();
   return LIBUSB_SUCCESS;
 }
@@ -210,6 +262,8 @@ int __wrap_libusb_attach_kernel_driver(libusb_device_handle *devh,
 void __wrap_libusb_close(libusb_device_handle *devh) {
   (void) devh;
   record(OP_CLOSE, -1);
+  if (handover != NULL)
+    handover->closed = 1;
 }
 
 void __wrap_libusb_unref_device(libusb_device *dev) {
@@ -548,15 +602,107 @@ static const uvc_reattach_backend_t inert_backend = {
  * out-of-process backstop covers. So a quarantining close must leave the guard
  * ARMED, and a future "tidy-up" that disarms or destroys it here would silently
  * turn a process-lifetime leak back into a permanently wedged camera. */
-static int arm_claimed_interfaces(uvc_device_handle_t *devh) {
+static int arm_with(uvc_device_handle_t *devh, const uvc_reattach_backend_t *backend) {
   int idx;
 
-  uvc_reattach_guard_set_backend(&inert_backend);
+  uvc_reattach_guard_set_backend(backend);
   devh->reattach_guard = uvc_reattach_guard_create(1, 2, 0x1234, 0x5678, 0x0100);
   CHECK(devh->reattach_guard != NULL);
   for (idx = 0; idx < 32; idx++)
     if (devh->claimed & (1u << idx))
       uvc_reattach_guard_arm(devh->reattach_guard, idx);
+  return EXIT_SUCCESS;
+}
+
+static int arm_claimed_interfaces(uvc_device_handle_t *devh) {
+  return arm_with(devh, &inert_backend);
+}
+
+/* These run in the helper process. */
+static int recording_open_device(const struct uvc_reattach_record *guarded) {
+  (void) guarded;
+  return 7;
+}
+
+static int recording_rebind(int fd, uint8_t interface_number) {
+  (void) fd;
+  if (!handover->closed)
+    handover->too_early = 1;
+  handover->interfaces |= 1u << interface_number;
+  return 0;
+}
+
+static void recording_close_device(int fd) {
+  (void) fd;
+  sem_post(&handover->done);
+}
+
+static const uvc_reattach_backend_t recording_backend = {
+  recording_open_device,
+  recording_rebind,
+  recording_close_device
+};
+
+/* Closes a camera that didn't answer the last request of its stop. */
+static int close_unanswered(int answers_nothing, int with_helper) {
+  const uint32_t claimed = (1u << 3) | (1u << 5);
+  uvc_device_handle_t *devh = make_handle_on(claimed, 0x83, 3);
+
+  CHECK(devh != NULL && link_stream(devh, 5) != NULL);
+  if (with_helper) {
+    handover->closed = handover->too_early = 0;
+    handover->interfaces = 0;
+    CHECK(arm_with(devh, &recording_backend) == EXIT_SUCCESS);
+  }
+  devh->unanswered = 1;
+  silent = answers_nothing;
+  auto_detach = 1;
+  waited = 0;
+  close_and_forget(devh);
+  printf("%s, %s helper: closed after %u ms\n",
+         answers_nothing ? "answers nothing" : "answers again",
+         with_helper ? "with" : "without", waited);
+
+  /* Whatever it answers, both go back, the control interface last. */
+  CHECK(count_of(OP_RELEASE) == 2 && index_of_first(OP_RELEASE, 5) >= 0);
+  CHECK(index_of_first(OP_RELEASE, 5) < index_of_first(OP_RELEASE, 3));
+  CHECK(index_of_last(OP_CLOSE) == op_count - 1);
+  return EXIT_SUCCESS;
+}
+
+/* Linux waits 5 s for a camera that answers nothing each time an interface is
+ * reset, and again for each request of a driver that gets it back. The close may
+ * do neither. The helper brings the driver back instead, once the handle is closed. */
+static int check_silent_camera_closes_in_time(void) {
+  int with_helper;
+
+  handover = mmap(NULL, sizeof(*handover), PROT_READ | PROT_WRITE,
+                  MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  CHECK(handover != MAP_FAILED && sem_init(&handover->done, 1, 0) == 0);
+
+  for (with_helper = 0; with_helper <= LIBUVC_REATTACH_GUARD; ++with_helper) {
+    /* It ignored one request only, so it gets the whole cleanup. */
+    CHECK(close_unanswered(0, with_helper) == EXIT_SUCCESS);
+    CHECK(count_of(OP_SETALT) == 2 && count_of(OP_ATTACH) == 2 && waited == 0);
+    CHECK(index_of_first(OP_ATTACH, 5) < index_of_first(OP_RELEASE, 3));
+
+    CHECK(close_unanswered(1, with_helper) == EXIT_SUCCESS);
+    CHECK(count_of(OP_SETALT) == 0);
+    if (with_helper) {
+      struct timespec limit;
+
+      CHECK(count_of(OP_ATTACH) == 0 && waited > 0 && waited <= 1500);
+      CHECK(clock_gettime(CLOCK_REALTIME, &limit) == 0);
+      limit.tv_sec += 20; /* For a hang only: the helper takes milliseconds. */
+      while (sem_timedwait(&handover->done, &limit) != 0)
+        CHECK(errno == EINTR);
+      CHECK(handover->interfaces == ((1u << 3) | (1u << 5)) && !handover->too_early);
+    } else {
+      /* Nobody else would bring the driver back, so the close still does. */
+      CHECK(count_of(OP_ATTACH) == 2);
+      CHECK(index_of_first(OP_ATTACH, 3) > index_of_first(OP_RELEASE, 3));
+    }
+  }
   return EXIT_SUCCESS;
 }
 
@@ -649,6 +795,8 @@ int main(int argc, char **argv) {
     return check_quarantined_handle_stays_armed();
   if (strcmp(argv[2], "linked_stream_released_after_status") == 0)
     return check_linked_stream_released_after_status();
+  if (strcmp(argv[2], "silent_camera_closes_in_time") == 0)
+    return check_silent_camera_closes_in_time();
   if (strcmp(argv[2], "quarantined_status_keeps_linked_stream") == 0)
     return check_quarantined_status_keeps_linked_stream();
   if (strcmp(argv[2], "quarantined_stream_keeps_other_stream") == 0)

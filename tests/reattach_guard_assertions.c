@@ -536,6 +536,29 @@ int __wrap_libusb_set_interface_alt_setting(libusb_device_handle *handle,
   return LIBUSB_SUCCESS;
 }
 
+/* A camera that answers nothing. Only a release after an unanswered stop asks. */
+int __wrap_libusb_control_transfer(libusb_device_handle *handle, uint8_t type,
+                                   uint8_t request, uint16_t value,
+                                   uint16_t index, unsigned char *data,
+                                   uint16_t length, unsigned int timeout) {
+  (void) handle;
+  (void) type;
+  (void) request;
+  (void) value;
+  (void) index;
+  (void) data;
+  (void) length;
+  (void) timeout;
+  return LIBUSB_ERROR_TIMEOUT;
+}
+
+int __wrap_libusb_set_auto_detach_kernel_driver(libusb_device_handle *handle,
+                                                int enable) {
+  (void) handle;
+  (void) enable;
+  return LIBUSB_SUCCESS;
+}
+
 int __wrap_libusb_attach_kernel_driver(libusb_device_handle *handle, int idx) {
   (void) handle;
 
@@ -850,6 +873,20 @@ static int check_owed_after_missing_driver(uvc_device_handle_t *devh) {
 
 /* The helper can be compiled out or fail to start, and what is owed does not depend
  * on it. So these cases exist in both builds and run without it as well. */
+/* The release of a camera that answers nothing leaves its driver to the helper. The
+ * driver is owed until then, so a claim that fails in between hands it back. Without
+ * a helper the release does that itself, and nothing is owed. */
+static int check_owed_after_silent_release(uvc_device_handle_t *devh) {
+  int helper = LIBUVC_REATTACH_GUARD && !helper_fails;
+
+  CHECK(uvc_claim_if(devh, 4) == UVC_SUCCESS);
+  devh->unanswered = 1;
+  CHECK(uvc_release_if(devh, 4) == UVC_SUCCESS && devh->claimed == 0);
+  CHECK(attach_calls == (helper ? 0 : 1) && helper_covers(devh, 1u << 4));
+  CHECK(devh->driver_owed == (helper ? 1u << 4 : 0));
+  return helper ? check_handed_back(devh, 4) : EXIT_SUCCESS;
+}
+
 static int check_with_and_without_helper(int (*check)(uvc_device_handle_t *devh)) {
   static uvc_context_t ctx;
   static uvc_device_t dev;
@@ -952,6 +989,8 @@ int main(int argc, char **argv) {
     return check_with_and_without_helper(check_owed_after_detach_error);
   if (strcmp(argv[2], "driver_owed_after_missing_driver") == 0)
     return check_with_and_without_helper(check_owed_after_missing_driver);
+  if (strcmp(argv[2], "driver_owed_after_silent_release") == 0)
+    return check_with_and_without_helper(check_owed_after_silent_release);
   if (strcmp(argv[2], "failed_reattach_after_failed_claim_stays_armed") == 0)
     return check_failed_reattach_after_failed_claim_stays_armed();
   if (strcmp(argv[2], "detach_failure_leaves_nothing_armed") == 0)

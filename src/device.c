@@ -1268,6 +1268,24 @@ uvc_error_t uvc_claim_if(uvc_device_handle_t *devh, int idx) {
 }
 
 /** @internal
+ * Whether the camera is plugged in but answers nothing.
+ *
+ * Asked only after a stop that got no answer, because a camera can ignore just that
+ * request and answer every other. GET_STATUS changes nothing, and every USB device has
+ * to answer it (USB 2.0, 9.4.5). A refusal is an answer too, and one that is unplugged
+ * costs no time.
+ */
+static int uvc_camera_is_silent(uvc_device_handle_t *devh) {
+  unsigned char status[2];
+
+  return devh->unanswered
+      && libusb_control_transfer(devh->usb_devh,
+          LIBUSB_ENDPOINT_IN | LIBUSB_REQUEST_TYPE_STANDARD | LIBUSB_RECIPIENT_DEVICE,
+          LIBUSB_REQUEST_GET_STATUS, 0, 0, status, sizeof(status),
+          LIBUVC_ANSWER_TIMEOUT_MS) == LIBUSB_ERROR_TIMEOUT;
+}
+
+/** @internal
  * Release a UVC interface.
  * @ingroup device
  *
@@ -1276,6 +1294,7 @@ uvc_error_t uvc_claim_if(uvc_device_handle_t *devh, int idx) {
  */
 uvc_error_t uvc_release_if(uvc_device_handle_t *devh, int idx) {
   int ret = UVC_SUCCESS;
+  int silent, left_to_helper;
 
   UVC_ENTER();
   UVC_DEBUG("releasing interface %d", idx);
@@ -1291,12 +1310,33 @@ uvc_error_t uvc_release_if(uvc_device_handle_t *devh, int idx) {
 
   /* libusb_release_interface *should* reset the alternate setting to the first available,
      but sometimes (e.g. on Darwin) it doesn't. Thus, we do it explicitly here.
-     This is needed to de-initialize certain cameras. */
-  libusb_set_interface_alt_setting(devh->usb_devh, idx, 0);
+     This is needed to de-initialize certain cameras. A camera that answers nothing
+     can't do it, and the call takes no limit: Linux would wait 5 s. */
+  silent = uvc_camera_is_silent(devh);
+  if (!silent)
+    libusb_set_interface_alt_setting(devh->usb_devh, idx, 0);
+
+  /* A driver that gets such a camera back asks it several things, and handing it
+   * back returns only once each of them has timed out. The helper makes the same call
+   * as soon as the handle is closed, so leave it to that. libusb would do it during
+   * the release for a camera from uvc_wrap(). Without a helper nobody else would. */
+  left_to_helper = silent
+      && (uvc_reattach_guard_armed_mask(devh->reattach_guard) & ( 1u << idx ));
+  if (left_to_helper)
+    libusb_set_auto_detach_kernel_driver(devh->usb_devh, 0);
   ret = libusb_release_interface(devh->usb_devh, idx);
 
   if (UVC_SUCCESS == ret) {
     devh->claimed &= ~( 1u << idx );
+
+    if (left_to_helper) {
+      UVC_DEBUG("camera answers nothing: the reattach backstop hands the kernel "
+                "driver of interface %d back", idx);
+      devh->driver_owed |= ( 1u << idx );
+      UVC_EXIT(ret);
+      return ret;
+    }
+
     /* Reattach any kernel drivers that were disabled when we claimed this interface */
     ret = libusb_attach_kernel_driver(devh->usb_devh, idx);
 

@@ -67,13 +67,19 @@ Rules 1 to 4 need a program that is still alive. A killed program runs none of t
 - If the detach worked but the claim failed, `uvc_claim_if()` attaches the driver again
   itself. Nothing else would, because `uvc_release_if()` skips interfaces that aren't in
   `devh->claimed`. If that attach fails, the interface stays registered.
+- If the camera answers nothing, `uvc_release_if()` releases the interface but leaves it registered,
+  and the helper attaches the driver once the handle is closed. Attaching it there would make the close
+  wait for every request of the driver. libusb can attach it during the release as well, so that is
+  turned off first. Without a helper, `uvc_release_if()` attaches the driver itself.
+- A camera counts as answering nothing only if it ignored the stop's request **and** the question
+  that follows. One that ignores a single request still needs its interfaces reset.
 - `uvc_reattach_guard_destroy()` runs from `uvc_free_devh()`, the one place where the camera's
   handle is really freed.
 
 ## Keep a stuck handle claimed and registered
 
 When a transfer doesn't end in time, the library keeps the whole handle, as described in
-[When a camera stops answering](../usb-recovery.md#when-a-camera-stops-answering). The code calls this a
+[When a camera stops answering](../usb-recovery.md#its-transfers-dont-end). The code calls this a
 quarantine. **It must not release or reattach anything in that state:**
 
 - With a stuck status transfer, releasing the control interface causes the problem in rule 1.

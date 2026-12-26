@@ -2885,8 +2885,9 @@ uvc_error_t uvc_stream_stop(uvc_stream_handle_t *strmh) {
       int cleared = libusb_control_transfer(strmh->devh->usb_devh,
           LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_STANDARD | LIBUSB_RECIPIENT_ENDPOINT,
           LIBUSB_REQUEST_CLEAR_FEATURE, 0 /* ENDPOINT_HALT */, endpoint, NULL, 0,
-          LIBUVC_CLEAR_HALT_TIMEOUT_MS);
-      if (cleared != LIBUSB_ERROR_TIMEOUT)
+          LIBUVC_ANSWER_TIMEOUT_MS);
+      strmh->devh->unanswered = cleared == LIBUSB_ERROR_TIMEOUT;
+      if (!strmh->devh->unanswered)
         cleared = libusb_clear_halt(strmh->devh->usb_devh, endpoint);
       if (cleared != LIBUSB_SUCCESS)
         UVC_DEBUG("clearing the endpoint's halt failed: %d", cleared);
