@@ -80,8 +80,14 @@ request of a stop, `uvc_close()` asks it once more for each part of the camera, 
 If no answer comes, it releases the camera without the requests that would wait five seconds each.
 
 The kernel driver asks the camera several things when it gets it back, and it waits for each answer too.
-The helper does that part, so your program doesn't wait for it. If you open the same camera again
-right away, that can wait until the driver is done.
+The helper does that part, so your program doesn't wait for it. The [limits of the helper](#limits) apply
+here too, although your program is still running.
+
+Until the driver is done, the system lets nobody else open that camera. If it stays silent, that can take
+half a minute. Opening it again waits for that long, and so can a search for **another** camera:
+`uvc_find_device()`, `uvc_find_devices()` and `uvc_get_device_descriptor()` open cameras to read their
+names and serial numbers. `uvc_get_device_list()` opens none. If you know the bus number and address of
+the camera you want, pick it from that list.
 
 If no helper is running, for example because it was killed, the library attaches the driver itself. The
 close then takes as long as the driver does. A camera that sends isochronous video isn't asked, so

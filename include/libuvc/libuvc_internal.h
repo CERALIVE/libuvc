@@ -282,8 +282,8 @@ typedef struct uvc_device_info {
 
 /* Bound the wait for an answer to two small requests. The same stop asks a bulk
  * camera to clear its endpoint's halt. If no answer comes, a release asks whether the
- * camera answers at all. USB 2.0 (9.2.6.4) gives a device 50 ms for such a request;
- * the default is ten times that.
+ * camera answers at all. USB 2.0 (9.2.6.4) gives a device 50 ms for the first request
+ * and 500 ms to begin its answer to the second.
  */
 #ifndef LIBUVC_ANSWER_TIMEOUT_MS
 #define LIBUVC_ANSWER_TIMEOUT_MS 500
