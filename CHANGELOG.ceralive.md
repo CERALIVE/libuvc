@@ -193,8 +193,9 @@ The Pocket 3, on 25 December 2026, filming noise or a video on a screen:
 - It was started and stopped 20 times with flat memory use. That was with a memory setting of the
   program that isn't the one it ships with.
 - After being unplugged and plugged in again, its picture came back.
-- The last picture before a size change or Stop is often cut off at the bottom. An older version
-  of the library shows the same.
+- In the recordings, the last picture before a size change or Stop was often cut off at the
+  bottom. The test recorder did that, because it drops the last two seconds. In a later test
+  with simulated cameras, the library did not cut it.
 
 An earlier test at 1920x1080 and 30 frames per second ran for 10 minutes without stalling.
 
