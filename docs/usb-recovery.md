@@ -77,7 +77,8 @@ The library still tries to give the camera back after a normal close and after a
 
 If a bulk camera doesn't answer the last
 request of a stop, `uvc_close()` asks it once more for each part of the camera, for half a second at most.
-If no answer comes, it releases the camera without the requests that would wait five seconds each.
+If no answer comes, it releases the camera without the requests that would wait five seconds each. It does
+the same if a camera of any kind didn't answer the last request of its setup.
 
 The kernel driver asks the camera several things when it gets it back, and it waits for each answer too.
 The helper does that part, so your program doesn't wait for it. The [limits of the helper](#limits) apply
@@ -90,8 +91,8 @@ names and serial numbers. `uvc_get_device_list()` opens none. If you know the bu
 the camera you want, pick it from that list.
 
 If no helper is running, for example because it was killed, the library attaches the driver itself. The
-close then takes as long as the driver does. A camera that sends isochronous video isn't asked, so
-closing it can still take longer.
+close then takes as long as the driver does. A camera that sends isochronous video isn't asked after a
+stop, so closing it can still take longer.
 
 ### Its transfers don't end
 

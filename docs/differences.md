@@ -74,9 +74,19 @@ and no physical camera has been qualified with this version yet
   setup requests, and goes on.
 - **This fork:** returns the error from the claim, such as `UVC_ERROR_BUSY`, and from the two
   requests that propose a mode and read the answer. The request for the camera's maximum values is
-  optional, and its failure is ignored. An empty answer counts as no objection.
+  optional, and its failure is ignored unless the camera answers nothing at all. An empty answer counts
+  as no objection.
 - **For live streaming:** your program can say that another program holds the camera, instead of
   failing later with a less useful error.
+
+### A camera that doesn't answer its setup
+
+- **Upstream:** waits for the answer to each setup request without a limit.
+- **This fork:** waits five seconds at most for each, as Linux does, and returns
+  `UVC_ERROR_TIMEOUT`. `uvc_get_ctrl()` and `uvc_get_ctrl_len()` have the same limit. The functions for a
+  single camera control, such as `uvc_set_zoom_abs()`, have none.
+- **For live streaming:** a start on a camera that hangs fails, so your program can go back to another
+  camera or try again.
 
 ### Payload limit that you set
 

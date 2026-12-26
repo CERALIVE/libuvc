@@ -382,7 +382,7 @@ if(BUILD_TESTING)
       probe_size_lengths probe_size_answers probe_size_short probe_size_max
       interface_fallback exact_interval exact_refusal exact_competing exact_readback
       exact_set_error exact_get_error integer_rates integer_refusal
-      null_format_id format_ids still_interface still_interface_host_sizes)
+      null_format_id format_ids still_interface still_interface_host_sizes answer_time)
     add_test(NAME libuvc.negotiation.${case_name}
       COMMAND uvc_negotiation_assertions --case ${case_name})
   endforeach()
@@ -512,7 +512,7 @@ if(BUILD_TESTING)
     endforeach()
   endif()
 
-  foreach(case_name power_mode short_transfer)
+  foreach(case_name power_mode short_transfer answer_time)
     add_test(NAME libuvc.control.${case_name}
       COMMAND uvc_control_assertions --case ${case_name})
   endforeach()

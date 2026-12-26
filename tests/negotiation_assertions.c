@@ -50,6 +50,7 @@ enum mock_mode {
   MOCK_SUCCESS,
   MOCK_SET_ERROR,
   MOCK_GET_ERROR,
+  MOCK_IGNORES_MAX,
   MOCK_STILL_CAMERA_SIZES,
   MOCK_STILL_HOST_SIZES
 };
@@ -67,6 +68,11 @@ static int cur_result, expected_length, selector;
 static unsigned char sent[48];
 static uint8_t last_hint;
 static int detaches, claims, attaches, claim_result;
+/* How long the camera takes for each answer. */
+#define NEVER 0xffffffffu
+static unsigned answer_ms, waited_ms;
+static int unlimited; /* requests that would wait for good */
+static int asked;     /* whether the camera answers at all */
 
 /* What GET_CUR answers: the request, or the request with one thing changed. */
 enum answer {
@@ -105,13 +111,26 @@ int __wrap_libusb_control_transfer(libusb_device_handle *device_handle,
     uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
     unsigned char *data, uint16_t length, unsigned int timeout) {
   (void) device_handle;
-  (void) timeout;
+  if (request_type == LIBUSB_ENDPOINT_IN && request == LIBUSB_REQUEST_GET_STATUS) {
+    unexpected_call |= value || index || length != 2 || !timeout || timeout > 500;
+    ++asked;
+    if (answer_ms != NEVER)
+      return length;
+    waited_ms += timeout;
+    return LIBUSB_ERROR_TIMEOUT;
+  }
   call_count++;
   if (value != (selector << 8) || index != 2 || length != expected_length) {
     fprintf(stderr, "request=%#x interface=%u selector=%u length=%u expected=%d\n",
             request, index, value >> 8, length, expected_length);
     unexpected_call = 1;
     return LIBUSB_ERROR_INVALID_PARAM;
+  }
+  unlimited += !timeout;
+  if (answer_ms == NEVER || (timeout && answer_ms >= timeout)
+      || (mode == MOCK_IGNORES_MAX && request == UVC_GET_MAX)) {
+    waited_ms += timeout;
+    return LIBUSB_ERROR_TIMEOUT;
   }
   if (mode == MOCK_STILL_CAMERA_SIZES || mode == MOCK_STILL_HOST_SIZES) {
     if (request == UVC_SET_CUR) {
@@ -207,6 +226,8 @@ static void reset_mock(enum mock_mode selected_mode) {
   last_hint = 0;
   detaches = claims = attaches = claim_result = 0;
   answer = ECHO;
+  answer_ms = waited_ms = 0;
+  unlimited = asked = 0;
 }
 
 static void make_graph(uvc_device_handle_t *devh, uvc_device_info_t *info,
@@ -272,6 +293,105 @@ static int check_still_interface(enum mock_mode sizes) {
   CHECK(DW_TO_UINT32(sent + 7) == 3072);
   CHECK(sent[0] == 4 && sent[1] == 3);
   CHECK(!unexpected_call && call_count == 4 && request.bInterfaceNumber == 2);
+  return EXIT_SUCCESS;
+}
+
+/* Every way to set up a stream or a still picture, on a camera that takes its time
+ * for each answer. Up to 5 s changes nothing, as on Linux. One that never answers
+ * fails the setup, and its release is told. */
+static int check_answer_time(void) {
+  static const unsigned times[] = {0, 4900, NEVER};
+  static const char *const ways[] = {"rate", "interval", "probe", "still picture"};
+  /* A stream's first request is the optional GET_MAX. Without an answer the camera is
+   * asked, for half a second at most, whether it answers at all. If it had to miss the
+   * next request as well, a program that gives a start 5 s to end would give up. */
+  static const struct { int calls, asked; unsigned waited_ms; } silent[] = {
+    {1, 1, 5500}, {1, 1, 5500}, {1, 0, 5000}, {2, 0, 10000}
+  };
+  uvc_still_frame_res_t size = {.bResolutionIndex = 3, .wWidth = 1280, .wHeight = 720};
+  uvc_still_frame_desc_t still = {.imageSizePatterns = &size};
+  int way;
+  size_t i;
+
+  for (way = 0; way < 4; ++way) {
+    uvc_stream_ctrl_t fast;
+    unsigned char fast_sent[sizeof(sent)];
+    int fast_calls = 0;
+
+    for (i = 0; i < sizeof(times) / sizeof(times[0]); ++i) {
+      uvc_device_handle_t devh;
+      uvc_device_info_t info;
+      uvc_streaming_interface_t stream_if;
+      uvc_format_desc_t formats[2];
+      uvc_frame_desc_t frames[2];
+      uvc_still_ctrl_t picture = {0};
+      uvc_stream_ctrl_t ctrl;
+      uvc_error_t result;
+
+      memset(&ctrl, 0, sizeof(ctrl));
+      ctrl.bInterfaceNumber = 2;
+      ctrl.bFormatIndex = 4;
+      ctrl.bFrameIndex = 1;
+      ctrl.dwFrameInterval = 333333;
+      reset_mock(way == 3 ? MOCK_STILL_CAMERA_SIZES : MOCK_SUCCESS);
+      make_graph(&devh, &info, &stream_if, formats, frames);
+      cur_payload = max_payload = 3072;
+      answer_ms = times[i];
+      if (way == 0) {
+        result = uvc_get_stream_ctrl_format_size(&devh, &ctrl, UVC_FRAME_FORMAT_H264,
+                                                 1920, 1080, 30);
+      } else if (way == 1) {
+        result = uvc_get_stream_ctrl_format_size_interval(&devh, &ctrl,
+            UVC_FRAME_FORMAT_H264, 1920, 1080, 333333);
+      } else if (way == 2) {
+        result = uvc_probe_stream_ctrl(&devh, &ctrl);
+      } else {
+        expected_length = 11;
+        selector = UVC_VS_STILL_PROBE_CONTROL;
+        stream_if.bStillCaptureMethod = 2;
+        formats[0].still_frame_desc = &still;
+        result = uvc_get_still_ctrl_format_size(&devh, &ctrl, &picture, 1280, 720);
+      }
+      printf("%s, answers after %u ms: result=%d requests=%d waited=%u ms\n", ways[way],
+             answer_ms, result, call_count, waited_ms);
+      CHECK(!unexpected_call && !unlimited);
+      if (answer_ms == NEVER) {
+        CHECK(result == UVC_ERROR_TIMEOUT && call_count == silent[way].calls);
+        CHECK(asked == silent[way].asked && waited_ms == silent[way].waited_ms);
+        CHECK(devh.unanswered);
+        continue;
+      }
+      CHECK(result == UVC_SUCCESS && !waited_ms && !asked && !devh.unanswered);
+      if (i == 0) {
+        fast = ctrl;
+        memcpy(fast_sent, sent, sizeof(sent));
+        fast_calls = call_count;
+      }
+      CHECK(call_count == fast_calls && !memcmp(sent, fast_sent, sizeof(sent)));
+      CHECK(!memcmp(&ctrl, &fast, sizeof(ctrl)));
+    }
+  }
+
+  /* One that ignores nothing but GET_MAX is set up all the same. */
+  for (way = 0; way < 2; ++way) {
+    uvc_device_handle_t devh;
+    uvc_device_info_t info;
+    uvc_streaming_interface_t stream_if;
+    uvc_format_desc_t formats[2];
+    uvc_frame_desc_t frames[2];
+    uvc_stream_ctrl_t ctrl = {0};
+
+    reset_mock(MOCK_IGNORES_MAX);
+    make_graph(&devh, &info, &stream_if, formats, frames);
+    cur_payload = 3072;
+    CHECK((way ? uvc_get_stream_ctrl_format_size_interval(&devh, &ctrl,
+                     UVC_FRAME_FORMAT_H264, 1920, 1080, 333333)
+               : uvc_get_stream_ctrl_format_size(&devh, &ctrl, UVC_FRAME_FORMAT_H264,
+                                                 1920, 1080, 30)) == UVC_SUCCESS);
+    CHECK(!unexpected_call && !unlimited && call_count == 3 && asked == 1);
+    CHECK(waited_ms == 5000 && !devh.unanswered);
+    CHECK(ctrl.bFormatIndex == 4 && ctrl.dwMaxPayloadTransferSize == 3072);
+  }
   return EXIT_SUCCESS;
 }
 
@@ -1018,6 +1138,8 @@ int main(int argc, char **argv) {
   int rows;
 
   CHECK(argc == 3 && strcmp(argv[1], "--case") == 0);
+  if (!strcmp(argv[2], "answer_time"))
+    return check_answer_time();
   if (!strcmp(argv[2], "probe_size_lengths"))
     return check_probe_lengths();
   if (!strcmp(argv[2], "probe_size_answers"))

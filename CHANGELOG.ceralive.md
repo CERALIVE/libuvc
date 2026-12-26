@@ -33,6 +33,15 @@ upstream change behaves differently here. For the upstream history, see
 - A camera that ignores a single request is closed as before. So is one that sends isochronous video,
   and closing that can still take longer if it answers nothing.
 - A camera that answers gets the same request twice at each stop.
+- **Setting up a stream on a camera that answers nothing now fails instead of waiting for good.** Each
+  request that sets up a stream or a still picture waits five seconds at most, as on Linux. So do
+  `uvc_get_ctrl()` and `uvc_get_ctrl_len()`. The error is `UVC_ERROR_TIMEOUT`. Closing the camera
+  after a failed setup is as short as after a stop.
+- The first request of a stream's setup is optional. If it gets no answer in time, the library asks the
+  camera whether it answers at all, and gives up at once if not.
+- A camera that needs more than five seconds for one of these answers can't be set up any more. None is
+  known.
+- Functions for a single camera control, such as `uvc_set_zoom_abs()`, still wait without a limit.
 - All of this was tested with simulated cameras only.
 
 ## ceralive-v0.0.10.2
