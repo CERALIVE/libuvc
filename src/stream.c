@@ -2792,6 +2792,9 @@ void uvc_stop_streaming(uvc_device_handle_t *devh) {
  *
  * Stops stream, ends threads and cancels pollers
  *
+ * @note If you passed your own USB context to uvc_init(), this may handle its
+ * events, so callbacks of that context can run on the calling thread.
+ *
  * @param devh UVC device
  */
 uvc_error_t uvc_stream_stop(uvc_stream_handle_t *strmh) {
@@ -2875,9 +2878,18 @@ uvc_error_t uvc_stream_stop(uvc_stream_handle_t *strmh) {
     const struct libusb_interface *interface = _uvc_find_usb_interface(
         strmh->devh->info->config, strmh->stream_if->bInterfaceNumber);
     if (interface && interface->num_altsetting == 1) {
-      int cleared = libusb_clear_halt(strmh->devh->usb_devh, strmh->stream_if->bEndpointAddress);
+      uint8_t endpoint = strmh->stream_if->bEndpointAddress;
+      /* libusb_clear_halt() waits for the camera as long as the system does, 5 s on
+       * Linux, and takes no limit. So the same request goes out with one first. The call
+       * is still needed after it: it also resets the host's side of the endpoint. */
+      int cleared = libusb_control_transfer(strmh->devh->usb_devh,
+          LIBUSB_ENDPOINT_OUT | LIBUSB_REQUEST_TYPE_STANDARD | LIBUSB_RECIPIENT_ENDPOINT,
+          LIBUSB_REQUEST_CLEAR_FEATURE, 0 /* ENDPOINT_HALT */, endpoint, NULL, 0,
+          LIBUVC_CLEAR_HALT_TIMEOUT_MS);
+      if (cleared != LIBUSB_ERROR_TIMEOUT)
+        cleared = libusb_clear_halt(strmh->devh->usb_devh, endpoint);
       if (cleared != LIBUSB_SUCCESS)
-        UVC_DEBUG("libusb_clear_halt failed: %d", cleared);
+        UVC_DEBUG("clearing the endpoint's halt failed: %d", cleared);
       else
         strmh->commit_next = 1;
     }

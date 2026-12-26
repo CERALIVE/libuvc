@@ -464,10 +464,14 @@ static int probing; /* The camera answers probes: payload 16, no size limit. */
 static int commits, commit_result; /* A result other than 0 refuses them. */
 static uint8_t committed[26]; /* The last one. */
 static int submits_at_commit;
+static int ask_halt(libusb_device_handle *h, uint16_t value, uint16_t endpoint,
+                    uint16_t length, unsigned int timeout);
 
 int __wrap_libusb_control_transfer(libusb_device_handle *h, uint8_t type,
     uint8_t request, uint16_t value, uint16_t index, unsigned char *data,
     uint16_t length, unsigned int timeout) {
+  if (type == LIBUSB_RECIPIENT_ENDPOINT && request == LIBUSB_REQUEST_CLEAR_FEATURE)
+    return ask_halt(h, value, index, length, timeout);
   if (probing && value == (UVC_VS_PROBE_CONTROL << 8)) {
     static uint8_t chosen[2]; /* format and frame */
     CHECK(index == ctrl.bInterfaceNumber && length == 26);
@@ -558,16 +562,38 @@ static uint32_t also_held; /* claims that outlive the one being released */
  * request in flight then, and the interface has to be ours still. A stop
  * that still held cb_mutex would block here, and the event thread with it. */
 static int halts, halt_result;
-int __wrap_libusb_clear_halt(libusb_device_handle *h, unsigned char endpoint) {
-  if (also_held) /* Another camera's stream; ours goes on. */
-    return 0;
+static int unanswered;  /* The camera is plugged in but ignores the request. */
+static unsigned waited; /* for its answer, in milliseconds */
+static void check_stopped(libusb_device_handle *h, unsigned endpoint) {
   uvc_stream_handle_t *s = dev.streams;
   CHECK(h == dev.usb_devh && s && endpoint == s->stream_if->bEndpointAddress);
   CHECK(!s->running && !transfers && (dev.claimed & 1u << s->stream_if->bInterfaceNumber));
   CHECK(!__real_pthread_mutex_lock(&s->cb_mutex));
   CHECK(!__real_pthread_mutex_unlock(&s->cb_mutex));
+}
+
+/* The request on its own, where the caller limits the wait. */
+static int ask_halt(libusb_device_handle *h, uint16_t value, uint16_t endpoint,
+                    uint16_t length, unsigned int timeout) {
+  if (also_held) /* Another camera's stream; ours goes on. */
+    return 0;
+  check_stopped(h, endpoint);
+  CHECK(!value && !length && timeout); /* 0 would wait for good. */
+  if (!unanswered)
+    return halt_result;
+  waited += timeout;
+  return LIBUSB_ERROR_TIMEOUT;
+}
+
+int __wrap_libusb_clear_halt(libusb_device_handle *h, unsigned char endpoint) {
+  if (also_held)
+    return 0;
+  check_stopped(h, endpoint);
   ++halts;
-  return halt_result;
+  if (!unanswered)
+    return halt_result;
+  waited += 5000; /* Linux waits that long, and no caller can shorten it. */
+  return LIBUSB_ERROR_TIMEOUT;
 }
 
 int __wrap_libusb_attach_kernel_driver(libusb_device_handle *h, int i) {
@@ -5889,6 +5915,19 @@ static void stop_request(int iso) {
     close_stream(s);
     CHECK(releases == released + 1);
   }
+
+  /* One that is plugged in but ignores it holds the stop up for a second at most,
+   * and is released as well. */
+  int released = releases;
+  unanswered = 1;
+  s = start_stream(iso);
+  stop_as_cancelled(s);
+  printf("%s stop waited %u ms for a camera that ignores the clear\n", iso ? "ISO" : "bulk", waited);
+  CHECK(iso ? !waited : waited && waited <= 1000);
+  CHECK(halts == sent * stops);
+  close_stream(s);
+  CHECK(releases == released + 1);
+  unanswered = 0;
 }
 
 /* Clearing the halt can end the stream on the camera's side, so the next start

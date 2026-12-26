@@ -17,6 +17,15 @@ upstream change behaves differently here. For the upstream history, see
 - **License:** BSD-3-Clause, preserved verbatim (`LICENSE.txt`). CeraLive
   additions are also BSD-3-Clause.
 
+## Unreleased
+
+- **A camera that is plugged in but no longer answers doesn't hold a stop up for five seconds
+  more.** Since `ceralive-v0.0.10.1`, a stop clears the halt state of a bulk camera's video
+  endpoint, and on Linux that call waits up to five seconds for an answer. The library now asks
+  with a limit of half a second first, and leaves the call out if no answer comes.
+- A camera that answers gets the same request twice at each stop. This was tested with simulated
+  cameras only.
+
 ## ceralive-v0.0.10.2
 
 - **Some bulk cameras now also stream again when a program stops a stream and starts it on the
