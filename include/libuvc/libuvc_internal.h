@@ -280,6 +280,14 @@ typedef struct uvc_device_info {
 #define LIBUVC_STREAM_STOP_TIMEOUT_ATTEMPTS 5
 #endif
 
+/* Bound the same stop's wait for a bulk camera to clear its endpoint's halt.
+ * USB 2.0 (9.2.6.4) gives a device 50 ms for such a request; the default is ten
+ * times that.
+ */
+#ifndef LIBUVC_CLEAR_HALT_TIMEOUT_MS
+#define LIBUVC_CLEAR_HALT_TIMEOUT_MS 500
+#endif
+
 /* Bound uvc_close()'s wait for the VideoControl status interrupt transfer to come
  * back after it is cancelled, mirroring the stream-stop bound above: a wedged
  * event thread must not hang the caller. The endpoint's bInterval is typically
