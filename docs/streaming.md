@@ -153,12 +153,17 @@ next start. A camera that is still plugged in but doesn't answer this request ca
 up to half a second more. The library then gives up on clearing the halt. An unplugged one doesn't
 delay the stop.
 
+After such a stop, closing the camera first asks whether it still answers anything, for half a second at
+most for each part of the camera. If it does, it is closed as usual. If not, the library leaves out the
+requests that would wait five seconds each, and the [helper process](usb-recovery.md#the-helper-process)
+gives the camera back to the system.
+
 A stop also waits for a callback that is still running, **without a time limit**. A blocked callback
 keeps the stop from returning.
 
-After such a timeout, closing keeps some memory until your program ends, because USB may
+After `UVC_ERROR_TIMEOUT`, closing keeps some memory until your program ends, because USB may
 still write to it. The camera also stays with your program until then. See
-[USB recovery](usb-recovery.md#when-a-camera-stops-answering).
+[USB recovery](usb-recovery.md#its-transfers-dont-end).
 
 Don't use a handle after closing it, and make sure that no thread still polls a stream when
 you close it.

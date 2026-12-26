@@ -280,12 +280,13 @@ typedef struct uvc_device_info {
 #define LIBUVC_STREAM_STOP_TIMEOUT_ATTEMPTS 5
 #endif
 
-/* Bound the same stop's wait for a bulk camera to clear its endpoint's halt.
- * USB 2.0 (9.2.6.4) gives a device 50 ms for such a request; the default is ten
- * times that.
+/* Bound the wait for an answer to two small requests. The same stop asks a bulk
+ * camera to clear its endpoint's halt. If no answer comes, a release asks whether the
+ * camera answers at all. USB 2.0 (9.2.6.4) gives a device 50 ms for the first request
+ * and 500 ms to begin its answer to the second.
  */
-#ifndef LIBUVC_CLEAR_HALT_TIMEOUT_MS
-#define LIBUVC_CLEAR_HALT_TIMEOUT_MS 500
+#ifndef LIBUVC_ANSWER_TIMEOUT_MS
+#define LIBUVC_ANSWER_TIMEOUT_MS 500
 #endif
 
 /* Bound uvc_close()'s wait for the VideoControl status interrupt transfer to come
@@ -437,6 +438,9 @@ struct uvc_device_handle {
    * back: it detached the driver, or a release could not reattach it. Not read
    * from the reattach guard, which can be compiled out or fail to start. */
   uint32_t driver_owed;
+  /** The last stop of a bulk stream got no answer in time. uvc_release_if() then
+   * finds out whether the camera ignored that request only or answers nothing. */
+  uint8_t unanswered;
   /** Requested number of USB transfer buffers for the NEXT stream start.
    * 0 = use the library default (LIBUVC_NUM_TRANSFER_BUFS). A non-zero value is
    * clamped to [2, 100] by uvc_set_transfer_buffers() and latched at

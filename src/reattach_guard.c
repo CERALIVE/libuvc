@@ -336,6 +336,25 @@ uint32_t uvc_reattach_guard_armed_mask(const uvc_reattach_guard_t *guard) {
   return guard->record->armed;
 }
 
+int uvc_reattach_guard_will_rebind(const uvc_reattach_guard_t *guard,
+                                   int interface_number) {
+  struct pollfd helper;
+  int ready;
+
+  if (interface_number < 0 || interface_number >= UVC_REATTACH_MAX_INTERFACES
+      || !(uvc_reattach_guard_armed_mask(guard) & (1u << interface_number)))
+    return 0;
+
+  /* Only the helper holds the pipe's read end. Without one, the kernel reports an
+   * error on our end at once. */
+  helper.fd = guard->notify_fd;
+  helper.events = 0;
+  do {
+    ready = poll(&helper, 1, 0);
+  } while (ready < 0 && errno == EINTR);
+  return ready == 0;
+}
+
 void uvc_reattach_guard_destroy(uvc_reattach_guard_t *guard) {
   if (guard == NULL)
     return;
@@ -375,6 +394,13 @@ void uvc_reattach_guard_disarm(uvc_reattach_guard_t *guard,
 
 uint32_t uvc_reattach_guard_armed_mask(const uvc_reattach_guard_t *guard) {
   (void) guard;
+  return 0;
+}
+
+int uvc_reattach_guard_will_rebind(const uvc_reattach_guard_t *guard,
+                                   int interface_number) {
+  (void) guard;
+  (void) interface_number;
   return 0;
 }
 

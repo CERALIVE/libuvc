@@ -464,14 +464,33 @@ static int probing; /* The camera answers probes: payload 16, no size limit. */
 static int commits, commit_result; /* A result other than 0 refuses them. */
 static uint8_t committed[26]; /* The last one. */
 static int submits_at_commit;
+/* What a camera that is still plugged in ignores. */
+static enum { NOTHING, CLEAR, EVERYTHING } unanswered;
+static unsigned waited; /* for its answers, in milliseconds */
+static int asked;       /* whether it answers at all */
 static int ask_halt(libusb_device_handle *h, uint16_t value, uint16_t endpoint,
                     uint16_t length, unsigned int timeout);
+
+/* Harmless for any camera, and every USB device has to answer it. */
+static int ask_status(libusb_device_handle *h, uint16_t value, uint16_t index,
+                      unsigned char *data, uint16_t length, unsigned int timeout) {
+  CHECK(h == dev.usb_devh && !value && !index && length == 2 && timeout);
+  ++asked;
+  if (unanswered == EVERYTHING) {
+    waited += timeout;
+    return LIBUSB_ERROR_TIMEOUT;
+  }
+  memset(data, 0, length);
+  return length;
+}
 
 int __wrap_libusb_control_transfer(libusb_device_handle *h, uint8_t type,
     uint8_t request, uint16_t value, uint16_t index, unsigned char *data,
     uint16_t length, unsigned int timeout) {
   if (type == LIBUSB_RECIPIENT_ENDPOINT && request == LIBUSB_REQUEST_CLEAR_FEATURE)
     return ask_halt(h, value, index, length, timeout);
+  if (type == LIBUSB_ENDPOINT_IN && request == LIBUSB_REQUEST_GET_STATUS)
+    return ask_status(h, value, index, data, length, timeout);
   if (probing && value == (UVC_VS_PROBE_CONTROL << 8)) {
     static uint8_t chosen[2]; /* format and frame */
     CHECK(index == ctrl.bInterfaceNumber && length == 26);
@@ -522,6 +541,10 @@ int __wrap_libusb_set_interface_alt_setting(libusb_device_handle *h, int i, int 
     return 0;
   CHECK(h == dev.usb_devh && i == ctrl.bInterfaceNumber);
   alt = a;
+  if (unanswered == EVERYTHING) {
+    waited += 5000; /* As for the clear below. */
+    return LIBUSB_ERROR_OTHER;
+  }
   return 0;
 }
 
@@ -562,8 +585,6 @@ static uint32_t also_held; /* claims that outlive the one being released */
  * request in flight then, and the interface has to be ours still. A stop
  * that still held cb_mutex would block here, and the event thread with it. */
 static int halts, halt_result;
-static int unanswered;  /* The camera is plugged in but ignores the request. */
-static unsigned waited; /* for its answer, in milliseconds */
 static void check_stopped(libusb_device_handle *h, unsigned endpoint) {
   uvc_stream_handle_t *s = dev.streams;
   CHECK(h == dev.usb_devh && s && endpoint == s->stream_if->bEndpointAddress);
@@ -5917,17 +5938,37 @@ static void stop_request(int iso) {
   }
 
   /* One that is plugged in but ignores it holds the stop up for a second at most,
-   * and is released as well. */
-  int released = releases;
-  unanswered = 1;
+   * and is released as well. If it ignores everything, the release doesn't reset the
+   * interface, which would hold it up for 5 s. If it answers something, it does.
+   * An isochronous stop asks nothing, so its release can't know. */
+  for (int ignored = CLEAR; ignored <= (iso ? CLEAR : EVERYTHING); ++ignored) {
+    int released = releases;
+    unanswered = ignored;
+    waited = 0;
+    s = start_stream(iso);
+    stop_as_cancelled(s);
+    printf("%s stop waited %u ms for a camera that ignores %s\n", iso ? "ISO" : "bulk",
+           waited, ignored == CLEAR ? "the clear" : "everything");
+    CHECK(iso ? !waited : waited && waited <= 1000);
+    CHECK(halts == sent * stops);
+    alt = -1;
+    attaches = 0;
+    uvc_stream_close(s);
+    printf("%u ms once it was closed\n", waited);
+    CHECK(waited <= 2000);
+    CHECK(alt == (ignored == CLEAR ? 0 : -1));
+    CHECK(releases == released + 1 && attaches == 1);
+    CHECK(!dev.streams && !dev.has_quarantined_stream && !dev.claimed && !buffers);
+    unanswered = NOTHING;
+  }
+
+  /* It is only asked again after a stop that it didn't answer. */
+  waited = 0;
+  asked = 0;
   s = start_stream(iso);
   stop_as_cancelled(s);
-  printf("%s stop waited %u ms for a camera that ignores the clear\n", iso ? "ISO" : "bulk", waited);
-  CHECK(iso ? !waited : waited && waited <= 1000);
-  CHECK(halts == sent * stops);
   close_stream(s);
-  CHECK(releases == released + 1);
-  unanswered = 0;
+  CHECK(!waited && !asked);
 }
 
 /* Clearing the halt can end the stream on the camera's side, so the next start

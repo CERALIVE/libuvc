@@ -315,7 +315,7 @@ if(BUILD_TESTING)
       PROPERTY LINK_FLAGS " -Wl,--wrap=${seam}")
   endforeach()
   set_property(TARGET uvc_teardown_assertions APPEND_STRING
-    PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_submit_transfer -Wl,--wrap=libusb_cancel_transfer -Wl,--wrap=libusb_release_interface -Wl,--wrap=libusb_attach_kernel_driver -Wl,--wrap=libusb_set_interface_alt_setting -Wl,--wrap=libusb_close -Wl,--wrap=libusb_unref_device -Wl,--wrap=libusb_handle_events_timeout_completed -Wl,--wrap=nanosleep")
+    PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_control_transfer -Wl,--wrap=libusb_set_auto_detach_kernel_driver -Wl,--wrap=libusb_submit_transfer -Wl,--wrap=libusb_cancel_transfer -Wl,--wrap=libusb_release_interface -Wl,--wrap=libusb_attach_kernel_driver -Wl,--wrap=libusb_set_interface_alt_setting -Wl,--wrap=libusb_close -Wl,--wrap=libusb_unref_device -Wl,--wrap=libusb_handle_events_timeout_completed -Wl,--wrap=nanosleep")
   # nanosleep is deliberately NOT wrapped here: the race case needs uvc_close()'s
   # bounded drain to really sleep so the event thread really interleaves with it.
   set_property(TARGET uvc_status_race_assertions APPEND_STRING
@@ -434,7 +434,8 @@ if(BUILD_TESTING)
       high_index_interfaces_released
       cancel_not_found_still_drains
       undeliverable_status_xfer_quarantines
-      linked_stream_released_after_status)
+      linked_stream_released_after_status
+      silent_camera_closes_in_time)
     add_test(NAME libuvc.teardown.${case_name}
       COMMAND uvc_teardown_assertions --case ${case_name})
   endforeach()
@@ -443,11 +444,12 @@ if(BUILD_TESTING)
     PROPERTIES TIMEOUT 5)
 
   set_property(TARGET uvc_reattach_guard_assertions APPEND_STRING
-    PROPERTY LINK_FLAGS " -Wl,--wrap=pipe2 -Wl,--wrap=ioctl -Wl,--wrap=libusb_detach_kernel_driver -Wl,--wrap=libusb_claim_interface -Wl,--wrap=libusb_release_interface -Wl,--wrap=libusb_set_interface_alt_setting -Wl,--wrap=libusb_attach_kernel_driver -Wl,--wrap=libusb_get_device_descriptor -Wl,--wrap=libusb_get_bus_number -Wl,--wrap=libusb_get_device_address")
+    PROPERTY LINK_FLAGS " -Wl,--wrap=pipe2 -Wl,--wrap=ioctl -Wl,--wrap=setsid -Wl,--wrap=syscall -Wl,--wrap=libusb_control_transfer -Wl,--wrap=libusb_set_auto_detach_kernel_driver -Wl,--wrap=libusb_detach_kernel_driver -Wl,--wrap=libusb_claim_interface -Wl,--wrap=libusb_release_interface -Wl,--wrap=libusb_set_interface_alt_setting -Wl,--wrap=libusb_attach_kernel_driver -Wl,--wrap=libusb_get_device_descriptor -Wl,--wrap=libusb_get_bus_number -Wl,--wrap=libusb_get_device_address")
   # What a claim still owes the kernel does not depend on the backstop.
   foreach(case_name
       driver_owed_after_detach_error
-      driver_owed_after_missing_driver)
+      driver_owed_after_missing_driver
+      driver_owed_after_silent_release)
     add_test(NAME libuvc.claim.${case_name}
       COMMAND uvc_reattach_guard_assertions --case ${case_name})
   endforeach()
@@ -478,7 +480,8 @@ if(BUILD_TESTING)
         claim_failure_without_detach_not_supported
         claim_failure_without_detach_after_failed_reattach
         failed_reattach_after_failed_claim_stays_armed
-        detach_failure_leaves_nothing_armed)
+        detach_failure_leaves_nothing_armed
+        dead_helper_is_not_relied_on)
       add_test(NAME libuvc.reattach.${case_name}
         COMMAND uvc_reattach_guard_assertions --case ${case_name})
     endforeach()
@@ -489,6 +492,7 @@ if(BUILD_TESTING)
       libuvc.reattach.disarmed_interfaces_are_not_rebound
       libuvc.reattach.busy_interface_is_retried
       libuvc.reattach.rebinds_despite_a_foreign_atfork_handler
+      libuvc.reattach.dead_helper_is_not_relied_on
       PROPERTIES TIMEOUT 30)
   endif()
 

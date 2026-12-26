@@ -23,8 +23,17 @@ upstream change behaves differently here. For the upstream history, see
   more.** Since `ceralive-v0.0.10.1`, a stop clears the halt state of a bulk camera's video
   endpoint, and on Linux that call waits up to five seconds for an answer. The library now asks
   with a limit of half a second first, and leaves the call out if no answer comes.
-- A camera that answers gets the same request twice at each stop. This was tested with simulated
-  cameras only.
+- **Closing a bulk camera that answers nothing any more takes about a second and a half.** Before, it
+  took more than ten seconds, and longer if the system had a driver for the camera. The library now
+  asks once more, for half a second at most for each part of the camera. If no answer comes, it leaves
+  out the requests that wait five seconds each. The helper process gives the camera back to the
+  system after the close. Until the system is done with it, opening that camera again waits. So can
+  `uvc_find_device()` for another camera, because it opens the cameras it comes across. Picking a
+  camera from `uvc_get_device_list()` by its bus number and address doesn't wait.
+- A camera that ignores a single request is closed as before. So is one that sends isochronous video,
+  and closing that can still take longer if it answers nothing.
+- A camera that answers gets the same request twice at each stop.
+- All of this was tested with simulated cameras only.
 
 ## ceralive-v0.0.10.2
 

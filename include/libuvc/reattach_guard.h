@@ -127,6 +127,16 @@ void uvc_reattach_guard_disarm(uvc_reattach_guard_t *guard, int interface_number
 uint32_t uvc_reattach_guard_armed_mask(const uvc_reattach_guard_t *guard);
 
 /** @internal
+ * @brief Whether the helper can be left to rebind this interface.
+ *
+ * An interface stays armed when the helper is gone. So this also asks whether the
+ * helper process is there now: it can have been killed, or never been forked, which
+ * uvc_reattach_guard_create() can't tell.
+ */
+int uvc_reattach_guard_will_rebind(const uvc_reattach_guard_t *guard,
+                                   int interface_number);
+
+/** @internal
  * @brief Release the guard, waking the helper.
  *
  * Called only where the device handle is genuinely released, so a guard that

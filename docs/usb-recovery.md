@@ -20,7 +20,8 @@ If nobody does, `/dev/video0` stays missing until the camera is plugged in again
 | Your program calls `uvc_close()` | Stops everything, releases the camera and asks the kernel to attach the driver again |
 | The library detached the driver but then couldn't claim the camera | Asks the kernel to attach the driver again right away. Your program gets the original error |
 | Your program crashes or is killed | A helper process asks the kernel to attach the driver again (Linux only) |
-| The camera stops answering during a close | Leaves the driver detached for now. The helper tries later |
+| USB transfers don't end during a close | Leaves the driver detached for now. The helper tries later |
+| A bulk camera is plugged in but answers nothing any more | Closes the camera without waiting for it. The helper then asks the kernel to attach the driver again |
 
 ## The helper process
 
@@ -35,7 +36,8 @@ that end is closed:
 - **After a normal close.** The library closes the pipe when it frees the camera's handle.
 
 The helper then looks for parts of the camera that still have to go back. After a normal close there
-are usually none, and it exits. Otherwise it opens the camera, checks that it's still the same model at
+are usually none, and it exits. Otherwise, for example after a camera that answered nothing, it opens
+the camera, checks that it's still the same model at
 the same USB address, and asks the kernel to attach the driver again.
 
 You may notice a second process with your program's name. That is the helper. Your program doesn't have
@@ -70,6 +72,28 @@ cmake -S . -B build -DLIBUVC_REATTACH_GUARD=OFF
 The library still tries to give the camera back after a normal close and after a failed claim.
 
 ## When a camera stops answering
+
+### It answers nothing, but its transfers end
+
+If a bulk camera doesn't answer the last
+request of a stop, `uvc_close()` asks it once more for each part of the camera, for half a second at most.
+If no answer comes, it releases the camera without the requests that would wait five seconds each.
+
+The kernel driver asks the camera several things when it gets it back, and it waits for each answer too.
+The helper does that part, so your program doesn't wait for it. The [limits of the helper](#limits) apply
+here too, although your program is still running.
+
+Until the driver is done, the system lets nobody else open that camera. If it stays silent, that can take
+half a minute. Opening it again waits for that long, and so can a search for **another** camera:
+`uvc_find_device()`, `uvc_find_devices()` and `uvc_get_device_descriptor()` open cameras to read their
+names and serial numbers. `uvc_get_device_list()` opens none. If you know the bus number and address of
+the camera you want, pick it from that list.
+
+If no helper is running, for example because it was killed, the library attaches the driver itself. The
+close then takes as long as the driver does. A camera that sends isochronous video isn't asked, so
+closing it can still take longer.
+
+### Its transfers don't end
 
 `uvc_close()` waits for the USB transfers to end, but not without a limit. For each stream it gives up
 after [five one-second waits have run out](streaming.md#stop-and-close). For the camera's status
