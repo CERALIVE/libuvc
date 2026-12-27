@@ -186,10 +186,10 @@ next start. A camera that is still plugged in but doesn't answer this request ca
 up to half a second more. The library then gives up on clearing the halt. An unplugged one doesn't
 delay the stop.
 
-After such a stop, closing the camera first asks whether it still answers anything, for half a second at
-most for each part of the camera. If it does, it is closed as usual. If not, the library leaves out the
-requests that would wait five seconds each, and the [helper process](usb-recovery.md#the-helper-process)
-gives the camera back to the system.
+After a bulk stop, closing the stream or camera checks for a video answer even if the endpoint
+clear worked. Each part gets half a second. A refusal counts as an answer. On timeout, the library
+skips the reset and leaves the driver to the [helper process](usb-recovery.md#the-helper-process).
+Without a helper, the close still waits for the driver.
 
 A stop also waits for a callback that is still running, **without a time limit**. A blocked callback
 keeps the stop from returning.

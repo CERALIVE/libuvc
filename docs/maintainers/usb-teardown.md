@@ -72,9 +72,9 @@ Rules 1 to 4 need a program that is still alive. A killed program runs none of t
   wait for every request of the driver. libusb can attach it during the release as well, so that is
   turned off first. If no helper is running, `uvc_release_if()` attaches the driver itself. An interface
   stays registered when the helper is gone, so `uvc_reattach_guard_will_rebind()` checks the process too.
-- A camera counts as answering nothing only if it ignored the last request of its setup, its stop or
-  `uvc_check_response()` **and** the question that follows. One that ignores a single request still
-  needs its interfaces reset.
+- After a bulk stop, check video before each interface release, even if the endpoint clear worked.
+  A new setup replaces that stop result. During setup, ask only after a timeout.
+  Only a timeout of the video check counts as silence. A refusal still gets the normal reset.
 - That question has to be a video request. A camera can hang and still answer the requests that every USB
   device knows. The driver that gets it back sends video requests, so attaching it would wait.
 - `uvc_reattach_guard_destroy()` runs from `uvc_free_devh()`, the one place where the camera's
