@@ -47,6 +47,9 @@ typedef enum {
   OP_SUBMIT,
   OP_CANCEL,
   OP_CALLBACK,
+  OP_CLEAR,
+  OP_HALT,
+  OP_VIDEO,
   OP_SETALT,
   OP_RELEASE,
   OP_ATTACH,
@@ -74,6 +77,7 @@ static int silent;
 static int no_video;
 /* It answers, but refuses the question. That is normal for a camera. */
 static int refuses;
+static unsigned answer_ms;
 static unsigned waited; /* in milliseconds */
 static int asked; /* whether it answers at all */
 static uint8_t control_interface;
@@ -104,6 +108,9 @@ static const char *op_name(op_kind kind) {
   case OP_SUBMIT:   return "submit";
   case OP_CANCEL:   return "cancel";
   case OP_CALLBACK: return "status_callback";
+  case OP_CLEAR:    return "clear_feature";
+  case OP_HALT:     return "clear_halt";
+  case OP_VIDEO:    return "video";
   case OP_SETALT:   return "set_alt";
   case OP_RELEASE:  return "release_if";
   case OP_ATTACH:   return "attach_driver";
@@ -227,7 +234,21 @@ int __wrap_libusb_set_interface_alt_setting(libusb_device_handle *devh,
   return silent ? LIBUSB_ERROR_OTHER : LIBUSB_SUCCESS;
 }
 
-/* The only request a close makes with a limit. */
+static const struct libusb_interface_descriptor bulk_alt = {.bInterfaceNumber = 5};
+static const struct libusb_interface bulk = {&bulk_alt, 1};
+static struct libusb_config_descriptor config = {.bNumInterfaces = 1, .interface = &bulk};
+
+void __wrap_libusb_free_config_descriptor(struct libusb_config_descriptor *descriptor) {
+  if (descriptor != &config)
+    abort();
+}
+
+int __wrap_libusb_clear_halt(libusb_device_handle *devh, unsigned char endpoint) {
+  (void) devh;
+  record(OP_HALT, endpoint);
+  return LIBUSB_SUCCESS;
+}
+
 int __wrap_libusb_control_transfer(libusb_device_handle *devh, uint8_t type,
                                    uint8_t request, uint16_t value,
                                    uint16_t index, unsigned char *data,
@@ -235,6 +256,11 @@ int __wrap_libusb_control_transfer(libusb_device_handle *devh, uint8_t type,
   int video = type == 0xA1;
 
   (void) devh;
+  if (type == LIBUSB_RECIPIENT_ENDPOINT && request == LIBUSB_REQUEST_CLEAR_FEATURE
+      && !value && !length && timeout == 500) {
+    record(OP_CLEAR, index);
+    return LIBUSB_SUCCESS;
+  }
   if (video ? request != UVC_GET_CUR || value != UVC_VC_REQUEST_ERROR_CODE_CONTROL << 8
               || index != control_interface || length != 1 || timeout == 0
             : type != LIBUSB_ENDPOINT_IN || request != LIBUSB_REQUEST_GET_STATUS
@@ -243,10 +269,13 @@ int __wrap_libusb_control_transfer(libusb_device_handle *devh, uint8_t type,
     abort();
   }
   ++asked;
-  if (silent || (video && no_video)) {
+  if (video)
+    record(OP_VIDEO, index);
+  if (silent || (video && (no_video || answer_ms > timeout))) {
     waited += timeout;
     return LIBUSB_ERROR_TIMEOUT;
   }
+  waited += answer_ms;
   if (video && refuses)
     return LIBUSB_ERROR_PIPE;
   memset(data, 0, length);
@@ -805,6 +834,71 @@ static int check_question_decides_close(void) {
   return EXIT_SUCCESS;
 }
 
+/* A successful clear says nothing about video. Exercise both ways of
+ * releasing a running stream, including the driver's work during release. */
+static int check_bulk_handback(int standalone, int helper, enum hang how, unsigned delay) {
+  const uint32_t claimed = (1u << 3) | (1u << 5);
+  uvc_device_handle_t *devh = make_handle_on(claimed, 0x83, 3);
+  uvc_stream_handle_t *stream;
+  int timeout = hang(how) || delay > 500;
+
+  CHECK(devh != NULL);
+  if (helper)
+    CHECK(arm_recording(devh) == EXIT_SUCCESS);
+  devh->info->config = &config;
+  stream = link_stream(devh, 5);
+  CHECK(stream != NULL);
+  stream->stream_if->bEndpointAddress = 0x82;
+  stream->running = 1;
+  auto_detach = 1;
+  answer_ms = delay;
+  asked = 0;
+  if (standalone) {
+    uvc_stream_close(stream);
+    CHECK(devh->claimed == (1u << 3) && count_of(OP_RELEASE) == 1);
+  }
+  close_and_forget(devh);
+  printf("standalone=%d helper=%d video_silent=%d refuses=%d delay=%u clear=%d halt=%d "
+         "questions=%d resets=%d releases=%d attaches=%d waited=%u ms\n",
+         standalone, helper, no_video, refuses, delay, count_of(OP_CLEAR), count_of(OP_HALT),
+         asked, count_of(OP_SETALT), count_of(OP_RELEASE), count_of(OP_ATTACH), waited);
+  CHECK(count_of(OP_CLEAR) == 1 && index_of_first(OP_CLEAR, 0x82) >= 0);
+  CHECK(count_of(OP_HALT) == 1 && index_of_first(OP_HALT, 0x82) > index_of_first_any(OP_CLEAR));
+  CHECK(count_of(OP_RELEASE) == 2 && index_of_first(OP_RELEASE, 5) >= 0);
+  CHECK(index_of_first(OP_RELEASE, 5) < index_of_first(OP_RELEASE, 3));
+  CHECK(index_of_last(OP_CALLBACK) >= 0);
+  CHECK(index_of_last(OP_CALLBACK) < index_of_first(OP_RELEASE, standalone ? 3 : 5));
+  CHECK(index_of_last(OP_CLOSE) == op_count - 1);
+  CHECK(count_of(OP_ATTACH) == (timeout && helper ? 0 : 2));
+  CHECK(count_of(OP_SETALT) == (timeout ? 0 : 2));
+  CHECK(asked == 2 && count_of(OP_VIDEO) == 2);
+  CHECK(index_of_first_any(OP_VIDEO) > index_of_first_any(OP_HALT));
+  CHECK(index_of_first_any(OP_VIDEO) < index_of_first(OP_RELEASE, 5));
+  CHECK(index_of_last(OP_VIDEO) > index_of_first(OP_RELEASE, 5));
+  CHECK(index_of_last(OP_VIDEO) < index_of_first(OP_RELEASE, 3));
+  if (timeout && helper)
+    CHECK(check_handed_over(claimed) == EXIT_SUCCESS);
+  if (helper || !no_video)
+    CHECK(waited == 2 * (timeout ? 500 : delay));
+  return EXIT_SUCCESS;
+}
+
+static int check_bulk_closes(void) {
+  int standalone, helper;
+  int result = EXIT_SUCCESS;
+
+  for (helper = LIBUVC_REATTACH_GUARD; helper >= 0; --helper) {
+    for (standalone = 0; standalone <= 1; ++standalone) {
+      result |= check_bulk_handback(standalone, helper, VIDEO, 0);
+      result |= check_bulk_handback(standalone, helper, NONE, 0);
+      result |= check_bulk_handback(standalone, helper, NONE, 499);
+      result |= check_bulk_handback(standalone, helper, NONE, 501);
+      result |= check_bulk_handback(standalone, helper, REFUSES, 0);
+    }
+  }
+  return result;
+}
+
 static int check_quarantined_handle_stays_armed(void) {
   uvc_device_handle_t *devh = make_handle(1u << 0, 0x81);
 
@@ -895,7 +989,7 @@ int main(int argc, char **argv) {
   if (strcmp(argv[2], "linked_stream_released_after_status") == 0)
     return check_linked_stream_released_after_status();
   if (strcmp(argv[2], "silent_camera_closes_in_time") == 0)
-    return check_silent_camera_closes_in_time();
+    return check_silent_camera_closes_in_time() || check_bulk_closes();
   if (strcmp(argv[2], "question_decides_close") == 0)
     return check_question_decides_close();
   if (strcmp(argv[2], "quarantined_status_keeps_linked_stream") == 0)

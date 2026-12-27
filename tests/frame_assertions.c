@@ -5962,13 +5962,14 @@ static void stop_request(int iso) {
     unanswered = NOTHING;
   }
 
-  /* It is only asked again after a stop that it didn't answer. */
+  /* Stop alone permits restart. Only release checks the video controls. */
   waited = 0;
   asked = 0;
   s = start_stream(iso);
   stop_as_cancelled(s);
-  close_stream(s);
   CHECK(!waited && !asked);
+  close_stream(s);
+  CHECK(!waited && asked == !iso);
 }
 
 /* Clearing the halt can end the stream on the camera's side, so the next start

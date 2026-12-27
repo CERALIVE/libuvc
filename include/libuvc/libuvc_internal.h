@@ -450,6 +450,8 @@ struct uvc_device_handle {
    * uvc_check_response() got no answer in time. uvc_camera_is_silent() then finds out
    * whether the camera ignored that request only or answers no video request. */
   uint8_t unanswered;
+  /** A bulk stop tested only the USB endpoint, not the video controls. */
+  uint8_t bulk_stopped;
   /** Requested number of USB transfer buffers for the NEXT stream start.
    * 0 = use the library default (LIBUVC_NUM_TRANSFER_BUFS). A non-zero value is
    * clamped to [2, 100] by uvc_set_transfer_buffers() and latched at

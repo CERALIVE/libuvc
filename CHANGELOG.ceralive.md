@@ -23,15 +23,19 @@ upstream change behaves differently here. For the upstream history, see
   more.** Since `ceralive-v0.0.10.1`, a stop clears the halt state of a bulk camera's video
   endpoint, and on Linux that call waits up to five seconds for an answer. The library now asks
   with a limit of half a second first, and leaves the call out if no answer comes.
-- **Closing a bulk camera that answers nothing any more takes about a second and a half.** Before, it
+- **A bulk camera can answer basic USB requests while its video controls hang.** Closing now
+  checks video even when the endpoint clear worked. If the answer takes more than half a second,
+  the library skips the reset and leaves the driver to the helper. A refusal gets normal cleanup.
+  Without a helper, closing still waits for the driver.
+- **Stopping and closing a fully silent bulk camera took about a second and a half with the helper in simulation.** Before, it
   took more than ten seconds, and longer if the system had a driver for the camera. The library now
   asks once more, for half a second at most for each part of the camera. If no answer comes, it leaves
   out the requests that wait five seconds each. The helper process gives the camera back to the
   system after the close. Until the system is done with it, opening that camera again waits. So can
   `uvc_find_device()` for another camera, because it opens the cameras it comes across. Picking a
   camera from `uvc_get_device_list()` by its bus number and address doesn't wait.
-- A camera that ignores a single request is closed as before. So is one that sends isochronous video,
-  and closing that can still take longer if it answers nothing.
+- A camera that ignores only the endpoint clear still gets normal cleanup. Closing an isochronous
+  camera can still take longer if it answers nothing.
 - A camera that answers gets the same request twice at each stop.
 - **Setting up a stream on a camera that answers nothing now fails instead of waiting for good.** Each
   request that sets up a stream or a still picture waits five seconds at most, as on Linux. So do
@@ -53,7 +57,7 @@ upstream change behaves differently here. For the upstream history, see
   system's driver needs.
 - The question asks for the camera's last error code, which a camera can also refuse. A camera that hangs
   but still answers basic USB requests counts as silent too. The library asks the same question itself
-  when a request of a setup or a stop got no answer.
+  after a setup timeout or when releasing an interface after a bulk stop.
 - All of this was tested with simulated cameras only.
 
 ## ceralive-v0.0.10.2

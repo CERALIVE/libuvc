@@ -21,7 +21,7 @@ If nobody does, `/dev/video0` stays missing until the camera is plugged in again
 | The library detached the driver but then couldn't claim the camera | Asks the kernel to attach the driver again right away. Your program gets the original error |
 | Your program crashes or is killed | A helper process asks the kernel to attach the driver again (Linux only) |
 | USB transfers don't end during a close | Leaves the driver detached for now. The helper tries later |
-| A bulk camera is plugged in but answers nothing any more | Closes the camera without waiting for it. The helper then asks the kernel to attach the driver again |
+| A bulk camera stops answering video requests | After a short check, the library leaves the driver to the helper if one is running |
 
 ## The helper process
 
@@ -75,21 +75,24 @@ The library still tries to give the camera back after a normal close and after a
 
 ### It answers nothing, but its transfers end
 
-If a bulk camera doesn't answer the last
-request of a stop, `uvc_close()` asks it once more for each part of the camera, for half a second at most.
+After a bulk stop, `uvc_stream_close()` and `uvc_close()` check video before releasing each part of
+the camera, even if the endpoint clear worked. Each check waits up to half a second.
 If no answer comes, it releases the camera without the requests that would wait five seconds each. It does
 the same if a camera of any kind didn't answer the last request of its setup, or the question of
 [`uvc_check_response()`](streaming.md#check-that-the-camera-answers).
 
 The question asks for the camera's last error code, which is a video request. So a camera that hangs, but
-still answers the requests that every USB device knows, counts as silent too.
+still answers the requests that every USB device knows, counts as silent too. Only a timeout counts.
+If the camera refuses the question, it gets the usual cleanup.
 
 The kernel driver asks the camera several things when it gets it back, and it waits for each answer too.
 The helper does that part, so your program doesn't wait for it. The [limits of the helper](#limits) apply
 here too, although your program is still running.
 
 Until the driver is done, the system lets nobody else open that camera. If it stays silent, that can take
-half a minute. Opening it again waits for that long, and so can a search for **another** camera:
+half a minute. That wait comes before the two-second video check used by the capture plugin.
+The usual 2.5 seconds for that check and close does not include it. A search can also wait for
+**another** camera:
 `uvc_find_device()`, `uvc_find_devices()` and `uvc_get_device_descriptor()` open cameras to read their
 names and serial numbers. `uvc_get_device_list()` opens none. If you know the bus number and address of
 the camera you want, pick it from that list.

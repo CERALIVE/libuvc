@@ -315,6 +315,8 @@ if(BUILD_TESTING)
       PROPERTY LINK_FLAGS " -Wl,--wrap=${seam}")
   endforeach()
   set_property(TARGET uvc_teardown_assertions APPEND_STRING
+    PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_clear_halt -Wl,--wrap=libusb_free_config_descriptor")
+  set_property(TARGET uvc_teardown_assertions APPEND_STRING
     PROPERTY LINK_FLAGS " -Wl,--wrap=libusb_control_transfer -Wl,--wrap=libusb_set_auto_detach_kernel_driver -Wl,--wrap=libusb_submit_transfer -Wl,--wrap=libusb_cancel_transfer -Wl,--wrap=libusb_release_interface -Wl,--wrap=libusb_attach_kernel_driver -Wl,--wrap=libusb_set_interface_alt_setting -Wl,--wrap=libusb_close -Wl,--wrap=libusb_unref_device -Wl,--wrap=libusb_handle_events_timeout_completed -Wl,--wrap=nanosleep")
   # nanosleep is deliberately NOT wrapped here: the race case needs uvc_close()'s
   # bounded drain to really sleep so the event thread really interleaves with it.
