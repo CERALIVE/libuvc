@@ -34,9 +34,11 @@ upstream change behaves differently here. For the upstream history, see
   system after the close. Until the system is done with it, opening that camera again waits. So can
   `uvc_find_device()` for another camera, because it opens the cameras it comes across. Picking a
   camera from `uvc_get_device_list()` by its bus number and address doesn't wait.
-- A camera that ignores only the endpoint clear still gets normal cleanup. Closing an isochronous
-  camera can still take longer if it answers nothing.
-- A camera that answers gets the same request twice at each stop.
+- A bulk camera that ignores only the endpoint clear still gets normal cleanup.
+  A bulk camera that answers gets the same request twice at each stop.
+- **Closing an isochronous camera now checks whether it still answers video requests.**
+  If it stays silent, the library skips its own reset and leaves the driver to the helper
+  when available. Linux can still reset the interface during release.
 - **Setting up a stream on a camera that answers nothing now fails instead of waiting for good.** Each
   request that sets up a stream or a still picture waits five seconds at most, as on Linux. So do
   `uvc_get_ctrl()` and `uvc_get_ctrl_len()`. The error is `UVC_ERROR_TIMEOUT`. Closing the camera
@@ -57,7 +59,7 @@ upstream change behaves differently here. For the upstream history, see
   system's driver needs.
 - The question asks for the camera's last error code, which a camera can also refuse. A camera that hangs
   but still answers basic USB requests counts as silent too. The library asks the same question itself
-  after a setup timeout or when releasing an interface after a bulk stop.
+  after a setup timeout or when releasing an interface after a stream stops.
 - All of this was tested with simulated cameras only.
 
 ## ceralive-v0.0.10.2

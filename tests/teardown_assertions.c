@@ -236,6 +236,10 @@ int __wrap_libusb_set_interface_alt_setting(libusb_device_handle *devh,
 
 static const struct libusb_interface_descriptor bulk_alt = {.bInterfaceNumber = 5};
 static const struct libusb_interface bulk = {&bulk_alt, 1};
+static const struct libusb_interface_descriptor iso_alts[] = {
+  {.bInterfaceNumber = 5}, {.bInterfaceNumber = 5, .bAlternateSetting = 1}
+};
+static const struct libusb_interface iso = {iso_alts, 2};
 static struct libusb_config_descriptor config = {.bNumInterfaces = 1, .interface = &bulk};
 
 void __wrap_libusb_free_config_descriptor(struct libusb_config_descriptor *descriptor) {
@@ -836,7 +840,7 @@ static int check_question_decides_close(void) {
 
 /* A successful clear says nothing about video. Exercise both ways of
  * releasing a running stream, including the driver's work during release. */
-static int check_bulk_handback(int standalone, int helper, enum hang how, unsigned delay) {
+static int check_handback(int standalone, int helper, enum hang how, unsigned delay) {
   const uint32_t claimed = (1u << 3) | (1u << 5);
   uvc_device_handle_t *devh = make_handle_on(claimed, 0x83, 3);
   uvc_stream_handle_t *stream;
@@ -858,12 +862,17 @@ static int check_bulk_handback(int standalone, int helper, enum hang how, unsign
     CHECK(devh->claimed == (1u << 3) && count_of(OP_RELEASE) == 1);
   }
   close_and_forget(devh);
-  printf("standalone=%d helper=%d video_silent=%d refuses=%d delay=%u clear=%d halt=%d "
+  printf("iso=%d silent=%d standalone=%d helper=%d video_silent=%d refuses=%d delay=%u clear=%d halt=%d "
          "questions=%d resets=%d releases=%d attaches=%d waited=%u ms\n",
-         standalone, helper, no_video, refuses, delay, count_of(OP_CLEAR), count_of(OP_HALT),
+         config.interface == &iso, silent, standalone, helper, no_video, refuses, delay,
+         count_of(OP_CLEAR), count_of(OP_HALT),
          asked, count_of(OP_SETALT), count_of(OP_RELEASE), count_of(OP_ATTACH), waited);
-  CHECK(count_of(OP_CLEAR) == 1 && index_of_first(OP_CLEAR, 0x82) >= 0);
-  CHECK(count_of(OP_HALT) == 1 && index_of_first(OP_HALT, 0x82) > index_of_first_any(OP_CLEAR));
+  if (config.interface == &bulk) {
+    CHECK(count_of(OP_CLEAR) == 1 && index_of_first(OP_CLEAR, 0x82) >= 0);
+    CHECK(count_of(OP_HALT) == 1 && index_of_first(OP_HALT, 0x82) > index_of_first_any(OP_CLEAR));
+  } else {
+    CHECK(count_of(OP_CLEAR) == 0 && count_of(OP_HALT) == 0);
+  }
   CHECK(count_of(OP_RELEASE) == 2 && index_of_first(OP_RELEASE, 5) >= 0);
   CHECK(index_of_first(OP_RELEASE, 5) < index_of_first(OP_RELEASE, 3));
   CHECK(index_of_last(OP_CALLBACK) >= 0);
@@ -878,22 +887,28 @@ static int check_bulk_handback(int standalone, int helper, enum hang how, unsign
   CHECK(index_of_last(OP_VIDEO) < index_of_first(OP_RELEASE, 3));
   if (timeout && helper)
     CHECK(check_handed_over(claimed) == EXIT_SUCCESS);
-  if (helper || !no_video)
-    CHECK(waited == 2 * (timeout ? 500 : delay));
+  /* Without a helper both auto-detach and explicit attach wait on the driver. */
+  CHECK(waited == 2 * (timeout ? 500 : delay) + (!helper && (silent || no_video) ? 20000 : 0));
   return EXIT_SUCCESS;
 }
 
-static int check_bulk_closes(void) {
+static int check_stream_closes(void) {
   int standalone, helper;
   int result = EXIT_SUCCESS;
 
   for (helper = LIBUVC_REATTACH_GUARD; helper >= 0; --helper) {
     for (standalone = 0; standalone <= 1; ++standalone) {
-      result |= check_bulk_handback(standalone, helper, VIDEO, 0);
-      result |= check_bulk_handback(standalone, helper, NONE, 0);
-      result |= check_bulk_handback(standalone, helper, NONE, 499);
-      result |= check_bulk_handback(standalone, helper, NONE, 501);
-      result |= check_bulk_handback(standalone, helper, REFUSES, 0);
+      config.interface = &bulk;
+      result |= check_handback(standalone, helper, VIDEO, 0);
+      result |= check_handback(standalone, helper, NONE, 0);
+      result |= check_handback(standalone, helper, NONE, 499);
+      result |= check_handback(standalone, helper, NONE, 501);
+      result |= check_handback(standalone, helper, REFUSES, 0);
+      config.interface = &iso;
+      result |= check_handback(standalone, helper, WHOLE, 0);
+      result |= check_handback(standalone, helper, VIDEO, 0);
+      result |= check_handback(standalone, helper, NONE, 0);
+      result |= check_handback(standalone, helper, REFUSES, 0);
     }
   }
   return result;
@@ -989,7 +1004,7 @@ int main(int argc, char **argv) {
   if (strcmp(argv[2], "linked_stream_released_after_status") == 0)
     return check_linked_stream_released_after_status();
   if (strcmp(argv[2], "silent_camera_closes_in_time") == 0)
-    return check_silent_camera_closes_in_time() || check_bulk_closes();
+    return check_silent_camera_closes_in_time() || check_stream_closes();
   if (strcmp(argv[2], "question_decides_close") == 0)
     return check_question_decides_close();
   if (strcmp(argv[2], "quarantined_status_keeps_linked_stream") == 0)

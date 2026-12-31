@@ -157,9 +157,9 @@ and no physical camera has been qualified with this version yet
 - **Upstream:** releases the control interface and the interfaces of open streams. It doesn't
   stop the transfer that waits for camera messages first, and an interface left over from a
   failed setup isn't given back.
-- **This fork:** stops that transfer first, then releases every interface in a safe order. If a bulk
-  camera is plugged in but answers nothing any more, the close leaves out the requests that would wait
-  five seconds each. The helper process then gives the camera back.
+- **This fork:** stops that transfer first, then releases every interface in a safe order. If a
+  bulk or isochronous camera stops answering video requests, the library skips its own interface
+  reset. The helper process then gives the camera back if it's running.
 - **For live streaming:** other programs can use the camera again without a replug, if the kernel
   accepts the driver back. A bulk camera that answers nothing was closed in a second and a half instead of
   more than ten, with simulated USB.

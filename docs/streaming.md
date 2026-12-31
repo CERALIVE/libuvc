@@ -186,8 +186,8 @@ next start. A camera that is still plugged in but doesn't answer this request ca
 up to half a second more. The library then gives up on clearing the halt. An unplugged one doesn't
 delay the stop.
 
-After a bulk stop, closing the stream or camera checks for a video answer even if the endpoint
-clear worked. Each part gets half a second. A refusal counts as an answer. On timeout, the library
+After a bulk or isochronous stop, closing the stream or camera checks for a video answer.
+Each part gets half a second. A refusal counts as an answer. On timeout, the library
 skips the reset and leaves the driver to the [helper process](usb-recovery.md#the-helper-process).
 Without a helper, the close still waits for the driver.
 
