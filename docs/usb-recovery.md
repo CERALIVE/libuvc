@@ -21,7 +21,7 @@ If nobody does, `/dev/video0` stays missing until the camera is plugged in again
 | The library detached the driver but then couldn't claim the camera | Asks the kernel to attach the driver again right away. Your program gets the original error |
 | Your program crashes or is killed | A helper process asks the kernel to attach the driver again (Linux only) |
 | USB transfers don't end during a close | Leaves the driver detached for now. The helper tries later |
-| A bulk camera stops answering video requests | After a short check, the library leaves the driver to the helper if one is running |
+| A streaming camera stops answering video requests | After a short check, the library leaves the driver to the helper if one is running |
 
 ## The helper process
 
@@ -75,9 +75,9 @@ The library still tries to give the camera back after a normal close and after a
 
 ### It answers nothing, but its transfers end
 
-After a bulk stop, `uvc_stream_close()` and `uvc_close()` check video before releasing each part of
-the camera, even if the endpoint clear worked. Each check waits up to half a second.
-If no answer comes, it releases the camera without the requests that would wait five seconds each. It does
+After a bulk or isochronous stop, `uvc_stream_close()` and `uvc_close()` check video before releasing
+each part of the camera. Each check waits up to half a second.
+If no answer comes, the library skips its own interface reset. It does
 the same if a camera of any kind didn't answer the last request of its setup, or the question of
 [`uvc_check_response()`](streaming.md#check-that-the-camera-answers).
 
@@ -98,8 +98,8 @@ names and serial numbers. `uvc_get_device_list()` opens none. If you know the bu
 the camera you want, pick it from that list.
 
 If no helper is running, for example because it was killed, the library attaches the driver itself. The
-close then takes as long as the driver does. A camera that sends isochronous video isn't asked after a
-stop, so closing it can still take longer.
+close then takes as long as the driver does. Even with a helper, Linux can still reset an isochronous
+interface when it releases it. The library can't shorten that wait.
 
 ### Its transfers don't end
 

@@ -239,7 +239,7 @@ static int _uvc_setup_transfer(uvc_device_handle_t *devh, enum uvc_req_code req,
       req, selector << 8, interface_number, data, len, LIBUVC_SETUP_TIMEOUT_MS);
 
   devh->unanswered = ret == LIBUSB_ERROR_TIMEOUT;
-  devh->bulk_stopped = 0;
+  devh->stream_stopped = 0;
   return ret;
 }
 
@@ -2886,6 +2886,7 @@ uvc_error_t uvc_stream_stop(uvc_stream_handle_t *strmh) {
   if (ret == UVC_SUCCESS) {
     const struct libusb_interface *interface = _uvc_find_usb_interface(
         strmh->devh->info->config, strmh->stream_if->bInterfaceNumber);
+    strmh->devh->stream_stopped = 1;
     if (interface && interface->num_altsetting == 1) {
       uint8_t endpoint = strmh->stream_if->bEndpointAddress;
       /* libusb_clear_halt() waits for the camera as long as the system does, 5 s on
@@ -2896,7 +2897,6 @@ uvc_error_t uvc_stream_stop(uvc_stream_handle_t *strmh) {
           LIBUSB_REQUEST_CLEAR_FEATURE, 0 /* ENDPOINT_HALT */, endpoint, NULL, 0,
           LIBUVC_ANSWER_TIMEOUT_MS);
       strmh->devh->unanswered = cleared == LIBUSB_ERROR_TIMEOUT;
-      strmh->devh->bulk_stopped = 1;
       if (!strmh->devh->unanswered)
         cleared = libusb_clear_halt(strmh->devh->usb_devh, endpoint);
       if (cleared != LIBUSB_SUCCESS)

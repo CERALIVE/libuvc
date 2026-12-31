@@ -1267,11 +1267,11 @@ uvc_error_t uvc_check_response(uvc_device_handle_t *devh, unsigned int timeout_m
 /** @internal
  * Whether the camera is plugged in but answers no video request.
  *
- * Check after an unanswered request or a bulk stop: even a successful
+ * Check after an unanswered request or a stream stop: even a successful
  * endpoint clear says nothing about video. A refusal is an answer too.
  */
 int uvc_camera_is_silent(uvc_device_handle_t *devh) {
-  return (devh->unanswered || devh->bulk_stopped)
+  return (devh->unanswered || devh->stream_stopped)
       && get_error_code(devh, LIBUVC_ANSWER_TIMEOUT_MS) == LIBUSB_ERROR_TIMEOUT;
 }
 

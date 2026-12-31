@@ -5940,8 +5940,8 @@ static void stop_request(int iso) {
   /* One that is plugged in but ignores it holds the stop up for a second at most,
    * and is released as well. If it ignores everything, the release doesn't reset the
    * interface, which would hold it up for 5 s. If it answers something, it does.
-   * An isochronous stop asks nothing, so its release can't know. */
-  for (int ignored = CLEAR; ignored <= (iso ? CLEAR : EVERYTHING); ++ignored) {
+   * An isochronous stop sends no clear. Only the release asks. */
+  for (int ignored = CLEAR; ignored <= EVERYTHING; ++ignored) {
     int released = releases;
     s = start_stream(iso);
     unanswered = ignored;
@@ -5969,7 +5969,7 @@ static void stop_request(int iso) {
   stop_as_cancelled(s);
   CHECK(!waited && !asked);
   close_stream(s);
-  CHECK(!waited && asked == !iso);
+  CHECK(!waited && asked == 1);
 }
 
 /* Clearing the halt can end the stream on the camera's side, so the next start
