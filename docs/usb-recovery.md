@@ -80,6 +80,8 @@ each part of the camera. Each check waits up to half a second.
 If no answer comes, the library skips its own interface reset. It does
 the same if a camera of any kind didn't answer the last request of its setup, or the question of
 [`uvc_check_response()`](streaming.md#check-that-the-camera-answers).
+It also checks if all three attempts to select an isochronous video setting failed.
+On Linux those attempts can still take about 15 seconds before the close begins.
 
 The question asks for the camera's last error code, which is a video request. So a camera that hangs, but
 still answers the requests that every USB device knows, counts as silent too. Only a timeout counts.
@@ -99,7 +101,11 @@ the camera you want, pick it from that list.
 
 If no helper is running, for example because it was killed, the library attaches the driver itself. The
 close then takes as long as the driver does. Even with a helper, Linux can still reset an isochronous
-interface when it releases it. The library can't shorten that wait.
+interface when it releases it. In simulation, checking a silent camera's two interfaces
+took one second in all. Linux can spend up to five more seconds on that reset, so allow
+about six seconds with the helper. This isn't a measured time or a deadline. The old
+estimate of 40 seconds without the checks was probably low: the driver can send several
+requests and wait for each one.
 
 ### Its transfers don't end
 

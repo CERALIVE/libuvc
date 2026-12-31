@@ -2409,6 +2409,8 @@ uvc_error_t uvc_stream_start(
       }
     } while (ret != UVC_SUCCESS && attempts < 3);
     if (ret != UVC_SUCCESS) {
+      /* A silent camera can give OTHER, not TIMEOUT. Check video at release. */
+      strmh->devh->unanswered = 1;
       UVC_DEBUG("libusb_set_interface_alt_setting failed");
       goto fail;
     }

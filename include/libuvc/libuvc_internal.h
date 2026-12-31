@@ -446,9 +446,8 @@ struct uvc_device_handle {
    * back: it detached the driver, or a release could not reattach it. Not read
    * from the reattach guard, which can be compiled out or fail to start. */
   uint32_t driver_owed;
-  /** The last request of a stream's setup, of a bulk stream's stop or of
-   * uvc_check_response() got no answer in time. uvc_camera_is_silent() then finds out
-   * whether the camera ignored that request only or answers no video request. */
+  /** Setup, a bulk stop or uvc_check_response() timed out, or selecting the
+   * video setting failed. Only a fresh video check can establish silence. */
   uint8_t unanswered;
   /** Neither kind of stream stop tests the video controls. */
   uint8_t stream_stopped;

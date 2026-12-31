@@ -77,6 +77,7 @@ static int silent;
 static int no_video;
 /* It answers, but refuses the question. That is normal for a camera. */
 static int refuses;
+static int unplugged;
 static unsigned answer_ms;
 static unsigned waited; /* in milliseconds */
 static int asked; /* whether it answers at all */
@@ -275,6 +276,8 @@ int __wrap_libusb_control_transfer(libusb_device_handle *devh, uint8_t type,
   ++asked;
   if (video)
     record(OP_VIDEO, index);
+  if (unplugged)
+    return LIBUSB_ERROR_NO_DEVICE;
   if (silent || (video && (no_video || answer_ms > timeout))) {
     waited += timeout;
     return LIBUSB_ERROR_TIMEOUT;
@@ -773,13 +776,14 @@ static int check_silent_camera_closes_in_time(void) {
   return EXIT_SUCCESS;
 }
 
-enum hang { NONE, REFUSES, WHOLE, VIDEO };
+enum hang { NONE, REFUSES, WHOLE, VIDEO, UNPLUGGED };
 
 /* Returns whether the camera leaves the question without any answer. */
 static int hang(enum hang how) {
   silent = how == WHOLE;
   no_video = how == VIDEO;
   refuses = how == REFUSES;
+  unplugged = how == UNPLUGGED;
   waited = 0;
   return silent || no_video;
 }
@@ -904,11 +908,13 @@ static int check_stream_closes(void) {
       result |= check_handback(standalone, helper, NONE, 499);
       result |= check_handback(standalone, helper, NONE, 501);
       result |= check_handback(standalone, helper, REFUSES, 0);
+      result |= check_handback(standalone, helper, UNPLUGGED, 0);
       config.interface = &iso;
       result |= check_handback(standalone, helper, WHOLE, 0);
       result |= check_handback(standalone, helper, VIDEO, 0);
       result |= check_handback(standalone, helper, NONE, 0);
       result |= check_handback(standalone, helper, REFUSES, 0);
+      result |= check_handback(standalone, helper, UNPLUGGED, 0);
     }
   }
   return result;
