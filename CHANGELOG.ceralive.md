@@ -38,7 +38,14 @@ upstream change behaves differently here. For the upstream history, see
   A bulk camera that answers gets the same request twice at each stop.
 - **Closing an isochronous camera now checks whether it still answers video requests.**
   If it stays silent, the library skips its own reset and leaves the driver to the helper
-  when available. Linux can still reset the interface during release.
+  when available. In simulation, two checks took one second in all. Linux can spend
+  up to five more seconds resetting the interface during release. About six seconds
+  with the helper is an estimate, not a hardware measurement. The earlier estimate of
+  40 seconds before the fix was probably low because the driver can make several requests.
+- **If an isochronous camera stops answering between setup and start, closing now checks
+  video too.** Start still tries the video setting three times. If all three fail, the
+  library checks before resetting the interface, whatever error USB returned. A camera
+  that answers gets normal cleanup. This was tested with a simulated camera.
 - **Setting up a stream on a camera that answers nothing now fails instead of waiting for good.** Each
   request that sets up a stream or a still picture waits five seconds at most, as on Linux. So do
   `uvc_get_ctrl()` and `uvc_get_ctrl_len()`. The error is `UVC_ERROR_TIMEOUT`. Closing the camera

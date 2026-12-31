@@ -21,8 +21,8 @@ capture plugin [gstlibuvcsrc](https://github.com/CERALIVE/gstlibuvcsrc). It is b
   waits for USB run out. A callback that is stuck can still keep the stop from returning.
 - **The camera goes back to the system.** After a close, and on Linux also after a crash,
   the library tries to return the camera to its normal driver. If video requests time out
-  after a bulk or isochronous stream, the [Linux helper](docs/usb-recovery.md) can do this
-  after the close.
+  after a bulk or isochronous stream, or after a failed switch to an isochronous video
+  setting, the [Linux helper](docs/usb-recovery.md) can do this after the close.
 
 ## How it compares with upstream
 

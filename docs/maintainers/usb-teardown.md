@@ -75,7 +75,9 @@ Rules 1 to 4 need a program that is still alive. A killed program runs none of t
 - After a bulk or isochronous stop, check video before each interface release.
   Only bulk streams clear the endpoint, and even a successful clear says nothing about video.
   A new setup replaces that stop result. During setup, ask only after a timeout.
-  Only a timeout of the video check counts as silence. A refusal still gets the normal reset.
+  If selecting the video setting fails on all three attempts, check at release regardless
+  of the error. No video transfer has been submitted for that start. Only a timeout of
+  the fresh video check counts as silence. A refusal or unplug still gets the normal reset attempt.
 - That question has to be a video request. A camera can hang and still answer the requests that every USB
   device knows. The driver that gets it back sends video requests, so attaching it would wait.
 - `uvc_reattach_guard_destroy()` runs from `uvc_free_devh()`, the one place where the camera's

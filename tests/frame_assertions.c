@@ -471,6 +471,7 @@ static int ask_error_code(libusb_device_handle *h, uint8_t type, uint16_t index,
                           unsigned char *data, uint16_t length, unsigned int timeout) {
   CHECK(h == dev.usb_devh && type == 0xA1 && length == 1 && timeout);
   CHECK(index == dev.info->ctrl_if.bInterfaceNumber);
+  CHECK(!submits && !transfers);
   ++asked;
   if (unanswered == EVERYTHING) {
     waited += timeout;
@@ -5972,6 +5973,29 @@ static void stop_request(int iso) {
   CHECK(!waited && asked == 1);
 }
 
+/* Setup worked, but selecting the video setting fails all three times. */
+static void failed_iso_start(void) {
+  interface.num_altsetting = 2;
+  for (int recovered = 0; recovered <= 1; ++recovered) {
+    uvc_stream_handle_t *s = open_stream();
+    int released = releases, attached = attaches;
+    unanswered = EVERYTHING;
+    waited = asked = 0;
+    CHECK(uvc_stream_start(s, NULL, NULL, 0) == UVC_ERROR_OTHER);
+    CHECK(waited == 15000 && !asked && !submits && !transfers);
+    if (recovered)
+      unanswered = NOTHING;
+    alt = -1;
+    uvc_stream_close(s);
+    printf("failed ISO start: close asked %d times and waited %u ms\n", asked, waited - 15000);
+    CHECK(asked == 1 && waited == (recovered ? 15000 : 15500));
+    CHECK(alt == (recovered ? 0 : -1));
+    CHECK(releases == released + 1 && attaches == attached + 1);
+    CHECK(!dev.streams && !dev.claimed && !buffers);
+    unanswered = NOTHING;
+  }
+}
+
 /* Clearing the halt can end the stream on the camera's side, so the next start
  * of a bulk stream sends the same settings again, before any request. */
 static void restart_commit(int iso) {
@@ -6171,6 +6195,8 @@ int main(int argc, char **argv) {
   } else if (!strcmp(name, "stop_request_bulk") || !strcmp(name, "stop_request_iso")) {
     stop_request(!strcmp(name, "stop_request_iso"));
     restart_commit(!strcmp(name, "stop_request_iso"));
+    if (!strcmp(name, "stop_request_iso"))
+      failed_iso_start();
   } else if (!strcmp(name, "stream_interface")) {
     stream_interface();
   } else if (!strcmp(name, "frame_source")) {

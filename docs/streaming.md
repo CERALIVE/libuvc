@@ -186,10 +186,12 @@ next start. A camera that is still plugged in but doesn't answer this request ca
 up to half a second more. The library then gives up on clearing the halt. An unplugged one doesn't
 delay the stop.
 
-After a bulk or isochronous stop, closing the stream or camera checks for a video answer.
+After a successful bulk or isochronous stop, closing the stream or camera checks for a video answer.
+It also checks when all three attempts to select an isochronous video setting failed at start.
 Each part gets half a second. A refusal counts as an answer. On timeout, the library
 skips the reset and leaves the driver to the [helper process](usb-recovery.md#the-helper-process).
-Without a helper, the close still waits for the driver.
+Without a helper, the close still waits for the driver. Linux can also spend up to five seconds
+on [its own reset](usb-recovery.md#it-answers-nothing-but-its-transfers-end).
 
 A stop also waits for a callback that is still running, **without a time limit**. A blocked callback
 keeps the stop from returning.
